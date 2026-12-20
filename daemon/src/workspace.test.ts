@@ -448,7 +448,19 @@ describe("workspace confinement", () => {
   })
 
   test("resolveSafeAsyncLetsTheLoopRun", async () => {
-    const host = { ...NATIVE_PATH_HOST, realpathAsync: (path: string) => new Promise<string>((done) => setTimeout(() => done(realpathSync(path)), 50)) }
+    const host = {
+      ...NATIVE_PATH_HOST,
+      realpathAsync: (path: string) =>
+        new Promise<string>((done, fail) =>
+          setTimeout(() => {
+            try {
+              done(realpathSync(path))
+            } catch (error) {
+              fail(error)
+            }
+          }, 50),
+        ),
+    }
     let ran = false
     setTimeout(() => {
       ran = true

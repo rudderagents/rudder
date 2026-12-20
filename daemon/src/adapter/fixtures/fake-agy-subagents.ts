@@ -305,7 +305,7 @@ function handle({ id, method, params }: Frame) {
   } else if (method === "session/cancel") {
     writeFileSync(join(home, "cancelled"), "")
     running = false
-    state("SUBAGENT_STATE_KILLED")
+    if (existsSync(join(brain, "subagents"))) state("SUBAGENT_STATE_KILLED")
     send({ id: open, result: { stopReason: "cancelled" } })
     open = undefined
   } else if (id !== undefined) send({ id, result: method?.startsWith("session/") ? { sessionId } : {} })

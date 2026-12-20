@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { zstdCompressSync } from "node:zlib"
 import { imagePreview } from "./image-preview"
+import { isRustImageAvailable } from "./native/rust-bridge"
 import { ThumbCache } from "./watch/thumbs"
 import { BoundedQueue, closePools, CpuWorkerPool, isWorkerPoolEnabled, sharedSipsQueue } from "./worker-pool"
 
@@ -369,7 +370,7 @@ process.on("disconnect", () => process.exit(0))
       expect(prepNoEncode.key).toMatch(/^[0-9a-f]{64}$/)
       expect(prepNoEncode.encoded).toBeUndefined()
 
-      if (process.platform === "darwin") {
+      if (isRustImageAvailable()) {
         const ladderRes = await pool.encodeImageJpegLadder(src, out, [[4, 90], [2, 60]], 16 * 1024)
         expect(ladderRes.bytes).toBeGreaterThan(0)
         const jpg = await pool.encodeImageJpegBytes(tinyPng, 4, 80)

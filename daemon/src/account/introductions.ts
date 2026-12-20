@@ -235,10 +235,6 @@ export class Introductions {
     const request = this.waiting.get(id)
     if (!request) throw Object.assign(new Error("no such join request"), { code: "not_found" })
     if (approve) {
-      if (!(await hasAccountFile(this.deps.dataDir))) {
-        this.waiting.delete(id)
-        throw Object.assign(new Error("this computer is not in an account"), { code: "unauthorized" })
-      }
       request.approving ??= this.approveRequest(id, request).finally(() => {
         request.approving = undefined
       })
@@ -257,6 +253,10 @@ export class Introductions {
   }
 
   private async approveRequest(id: string, request: PendingJoin): Promise<void> {
+    if (!(await hasAccountFile(this.deps.dataDir))) {
+      this.waiting.delete(id)
+      throw Object.assign(new Error("this computer is not in an account"), { code: "unauthorized" })
+    }
     const dev = await this.deps.devices.lookup(request.publicKey, 0, this.now())
     if (this.waiting.get(id) !== request) {
       throw Object.assign(new Error("no such join request"), { code: "not_found" })

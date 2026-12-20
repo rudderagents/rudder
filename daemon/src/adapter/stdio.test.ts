@@ -127,7 +127,7 @@ describe("spawnLines", () => {
     const handlers = { onNotification() {}, onRequest: async () => null, onClose() {} }
     const rpc = spawnRpc(["sh", "-c", "while :; do printf 0123456789; done"], handlers, { maxLineLength: 1_000 })
     await expect(rpc.request("initialize", {}, 0)).rejects.toThrow(
-      "sh exited with code 143: rudderd stopped sh: a stdout line ran past 1000 characters",
+      "sh exited (code 143): rudderd stopped sh: a stdout line ran past 1000 characters",
     )
     expect(rpc.closed).toBe(true)
   })

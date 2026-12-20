@@ -1094,6 +1094,7 @@ describe("single writer (acceptance)", () => {
     expect(done.added).toBe(2)
     // 4. Back on the phone.
     await k.ok("message.send", { sessionId: session.id, text: "phone 2" })
+    await waitFor(() => k.store.listMessages(session.id, { limit: 1000 }).some((row) => row.text === "daemon heard: phone 2"), 2_000)
     await k.service.shutdown(500)
     const chain = linearChain(path(nativeId))
     expect(chain.forks).toEqual([])
