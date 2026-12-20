@@ -136,6 +136,7 @@ async function take<T>(find: () => T | undefined, giveUpMs?: number): Promise<T 
 
 for (; cursor < lines.length; cursor += 1) {
   const line = lines[cursor]!
+  if (line.dir === "wait") await Bun.sleep(line.ms)
   const frame = frameOf(line)
   if (!frame) continue
   if (line.dir === "in") {

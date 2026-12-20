@@ -2,6 +2,7 @@
 // platform (and env / home) as parameters with the live values as defaults, so the Windows branches are unit-tested
 // on a Mac with recorded command output, the way perf.ts injects `platform`.
 import { lstatSync, realpathSync } from "node:fs"
+import { lstat, realpath } from "node:fs/promises"
 import { homedir } from "node:os"
 import nodePath, { posix, win32 } from "node:path"
 
@@ -43,6 +44,9 @@ export type PathHost = {
   windows: boolean
   realpath: (path: string) => string
   isSymbolicLink: (path: string) => boolean
+  /** Same call off the event loop (libuv's realpath is the same `GetFinalPathNameByHandle` on Windows). */
+  realpathAsync?: (path: string) => Promise<string>
+  isSymbolicLinkAsync?: (path: string) => Promise<boolean>
 }
 
 export const NATIVE_PATH_HOST: PathHost = {
@@ -53,11 +57,27 @@ export const NATIVE_PATH_HOST: PathHost = {
   realpath: isWindows() ? realpathSync.native : realpathSync,
   // Node and Bun report junctions as symbolic links on Windows.
   isSymbolicLink: (path) => lstatSync(path).isSymbolicLink(),
+  realpathAsync: (path) => realpath(path),
+  isSymbolicLinkAsync: async (path) => (await lstat(path)).isSymbolicLink(),
 }
 
 // CON, PRN, AUX, NUL, COM1–9, LPT1–9 (with any extension, and the superscript digits Windows also reserves) open a
 // device, not a file: reading `NUL` or `CON` blocks or returns nothing.
 const RESERVED_DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\..*)?$/i
+
+/**
+ * True when `input` starts with two separators of either kind: a UNC share (`\\host\share`, `//host/share`) or a
+ * device / verbatim namespace (`\\?\`, `\\.\`). On Windows merely opening such a path dials the host over SMB
+ * with the user's NTLM credentials and can block for seconds. Mapped drives (`Z:\`) are not UNC.
+ */
+export function isUncPath(input: string): boolean {
+  return /^[\\/]{2}/.test(input.trim())
+}
+
+/** A picture outside the session folder that must not be touched at all: on Windows, one on another host (UNC). */
+export function refusesExternalPicture(path: string, windows = isWindows()): boolean {
+  return windows && isUncPath(path)
+}
 
 /**
  * Why a Windows path must not be opened for the phone, or null. Device and verbatim namespaces (`\\?\`, `\\.\`) skip

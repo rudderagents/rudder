@@ -1,4 +1,4 @@
-import { isNoticePayload, parseTool, type MessageRow } from "./store"
+import { isNoticePayload, parseTool, type MessageRow, type StoredSearchRow } from "./store"
 
 /** One message with at least one match. `ranges` are [start, length] in UTF-16 units of `field`'s text. */
 export type SearchHit = {
@@ -29,8 +29,25 @@ const RESULT_WRAPPER_BYTES = Buffer.byteLength(JSON.stringify({ hits: [], trunca
 
 export type MatchSummary = { count: number; ranges: Array<[number, number]>; rangesTruncated: boolean }
 
-const INLINE_MATCH_UNITS = 65_536
+export const INLINE_MATCH_UNITS = 65_536
+export const WORKER_SEARCH_MIN_CHARS = 32 * 1024
+export type SearchWorkerPool = {
+  exec(req: {
+    kind: "matchSearchBatch"
+    needle: string
+    rangeLimit: number
+    items: Array<{ id: string; text: string }>
+  }): Promise<Array<{ id: string } & MatchSummary>>
+}
 const FOLD_SLICE_UNITS = 8_192
+const STORAGE_SLICE_BYTES = 64 * 1024
+const SEARCH_SLICE_BUDGET_MS = 4
+const sharedUtf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+
+function decodeInlineBody(row: StoredSearchRow): string | null {
+  if (row.body === undefined || row.body === null) return null
+  return typeof row.body === "string" ? row.body : sharedUtf8Decoder.decode(row.body)
+}
 
 /**
  * How much one `message.search` reads: rows and UTF-16 units searched, apart from the hit limit, so a rare word in a
@@ -42,12 +59,12 @@ export const SEARCH_BUDGET: SearchBudget = { rows: 50_000, chars: 32 * 1024 * 10
 
 /** Folded text and, per folded unit (plus one past the end), the unit of the original it came from; null = the same. */
 type Folded = { folded: string; origin: number[] | null }
+type SearchIdentity = Pick<MessageRow, "id" | "seq" | "kind" | "role">
 
 /**
  * Case and width are ignored (`ＣＡＣＨＥ` finds `cache`), as the phone's own matcher does. Most text is already NFKC
- * and lower-cases unit for unit, so it is folded whole and offsets need no map. Otherwise (full-width letters,
- * ligatures, `İ`, or `Σ`, whose lower case depends on the next letter) NFKC and lower case can change a string's
- * length, so the text is folded one code point at a time and every folded unit remembers where it came from.
+ * and lower-cases unit for unit, so it needs no offset map. Grapheme clusters keep combining marks with their
+ * base when normalization changes the length. Both forms of lowercase sigma use the same search key.
  */
 export function fold(text: string): Folded {
   const steps = foldSteps(text)
@@ -57,9 +74,12 @@ export function fold(text: string): Folded {
   }
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+const caseFold = (text: string) => text.normalize("NFKC").toLowerCase().replaceAll("ς", "σ")
+
 function* foldSteps(text: string): Generator<void, Folded> {
-  if (!text.includes("Σ") && text.normalize("NFKC") === text) {
-    const lower = text.toLowerCase()
+  if (text.normalize("NFKC") === text) {
+    const lower = caseFold(text)
     if (lower.length === text.length) return { folded: lower, origin: null }
   }
   const chunks: string[] = []
@@ -67,11 +87,9 @@ function* foldSteps(text: string): Generator<void, Folded> {
   const origin: number[] = []
   let index = 0
   let sliceEnd = FOLD_SLICE_UNITS
-  for (const char of text) {
-    const code = char.charCodeAt(0)
-    const piece =
-      code < 0x80 ? (code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : char) : char.normalize("NFKC").toLowerCase()
-    for (let unit = 0; unit < piece.length; unit += 1) origin.push(index)
+  for (const { segment: char } of graphemes.segment(text)) {
+    const piece = caseFold(char)
+    for (let unit = 0; unit < piece.length; unit += 1) origin.push(index + (piece.length === char.length ? unit : 0))
     pieces.push(piece)
     index += char.length
     if (index >= sliceEnd) {
@@ -87,7 +105,7 @@ function* foldSteps(text: string): Generator<void, Folded> {
 }
 
 export function normalizeQuery(query: string): string {
-  return query.trim().normalize("NFKC").toLowerCase()
+  return caseFold(query.trim())
 }
 
 /** Non-overlapping matches of an already normalized `needle`, mapped back to `text`. */
@@ -146,7 +164,7 @@ function searched(row: MessageRow): { field: SearchHit["field"]; text: string } 
   return null
 }
 
-function hitFor(row: MessageRow, field: SearchHit["field"], match: MatchSummary): SearchHit {
+function hitFor(row: SearchIdentity, field: SearchHit["field"], match: MatchSummary): SearchHit {
   return { id: row.id, seq: row.seq, kind: row.kind, role: row.role, field, count: match.count, ranges: match.ranges,
     ...(match.rangesTruncated ? { rangesTruncated: true as const } : {}) }
 }
@@ -165,7 +183,7 @@ class SearchPage {
     return Math.min(SEARCH_RANGES_PER_HIT, SEARCH_RANGES_TOTAL - this.ranges)
   }
 
-  add(row: MessageRow, field: SearchHit["field"], match: MatchSummary): boolean {
+  add(row: SearchIdentity, field: SearchHit["field"], match: MatchSummary): boolean {
     const hit = hitFor(row, field, match)
     let bytes = Buffer.byteLength(JSON.stringify(hit))
     if (bytes + RESULT_WRAPPER_BYTES > SEARCH_RESULT_BYTES && hit.ranges.length > 0) {
@@ -204,8 +222,9 @@ class SearchPage {
         if (this.hits.length === 1) this.oversized(last.seq)
         this.hits.pop()
         this.bytes -= this.sizes.pop()!
-        // A final hit removed to make room for the cursor must be searched again on the next page.
-        if (result.resumeAfterSeq !== undefined) result.resumeAfterSeq = this.hits.at(-1)!.seq
+        // Any hit popped for the byte budget makes the page incomplete; record resumeAfterSeq so callers do not lose hits.
+        result.truncated = true
+        result.resumeAfterSeq = this.hits.at(-1)!.seq
       }
     }
     return result
@@ -247,9 +266,61 @@ async function drainSlices<T>(steps: Generator<void, T>): Promise<T> {
   }
 }
 
-async function matchLongRow(text: string, needle: string, rangeLimit: number): Promise<MatchSummary> {
+export async function matchLongRow(text: string, needle: string, rangeLimit: number): Promise<MatchSummary> {
   const folded = await drainSlices(foldSteps(text))
   return drainSlices(matchSteps(folded, text.length, needle, rangeLimit))
+}
+
+/** Scan a single stored body without materializing its text, folded string, or full offset map. */
+async function matchStored(row: StoredSearchRow, needle: string, rangeLimit: number): Promise<MatchSummary> {
+  if (row.bodyBytes <= STORAGE_SLICE_BYTES) {
+    const inline = decodeInlineBody(row)
+    return matchSummary(inline ?? sharedUtf8Decoder.decode(row.readSlice(0, row.bodyBytes)), needle, rangeLimit)
+  }
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+
+  const prefix = new Int32Array(needle.length)
+  for (let at = 1, matched = 0; at < needle.length; at += 1) {
+    while (matched > 0 && needle[at] !== needle[matched]) matched = prefix[matched - 1]!
+    if (needle[at] === needle[matched]) matched += 1
+    prefix[at] = matched
+  }
+  const origins = new Uint32Array(needle.length)
+  const ranges: MatchSummary["ranges"] = []
+  let utf16 = 0
+  let examined = 0
+  let matched = 0
+  let count = 0
+  let tail = ""
+  for (let offset = 0; offset < row.bodyBytes; offset += STORAGE_SLICE_BYTES) {
+    const length = Math.min(STORAGE_SLICE_BYTES, row.bodyBytes - offset)
+    const slice = row.readSlice(offset, length)
+    if (slice.byteLength !== length) throw Object.assign(new Error("A message changed while searching. Retry the search."), { code: "search_changed" })
+    const more = offset + length < row.bodyBytes
+    const text = tail + decoder.decode(slice, { stream: more })
+    const end = more ? (graphemes.segment(text).containing(text.length - 1)?.index ?? text.length) : text.length
+    tail = text.slice(end)
+    if (tail.length > STORAGE_SLICE_BYTES) throw Object.assign(new Error("A character cluster exceeds the search buffer."), { code: "search_row_too_large" })
+    const { folded, origin } = fold(text.slice(0, end))
+    for (let at = 0; at < folded.length; at += 1) {
+      const next = folded[at]
+      origins[examined % origins.length] = utf16 + (origin?.[at] ?? at)
+      examined += 1
+      while (matched > 0 && next !== needle[matched]) matched = prefix[matched - 1]!
+      if (next === needle[matched]) matched += 1
+      if (matched === needle.length) {
+        count += 1
+        if (ranges.length < rangeLimit) {
+          const start = origins[(examined - needle.length) % origins.length]!
+          ranges.push([start, Math.max(1, utf16 + (origin?.[at + 1] ?? at + 1) - start)])
+        }
+        matched = 0
+      }
+    }
+    utf16 += end
+    await nextTurn()
+  }
+  return { count, ranges, rangesTruncated: count > ranges.length }
 }
 
 /**
@@ -257,10 +328,10 @@ async function matchLongRow(text: string, needle: string, rangeLimit: number): P
  * `options.afterSeq` on, within `options.budget`, giving the event loop a turn between pages.
  */
 export async function searchPaged(
-  page: (afterSeq: number, limit: number) => MessageRow[],
+  page: (afterSeq: number, limit: number) => Array<MessageRow | StoredSearchRow>,
   query: string,
   limit: number,
-  options: { afterSeq?: number; budget?: SearchBudget } = {},
+  options: { afterSeq?: number; budget?: SearchBudget; cpuPool?: SearchWorkerPool } = {},
 ): Promise<SearchResult> {
   const budget = options.budget ?? SEARCH_BUDGET
   const needle = normalizeQuery(query)
@@ -271,32 +342,97 @@ export async function searchPaged(
   let rows = 0
   let chars = 0
   let sinceTurn = 0
+  let sliceStarted = performance.now()
   for (;;) {
     const batch = page(after, budget.pageRows)
     for (const row of batch) {
       if (rows >= budget.rows || chars >= budget.chars) return result.finish(true, after)
-      const target = searched(row)
-      if (target) {
-        const match = target.text.length > INLINE_MATCH_UNITS
-          ? await matchLongRow(target.text, needle, result.rangeLimit)
-          : result.match(target.text, needle)
-        if (match.count > 0) {
-          if (hits.length === limit) return result.finish(true, hits.at(-1)?.seq ?? after)
-          if (!result.add(row, target.field, match)) return result.finish(true, after)
+      let field: SearchHit["field"] | undefined
+      let match: MatchSummary | undefined
+      let scanned = 0
+      if ("bodyBytes" in row) {
+        if (chars + row.bodyBytes > budget.chars) {
+          if (rows > 0) return result.finish(true, after)
+          throw Object.assign(new Error("One message is too large to search here. Open the original on the computer."),
+            { code: "search_row_too_large" })
         }
-        chars += target.text.length
-        sinceTurn += target.text.length
+        if (row.bodyBytes > 0) {
+          field = row.kind === "tool" ? "tool" : "text"
+          if (options.cpuPool && row.bodyBytes >= WORKER_SEARCH_MIN_CHARS && row.bodyBytes <= STORAGE_SLICE_BYTES * 4) {
+            let text = decodeInlineBody(row)
+            if (text === null) {
+              const slice = row.readSlice(0, row.bodyBytes)
+              if (slice.byteLength !== row.bodyBytes) {
+                throw Object.assign(new Error("A message changed while searching. Retry the search."), { code: "search_changed" })
+              }
+              text = sharedUtf8Decoder.decode(slice)
+            }
+            try {
+              const [offloaded] = await options.cpuPool.exec({
+                kind: "matchSearchBatch",
+                needle,
+                rangeLimit: result.rangeLimit,
+                items: [{ id: row.id, text }],
+              })
+              match = offloaded
+            } catch (error) {
+              const code = (error as { code?: unknown } | null)?.code
+              const isClosed = error instanceof Error && error.message.includes("closed")
+              if (code !== "queue_full" && !isClosed) throw error
+              match = await matchStored(row, needle, result.rangeLimit)
+            }
+          } else {
+            match = await matchStored(row, needle, result.rangeLimit)
+          }
+          scanned = row.bodyBytes
+        }
+      } else {
+        const target = searched(row)
+        if (target) {
+          field = target.field
+          scanned = target.text.length
+          if (options.cpuPool && scanned >= WORKER_SEARCH_MIN_CHARS) {
+            try {
+              const [offloaded] = await options.cpuPool.exec({
+                kind: "matchSearchBatch",
+                needle,
+                rangeLimit: result.rangeLimit,
+                items: [{ id: row.id, text: target.text }],
+              })
+              match = offloaded
+            } catch (error) {
+              const code = (error as { code?: unknown } | null)?.code
+              const isClosed = error instanceof Error && error.message.includes("closed")
+              if (code !== "queue_full" && !isClosed) throw error
+              match = scanned > INLINE_MATCH_UNITS
+                ? await matchLongRow(target.text, needle, result.rangeLimit)
+                : result.match(target.text, needle)
+            }
+          } else {
+            match = scanned > INLINE_MATCH_UNITS
+              ? await matchLongRow(target.text, needle, result.rangeLimit)
+              : result.match(target.text, needle)
+          }
+        }
       }
+      if (field && match && match.count > 0) {
+        if (hits.length === limit) return result.finish(true, hits.at(-1)?.seq ?? after)
+        if (!result.add(row, field, match)) return result.finish(true, after)
+      }
+      chars += scanned
+      sinceTurn += scanned
       rows += 1
       after = row.seq
-      if (sinceTurn >= budget.yieldChars) {
+      if (sinceTurn >= budget.yieldChars || performance.now() - sliceStarted >= SEARCH_SLICE_BUDGET_MS) {
         sinceTurn = 0
         await nextTurn()
+        sliceStarted = performance.now()
       }
     }
     if (batch.length < budget.pageRows) return result.finish(false)
     sinceTurn = 0
     await nextTurn()
+    sliceStarted = performance.now()
   }
 }
 

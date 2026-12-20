@@ -4,11 +4,12 @@ import type { AgentAdapter } from "./adapter/types"
 import type { Frame } from "./protocol"
 import { SessionService, stepFor } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -25,6 +26,19 @@ describe("v48 H1 session step", () => {
       kind: "execute",
       text: "bun install --frozen-lockfile",
     })
+    expect(stepFor({ kind: "execute", detail: "cd /path && \\\nmkdir /tmp/lock && xcodebuild test" })).toEqual({
+      kind: "execute",
+      text: "cd /path && mkdir /tmp/lock && xcodebuild test",
+    })
+    expect(stepFor({ kind: "execute", detail: "FOO=1 \\\nswift test" })).toEqual({
+      kind: "execute",
+      text: "FOO=1 swift test",
+    })
+    expect(stepFor({ kind: "execute", detail: "cd /path && \\" })).toEqual({
+      kind: "execute",
+      text: "cd /path &&",
+    })
+    expect(stepFor({ kind: "execute", detail: "\\" })).toEqual({ kind: "execute" })
     expect(stepFor({ kind: "read", detail: "README.md" })).toBeNull()
     expect(stepFor({ kind: "execute", detail: "x".repeat(200) })?.text?.length).toBe(80)
   })

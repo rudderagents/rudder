@@ -1,0 +1,22 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`update.status shape is frozen 1`] = `
+[
+  "auto",
+  "blockedBy",
+  "canApply",
+  "cannotApplyReason",
+  "channel",
+  "current",
+  "lastFailure",
+  "lastUpdate",
+  "level",
+  "manualCommand",
+  "manualPending",
+  "phase",
+  "rolledBackFrom",
+  "summary",
+  "target",
+  "waitingFor",
+]
+`;

@@ -7,14 +7,24 @@ export type SyncRunner = (argv: string[], options?: { timeoutMs?: number; env?: 
 
 const DEFAULT_TIMEOUT_MS = 15_000
 
+/**
+ * The environment for a Windows PowerShell 5.1 child: without PSModulePath. Started from a pwsh 7 window, rudder
+ * inherits pwsh's module folders first; 5.1 then loads 7's Microsoft.PowerShell.Security and Get-Acl fails. Unset,
+ * 5.1 builds its own default path.
+ */
+export function windowsPowerShellEnv(env: Env = process.env): Env {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== "psmodulepath"))
+}
+
 export const runSync: SyncRunner = (argv, options = {}) => {
+  const env = argv[0] === "powershell.exe" ? windowsPowerShellEnv(options.env ?? process.env) : options.env
   const result = Bun.spawnSync(argv, {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
     timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     killSignal: "SIGKILL",
-    env: options.env,
+    env,
     // No console window flashes up when the daemon runs from the logon task.
     windowsHide: true,
   })

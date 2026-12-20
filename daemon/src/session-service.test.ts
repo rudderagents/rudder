@@ -1,19 +1,23 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import type { LiveCardNotifier } from "./live-card"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createFakeAdapter, FAKE_SPEC } from "./adapter/fake"
+import { createAdapterRegistry } from "./adapter/index"
+import { createFakeAdapter, FAKE_PERMISSION_OPTIONS, FAKE_SPEC } from "./adapter/fake"
 import { CLAUDE_MODES } from "./adapter/modes"
 import { APP_VERSION } from "./config"
 import type { AgentAdapter, PermissionOption } from "./adapter/types"
 import type { Frame } from "./protocol"
-import { pickPermissionOption, SessionService } from "./session-service"
+import { introductionTokens, mintIntroductionToken } from "./pair"
+import { pickPermissionOption, RESUME_PROMPT, SessionService } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(10)
   }
 }
@@ -49,6 +53,42 @@ describe("Store upsert", () => {
 })
 
 describe("SessionService", () => {
+  test("publishes images outside the session folder as a downloadable attachment", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rudder-external-image-")))
+    const cwd = join(root, "workspace")
+    const preview = join(root, "preview with spaces.png")
+    const linked = join(root, "linked.png")
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAASUVORK5CYII=", "base64")
+    mkdirSync(cwd)
+    const store = new Store(":memory:")
+    const adapter = createFakeAdapter()
+    adapter.reply = async (_text, ctx) => {
+      ctx.emit({ type: "text", id: crypto.randomUUID(), text: `![Preview](<${preview}>) [Plain link](${linked})` })
+    }
+    const service = new SessionService(store, adapter, () => {}, { workspaceRoot: cwd })
+    try {
+      await Bun.write(preview, png)
+      await Bun.write(linked, png)
+      const { id } = store.createSession({ agent: "fake", cwd })
+      const sent = await service.invoke("message.send", { sessionId: id, text: "Show the preview" }, "send")
+      expect(sent.type).toBe("result")
+      await waitFor(() => store.getSession(id)?.status === "idle")
+      const history = await service.invoke("session.get", { id }, "history")
+      const { messages } = history.result as { messages: Array<{ kind: string; image?: { id: string; fileName: string; sourcePath?: string } }> }
+      const pictures = messages.filter((message) => message.kind === "image")
+      expect(pictures).toHaveLength(2)
+      const image = pictures[0]?.image
+      expect(image?.fileName).toBe("preview with spaces.png")
+      expect(image?.sourcePath).toBeUndefined()
+      const attachment = await service.invoke("attachment.get", { sessionId: id, attachmentId: image?.id }, "image")
+      expect(attachment.result).toEqual({ bytes: png.length, offset: 0, data: png.toString("base64"), version: expect.stringMatching(/^[a-f0-9]{64}$/) })
+    } finally {
+      await service.shutdown(10)
+      store.db.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("native diagnostics is scoped to the session and keeps explicit policy provenance", async () => {
     const store = new Store(":memory:")
     store.seedIfEmpty()
@@ -106,6 +146,131 @@ describe("SessionService", () => {
     await service.shutdown(10)
   })
 
+  test("ackAllBroadcastsOnlyTheSessionsItChanged", async () => {
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const service = new SessionService(store, createFakeAdapter(), (frame) => events.push(frame), { warmDelayMs: 60_000 })
+    store.createSession({ agent: "fake" })
+    const unread = store.createSession({ agent: "fake" }).id
+    store.createSession({ agent: "fake" })
+    store.patchSession(unread, { unread: true })
+    const reply = await service.invoke("session.ackAll", {}, "ack-all")
+    const sessions = (reply.result as { sessions: Array<{ id: string }> }).sessions
+    expect(sessions.map((s) => s.id)).toEqual([unread])
+    expect(events.filter((frame) => frame.name === "session.upsert")).toHaveLength(1)
+    await service.invoke("session.ackAll", {}, "ack-all-again")
+    expect(events.filter((frame) => frame.name === "session.upsert")).toHaveLength(1)
+    await service.shutdown(10)
+  })
+
+  test("bounded session.ack advances read cursor up to bounds without swallowing newer messages", async () => {
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const service = new SessionService(store, createFakeAdapter(), (frame) => events.push(frame), { warmDelayMs: 60_000 })
+    const id = store.createSession({ agent: "fake" }).id
+    const m1 = store.insertMessage({ id: "m1", session_id: id, kind: "text", role: "user", text: "one", created_at: 100 })
+    const m2 = store.insertMessage({ id: "m2", session_id: id, kind: "text", role: "assistant", text: "two", created_at: 200 })
+    const boundRev = m2.rev!
+    const m3 = store.insertMessage({ id: "m3", session_id: id, kind: "text", role: "assistant", text: "three", created_at: 300 })
+    store.patchSession(id, { unread: true })
+
+    // 1) Bounded ack with upToSeq & upToRev stops at m2 and leaves m3 unread.
+    const partial = await service.invoke("session.ack", {
+      id,
+      generation: 0,
+      upToSeq: m2.seq,
+      upToRev: boundRev,
+      clearMarkedUnread: true,
+    }, "ack-bound-partial")
+    expect(partial.error).toBeUndefined()
+    expect((partial.result as { session: { unreadCount: number; markedUnread?: boolean } }).session).toMatchObject({
+      unreadCount: 1,
+    })
+    expect((partial.result as { session: { markedUnread?: boolean } }).session.markedUnread).toBeUndefined()
+    expect(store.getSession(id)?.last_read_seq).toBe(m2.seq)
+    expect(events.filter((frame) => frame.name === "session.upsert")).toHaveLength(1)
+
+    // 2) Repeating the same bounded ack changes nothing and emits no extra broadcast (perf-1112 R6).
+    const version = store.sessionVersion()
+    await service.invoke("session.ack", {
+      id,
+      generation: 0,
+      upToSeq: m2.seq,
+      upToRev: boundRev,
+      clearMarkedUnread: true,
+    }, "ack-bound-repeat")
+    expect(store.sessionVersion()).toBe(version)
+    expect(events.filter((frame) => frame.name === "session.upsert")).toHaveLength(1)
+
+    // 3) If m2's content updated later (moving its rev past boundRev), upToRev caps at m1 conservatively.
+    store.patchSession(id, { lastReadSeq: 0 })
+    store.insertMessage({ id: m2.id, session_id: id, kind: "text", role: "assistant", text: "two edited", created_at: 200 })
+    const revCapped = await service.invoke("session.ack", {
+      id,
+      generation: 0,
+      upToSeq: m2.seq,
+      upToRev: boundRev,
+      clearMarkedUnread: true,
+    }, "ack-rev-capped")
+    expect(store.getSession(id)?.last_read_seq).toBe(m1.seq)
+    expect((revCapped.result as { session: { unreadCount: number } }).session.unreadCount).toBe(m3.seq - m1.seq)
+
+    // 4) Marker-only bounded ack clears markedUnread without advancing last_read_seq.
+    store.patchSession(id, { unread: true })
+    const markerOnly = await service.invoke("session.ack", {
+      id,
+      generation: 0,
+      clearMarkedUnread: true,
+    }, "ack-marker-only")
+    expect(store.getSession(id)?.last_read_seq).toBe(m1.seq)
+    expect((markerOnly.result as { session: { markedUnread?: boolean; unreadCount: number } }).session).toMatchObject({
+      unreadCount: m3.seq - m1.seq,
+    })
+    expect((markerOnly.result as { session: { markedUnread?: boolean } }).session.markedUnread).toBeUndefined()
+
+    // 5) Bounded ack matching current rev_counter marks completely read.
+    const latestRev = store.getSession(id)!.rev_counter!
+    const caughtUp = await service.invoke("session.ack", {
+      id,
+      generation: 0,
+      upToSeq: m3.seq,
+      upToRev: latestRev,
+      clearMarkedUnread: true,
+    }, "ack-caught-up")
+    expect((caughtUp.result as { session: { unreadCount: number } }).session.unreadCount).toBe(0)
+
+    // 6) Stale generation mismatch is a no-op and emits no broadcast.
+    store.insertMessage({ id: "m4", session_id: id, kind: "text", role: "assistant", text: "four", created_at: 400 })
+    store.patchSession(id, { unread: true })
+    const upsertsBeforeStale = events.filter((frame) => frame.name === "session.upsert").length
+    const staleGen = await service.invoke("session.ack", {
+      id,
+      generation: 99,
+      upToSeq: 4,
+      upToRev: 999,
+      clearMarkedUnread: true,
+    }, "ack-stale-gen")
+    expect((staleGen.result as { session: { unreadCount: number; markedUnread?: boolean } }).session).toMatchObject({
+      unreadCount: 1,
+      markedUnread: true,
+    })
+    expect(events.filter((frame) => frame.name === "session.upsert")).toHaveLength(upsertsBeforeStale)
+
+    // 7) Invalid non-integer or negative cursor params fail with invalid.
+    const badSeq = await service.invoke("session.ack", { id, upToSeq: -1 }, "ack-bad-seq")
+    expect(badSeq.error?.code).toBe("invalid")
+    const badGen = await service.invoke("session.ack", { id, generation: 1.5 }, "ack-bad-gen")
+    expect(badGen.error?.code).toBe("invalid")
+    const badClear = await service.invoke("session.ack", { id, clearMarkedUnread: "yes" }, "ack-bad-clear")
+    expect(badClear.error?.code).toBe("invalid")
+
+    // 8) Legacy bare session.ack continues to mark everything read unconditionally.
+    const bare = await service.invoke("session.ack", { id }, "ack-bare")
+    expect((bare.result as { session: { unreadCount: number; markedUnread?: boolean } }).session.unreadCount).toBe(0)
+    expect((bare.result as { session: { markedUnread?: boolean } }).session.markedUnread).toBeUndefined()
+    await service.shutdown(10)
+  })
+
   // 2026-11-12 (perf-1112 R6): flicking through five chats started five agents. Only the chat a phone stays on is
   // warmed; another phone's open chat is its own.
   test("a chat left within the warm delay starts no agent", async () => {
@@ -149,6 +314,109 @@ describe("SessionService", () => {
     const retried = await service.invoke("queue.send", { sessionId, id }, "promote-retry")
     expect((retried.result as { message: { id: string } }).message.id).toBe((sent.result as { message: { id: string } }).message.id)
     expect(store.listMessages(sessionId).filter((row) => row.role === "user" && row.text === "edited")).toHaveLength(1)
+    await service.shutdown()
+  })
+
+  test("steer pairs the edited text with the edited receipt after a suspended probe", async () => {
+    const store = new Store(":memory:")
+    const active = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const probing = Promise.withResolvers<void>()
+    const probe = Promise.withResolvers<"ok">()
+    const fake = createFakeAdapter()
+    const spoken: string[] = []
+    const adapter = {
+      ...fake,
+      spec: { ...fake.spec, capabilities: { ...fake.spec.capabilities, steer: true } },
+      reply: async () => { active.resolve(); await finish.promise },
+      probeSteer: () => { probing.resolve(); return probe.promise },
+      steer: async (_sessionId: string, text: string) => { spoken.push(text); return true },
+    }
+    const service = new SessionService(store, adapter, () => {})
+    const sessionId = store.createSession({ agent: "fake" }).id
+    await service.invoke("message.send", { sessionId, text: "active" }, "send")
+    await active.promise
+    const queued = await service.invoke("message.send", { sessionId, text: "old", clientMessageId: crypto.randomUUID() }, "queue")
+    const id = (queued.result as { queued: { id: string } }).queued.id
+    const steering = service.invoke("queue.steer", { sessionId, id }, "steer")
+    await probing.promise
+    const clientMessageId = crypto.randomUUID()
+    expect((await service.invoke("queue.edit", { sessionId, id, text: "edited", clientMessageId }, "edit")).type).toBe("result")
+    probe.resolve("ok")
+    expect((await steering).type).toBe("result")
+    expect(spoken).toEqual(["edited"])
+    expect(JSON.parse(store.listMessages(sessionId).at(-1)?.payload ?? "{}")).toMatchObject({ clientMessageId })
+    finish.resolve()
+    await service.shutdown()
+  })
+
+  test("queue insertion and edit ordering survive daemon recovery", async () => {
+    const store = new Store(":memory:")
+    const running = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const adapter = { ...createFakeAdapter(), reply: async () => { running.resolve(); await release.promise } }
+    const service = new SessionService(store, adapter, () => {})
+    const sessionId = store.createSession({ agent: "fake" }).id
+    await service.invoke("message.send", { sessionId, text: "blocking" }, "first")
+    await running.promise
+    const queued = await service.invoke("message.send", { sessionId, text: "last", clientMessageId: crypto.randomUUID() }, "last")
+    const id = (queued.result as { queued: { id: string } }).queued.id
+    await service.invoke("queue.insert", { sessionId, text: "first", index: 0, clientMessageId: crypto.randomUUID() }, "insert")
+    await service.invoke("queue.edit", { sessionId, id, text: "last edited", clientMessageId: crypto.randomUUID() }, "edit")
+    const restored = new SessionService(store, createFakeAdapter(), () => {})
+    const listed = await restored.invoke("queue.list", { sessionId }, "list")
+    expect(listed.result).toMatchObject({ items: [{ text: "first" }, { text: "last edited" }] })
+    release.resolve()
+    await service.shutdown()
+    await restored.shutdown()
+  })
+
+  test("a refused steer restores the queue order after a concurrent edit", async () => {
+    const store = new Store(":memory:")
+    const running = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const steering = Promise.withResolvers<void>()
+    const accepts = Promise.withResolvers<boolean>()
+    const fake = createFakeAdapter()
+    const adapter = {
+      ...fake,
+      spec: { ...fake.spec, capabilities: { ...fake.spec.capabilities, steer: true } },
+      reply: async () => { running.resolve(); await release.promise },
+      probeSteer: async () => "ok" as const,
+      steer: () => { steering.resolve(); return accepts.promise },
+    }
+    const service = new SessionService(store, adapter, () => {})
+    const sessionId = store.createSession({ agent: "fake" }).id
+    await service.invoke("message.send", { sessionId, text: "active" }, "start")
+    await running.promise
+    const a = await service.invoke("message.send", { sessionId, text: "A", clientMessageId: crypto.randomUUID() }, "a")
+    await service.invoke("message.send", { sessionId, text: "C", clientMessageId: crypto.randomUUID() }, "c")
+    const b = await service.invoke("queue.insert", { sessionId, text: "B", index: 1, clientMessageId: crypto.randomUUID() }, "b")
+    const id = (frame: Frame) => (frame.result as { queued: { id: string } }).queued.id
+    const pending = service.invoke("queue.steer", { sessionId, id: id(b) }, "steer")
+    await steering.promise
+    expect((await service.invoke("queue.edit", {
+      sessionId, id: id(a), text: "A edited", clientMessageId: crypto.randomUUID(),
+    }, "edit")).type).toBe("result")
+    accepts.resolve(false)
+    expect((await pending).type).toBe("error")
+    const restored = new SessionService(store, createFakeAdapter(), () => {})
+    const listed = await restored.invoke("queue.list", { sessionId }, "list")
+    expect(listed.result).toMatchObject({ items: [{ text: "A edited" }, { text: "B" }, { text: "C" }] })
+    release.resolve()
+    await service.shutdown()
+    await restored.shutdown()
+  })
+
+  test("a send receipt rejects changes to the normalized answer or origin", async () => {
+    const store = new Store(":memory:")
+    const service = new SessionService(store, createFakeAdapter(), () => {})
+    const sessionId = store.createSession({ agent: "fake" }).id
+    const request = { sessionId, text: "same text", clientMessageId: crypto.randomUUID() }
+    expect((await service.invoke("message.send", request, "first")).type).toBe("result")
+    expect((await service.invoke("message.send", { ...request, answer: true }, "answer")).error?.code).toBe("conflict")
+    expect((await service.invoke("message.send", { ...request, origin: "review" }, "review")).error?.code).toBe("conflict")
+    expect((await service.invoke("message.send", { ...request, answer: false }, "retry")).type).toBe("result")
     await service.shutdown()
   })
 
@@ -352,6 +620,55 @@ describe("SessionService", () => {
     expect(after.machine).toMatchObject({ platform: "win32", model: "Dell XPS 15 9530", osVersion: "11 24H2" })
   })
 
+  test("hello.agents publishes monogram, brandColorHint, modesNamedByAgent, historyPaging, and localized mode notes", async () => {
+    const store = new Store(":memory:")
+    const registry = createAdapterRegistry("fake")
+    const service = new SessionService(store, registry, () => {})
+    const res = (await service.invoke("hello", {}, "h-meta")).result as {
+      agents: Array<{
+        id: string
+        monogram?: string
+        brandColorHint?: string
+        capabilities: {
+          modesNamedByAgent?: boolean
+          historyPaging?: string
+          modes?: Array<{ id: string; labels?: Record<string, string>; descriptions?: Record<string, string> }>
+        }
+      }>
+    }
+    const byId = new Map(res.agents.map((a) => [a.id, a]))
+    expect(byId.get("claude")).toMatchObject({
+      monogram: "C",
+      brandColorHint: "amber",
+      capabilities: { modesNamedByAgent: false, historyPaging: "paged" },
+    })
+    expect(byId.get("codex")).toMatchObject({
+      monogram: "Cx",
+      brandColorHint: "blue",
+      capabilities: { modesNamedByAgent: false, historyPaging: "paged" },
+    })
+    expect(byId.get("grok")).toMatchObject({
+      monogram: "G",
+      brandColorHint: "purple",
+      capabilities: { modesNamedByAgent: false, historyPaging: "whole" },
+    })
+    expect(byId.get("cursor")).toMatchObject({
+      monogram: "Cu",
+      brandColorHint: "teal",
+      capabilities: { modesNamedByAgent: true, historyPaging: "whole" },
+    })
+    const cursorModes = byId.get("cursor")?.capabilities.modes ?? []
+    expect(cursorModes.length).toBeGreaterThan(0)
+    const cursorAgentMode = cursorModes.find((m) => m.id === "agent")
+    expect(cursorAgentMode?.labels).toEqual({ "zh-Hans": "Agent", en: "Agent" })
+    expect(cursorAgentMode?.descriptions?.["zh-Hans"]).toBe("自动修改文件；仅在执行白名单外命令前询问")
+    const zcodeModes = byId.get("zcode")?.capabilities.modes ?? []
+    expect(zcodeModes.length).toBeGreaterThan(0)
+    const zcodeGuarded = zcodeModes.find((m) => m.id === "guarded")
+    expect(zcodeGuarded?.labels).toEqual({ "zh-Hans": "受控执行", en: "Guarded" })
+    expect(zcodeGuarded?.descriptions?.["zh-Hans"]).toBe("常规操作自动执行，危险命令每次均会询问")
+  })
+
   test("lists seeded session and replies through fake adapter", async () => {
     const store = new Store(":memory:")
     store.seedIfEmpty()
@@ -465,6 +782,28 @@ describe("SessionService", () => {
     expect(store.getSession(id)?.title).toBe("我的标题")
   })
 
+  test("a session opened with only a photo is named after the reply, then after the first message with words", async () => {
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const adapter: AgentAdapter = {
+      spec: { id: "fake", label: "fake", transport: "fake", experimental: false, capabilities: FAKE_SPEC.capabilities },
+      reply: async (_text, ctx) => {
+        ctx.emit({ type: "text", id: crypto.randomUUID(), text: "登录按钮被键盘挡住了。可以上移。" })
+      },
+    }
+    const service = new SessionService(store, adapter, (frame) => events.push(frame))
+    const id = ((await service.invoke("session.create", { title: "新会话", autoTitle: true }, "p1")).result as { session: { id: string } }).session.id
+    await service.invoke("message.send", { sessionId: id, text: "📎 photo-1.jpg" }, "p2")
+    await waitFor(() => store.getSession(id)?.title === "登录按钮被键盘挡住了")
+    // rudderd's own resume prompt and an agent echoing the prompt name nothing.
+    const inner = service as unknown as { nameFromSteer(id: string, text: string): void; retitleFromAgent(id: string, title: string): void }
+    inner.nameFromSteer(id, RESUME_PROMPT)
+    inner.retitleFromAgent(id, "📎 photo-1.jpg 滑不到最后一行")
+    expect(store.getSession(id)?.title).toBe("登录按钮被键盘挡住了")
+    await service.invoke("message.send", { sessionId: id, text: "📎 photo-2.jpg\n注册页也一样" }, "p3")
+    await waitFor(() => store.getSession(id)?.title === "注册页也一样")
+  })
+
   test("a session opened with a slash command is named after it (v112 ③), then after the first message that is not one", async () => {
     const store = new Store(":memory:")
     const events: Frame[] = []
@@ -528,12 +867,161 @@ describe("SessionService", () => {
     expect(missing.error?.code).toBe("not_found")
   })
 
+  test("commands.list without a session lists the named agent's `/` list for a draft; an unknown agent is not_found", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rudder-cmd-draft-")))
+    try {
+      const store = new Store(":memory:")
+      const service = new SessionService(store, createFakeAdapter(), () => {}, { workspaceRoot: root })
+      const outside = await service.invoke("commands.list", { agent: "fake", cwd: "/etc" }, "d0")
+      expect(outside.error?.code).toBe("forbidden")
+      const listed = await service.invoke("commands.list", { agent: "fake", cwd: root }, "d1")
+      expect(listed.type).toBe("result")
+      const commands = (listed.result as { commands: Array<{ insert: string }> }).commands
+      expect(commands.map((command) => command.insert)).toEqual(["$explain", "$review", "$test"])
+      const unknown = await service.invoke("commands.list", { agent: "nope", cwd: root }, "d2")
+      expect(unknown.error?.code).toBe("not_found")
+      const neither = await service.invoke("commands.list", {}, "d3")
+      expect(neither.error?.code).toBe("not_found")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("unknown method errors", async () => {
     const store = new Store(":memory:")
     const service = new SessionService(store, createFakeAdapter(), () => {})
     const frame = await service.invoke("nope", {}, "x")
     expect(frame.type).toBe("error")
     expect(frame.error?.code).toBe("unknown_method")
+  })
+
+  test.each([
+    ["rm -rf build", "irreversible"],
+    ["ls", "normal"],
+  ] as const)("risk: approval %p is stored and pushed as %p", async (detail, risk) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-risk-")))
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const notices: Array<{ risk?: string }> = []
+    const adapter = createFakeAdapter()
+    adapter.reply = async (_text, ctx) => {
+      await ctx.askPermission({ tool: "Bash", kind: "execute", title: "Run", detail, options: FAKE_PERMISSION_OPTIONS })
+    }
+    const service = new SessionService(store, adapter, (frame) => events.push(frame), {
+      workspaceRoot: cwd,
+      push: (notice) => void notices.push(notice),
+    })
+    try {
+      const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+      await service.invoke("message.send", { sessionId, text: "go" }, "r1")
+      await waitFor(() => events.some((e) => e.name === "permission.asked"))
+      const permission = payload(events.find((e) => e.name === "permission.asked")!).permission as { risk?: string }
+      expect(permission.risk).toBe(risk)
+      expect(notices.find((n) => (n as { kind?: string }).kind === "permission")?.risk).toBe(risk)
+    } finally {
+      await service.shutdown()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  test.each([
+    ["rm -rf build", "irreversible", true],
+    ["ls", "normal", false],
+  ] as const)("risk: approval %p arms the live card once, view-only %p", async (detail, risk, viewOnly) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-risk-card-")))
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const notices: Array<{ kind?: string; risk?: string }> = []
+    const armed: Array<{ viewOnly?: boolean }> = []
+    const adapter = createFakeAdapter()
+    adapter.reply = async (_text, ctx) => {
+      await ctx.askPermission({ tool: "Bash", kind: "execute", title: "Run", detail, options: FAKE_PERMISSION_OPTIONS })
+    }
+    // Every other card hook is a no-op; only the approval is counted.
+    const card = new Proxy({} as Record<string, unknown>, {
+      get: (_target, name) =>
+        name === "armPermission"
+          ? (_session: string, _request: unknown, _send: unknown, options: { viewOnly?: boolean } = {}) => {
+              armed.push(options)
+              return new Set<string>()
+            }
+          : () => new Set<string>(),
+    }) as unknown as LiveCardNotifier
+    const service = new SessionService(store, adapter, (frame) => events.push(frame), {
+      workspaceRoot: cwd,
+      push: (notice) => void notices.push(notice),
+      card,
+    })
+    try {
+      const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+      await service.invoke("message.send", { sessionId, text: "go" }, "r1")
+      await waitFor(() => events.some((e) => e.name === "permission.asked"))
+      expect(armed.length).toBe(1)
+      expect(armed[0]!.viewOnly === true).toBe(viewOnly)
+      // The banner is still pushed (a view-only card covers no device), carrying the tier for its category.
+      expect(notices.find((n) => n.kind === "permission")?.risk).toBe(risk)
+    } finally {
+      await service.shutdown()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  // v182 2304 defense in depth: the card, island and notification answer with `{ allow }`; only the app names an option.
+  test.each([
+    [{ allow: true }, "forbidden"],
+    [{ allow: false }, null],
+    [{ optionId: "allow_once" }, null],
+  ] as const)("risk: an irreversible approval answered %p is refused with %p", async (answer, code) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-risk-answer-")))
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const adapter = createFakeAdapter()
+    adapter.reply = async (_text, ctx) => {
+      await ctx.askPermission({ tool: "Bash", kind: "execute", title: "Run", detail: "rm -rf build", options: FAKE_PERMISSION_OPTIONS })
+    }
+    const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: cwd })
+    try {
+      const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+      await service.invoke("message.send", { sessionId, text: "go" }, "r1")
+      await waitFor(() => events.some((e) => e.name === "permission.asked"))
+      const id = payload(events.find((e) => e.name === "permission.asked")!).id as string
+      const frame = await service.invoke("permission.respond", { id, ...answer }, "r2")
+      if (code) {
+        expect(frame.error?.code).toBe(code)
+        // Still waiting: the refused allow did not settle it, and the app can still approve it.
+        expect(service.awaitsAnswer(id)).toBe(true)
+        const fromApp = await service.invoke("permission.respond", { id, optionId: "allow_once" }, "r3")
+        expect(fromApp.type).toBe("result")
+      } else {
+        expect(frame.type).toBe("result")
+        expect(service.awaitsAnswer(id)).toBe(false)
+      }
+    } finally {
+      await service.shutdown()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  test("risk: a normal approval still takes a bare allow from the card", async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-risk-normal-")))
+    const store = new Store(":memory:")
+    const events: Frame[] = []
+    const adapter = createFakeAdapter()
+    adapter.reply = async (_text, ctx) => {
+      await ctx.askPermission({ tool: "Bash", kind: "execute", title: "Run", detail: "ls", options: FAKE_PERMISSION_OPTIONS })
+    }
+    const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: cwd })
+    try {
+      const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+      await service.invoke("message.send", { sessionId, text: "go" }, "r1")
+      await waitFor(() => events.some((e) => e.name === "permission.asked"))
+      const id = payload(events.find((e) => e.name === "permission.asked")!).id as string
+      const frame = await service.invoke("permission.respond", { id, allow: true }, "r2")
+      expect(frame.type).toBe("result")
+    } finally {
+      await service.shutdown()
+      rmSync(cwd, { recursive: true, force: true })
+    }
   })
 
   test("asks permission then continues after allow", async () => {
@@ -855,8 +1343,8 @@ describe("SessionService", () => {
     const hidden = await service.invoke("fs.list", { path: ".config" }, "a9b")
     expect(hidden.error).toEqual({
       code: "forbidden",
-      message: "隐藏文件（以 . 开头）不对手机开放",
-      copy: { code: "hidden_path", text: "隐藏文件（以 . 开头）不对手机开放" },
+      message: "暂不支持访问隐藏文件（以 . 开头）",
+      copy: { code: "hidden_path", text: "暂不支持访问隐藏文件（以 . 开头）" },
     })
 
     const hello = await service.invoke("hello", {}, "a10")
@@ -916,4 +1404,274 @@ describe("pickPermissionOption", () => {
   test("an explicit option id still picks that option", () => {
     expect(pickPermissionOption(grok, { optionId: "always-allow" })?.id).toBe("always-allow")
   })
+})
+
+test("approvalRpcsReadAndWriteTheSwitch", async () => {
+  const store = new Store(":memory:")
+  const service = new SessionService(store, createFakeAdapter(), () => {})
+  const now = Date.now()
+  store.putDevice({ id: "old", session_key: "old-key", name: "iPhone", created_at: now - 25 * 3_600_000, push_token: null })
+  store.putDevice({ id: "new", session_key: "new-key", name: "iPad", created_at: now - 60_000, push_token: null })
+  store.putDevice({ id: "mac", session_key: "mac-key", name: "Mac", created_at: now, push_token: null, kind: "mac" })
+  expect((await service.invoke("computer.approval.get", {}, "g1", { deviceKey: "new-key" })).result).toEqual({ required: false })
+  expect((await service.invoke("computer.approval.set", { required: true }, "s1", { deviceKey: "old-key" })).result).toEqual({ required: true })
+  expect((await service.invoke("computer.approval.get", {}, "g2", { deviceKey: "new-key" })).result).toEqual({ required: true })
+  for (const key of ["new-key", "mac-key"]) {
+    const refused = await service.invoke("computer.approval.set", { required: false }, "s2", { deviceKey: key })
+    expect(refused).toMatchObject({ id: "s2", type: "error", error: { code: "too_new" } })
+  }
+  expect(await service.invoke("computer.approval.set", { required: "yes" }, "s3", { deviceKey: "old-key" })).toMatchObject({ type: "error", error: { code: "invalid" } })
+  expect(await service.invoke("computer.approval.set", { required: false }, "s4", {})).toMatchObject({ type: "error", error: { code: "forbidden" } })
+  expect((await service.invoke("computer.approval.get", {}, "g3", { deviceKey: "new-key" })).result).toEqual({ required: true })
+})
+
+test("device.revoke enforces 24h too_new guard when an older device exists while keeping self-revoke allowed", async () => {
+  const store = new Store(":memory:")
+  const service = new SessionService(store, createFakeAdapter(), () => {})
+  const now = Date.now()
+  store.putDevice({ id: "old", session_key: "old-key", name: "Old iPhone", created_at: now - 2 * 3_600_000, push_token: null })
+  store.putDevice({ id: "young", session_key: "young-key", name: "New iPad", created_at: now - 60_000, push_token: null })
+  store.putDevice({ id: "established", session_key: "est-key", name: "Est Mac", created_at: now - 25 * 3_600_000, push_token: null, kind: "mac" })
+
+  // Unpaired/missing caller is refused.
+  expect(await service.invoke("device.revoke", { id: "old" }, "r0")).toMatchObject({ type: "error", error: { code: "forbidden" } })
+  // Young (<24h) device cannot revoke another device while older devices exist.
+  expect(await service.invoke("device.revoke", { id: "old" }, "r1", { deviceKey: "young-key" })).toMatchObject({ type: "error", error: { code: "too_new" } })
+  expect(await service.invoke("device.revoke", { id: "established" }, "r2", { deviceKey: "young-key" })).toMatchObject({ type: "error", error: { code: "too_new" } })
+  expect(store.deviceById("old")).not.toBeNull()
+  // Self-revoke remains allowed for young device.
+  expect((await service.invoke("device.revoke", { id: "young" }, "r3", { deviceKey: "young-key" })).result).toEqual({ ok: true })
+  expect(store.deviceById("young")).toBeNull()
+  // Established (>=24h) device can revoke an older device (or any other).
+  store.putDevice({ id: "oldest", session_key: "oldest-key", name: "First", created_at: now - 48 * 3_600_000, push_token: null })
+  expect((await service.invoke("device.revoke", { id: "oldest" }, "r4", { deviceKey: "est-key" })).result).toEqual({ ok: true })
+  expect(store.deviceById("oldest")).toBeNull()
+})
+
+test("device.revoke purges pending introduction tokens for the revoked account member only", async () => {
+  const store = new Store(":memory:")
+  const service = new SessionService(store, createFakeAdapter(), () => {})
+  const now = Date.now()
+  store.putDevice({ id: "est", session_key: "est-key", name: "Est Mac", created_at: now - 25 * 3_600_000, push_token: null, kind: "mac" })
+  store.putDevice({ id: "acct-a", session_key: "a-key", name: "Account Phone", created_at: now - 60_000, push_token: null, account_member_id: "m-a" })
+  mintIntroductionToken(store, now + 60_000, now, "m-a")
+  const kept = mintIntroductionToken(store, now + 60_000, now, "m-b")
+
+  expect((await service.invoke("device.revoke", { id: "acct-a" }, "r5", { deviceKey: "est-key" })).result).toEqual({ ok: true })
+  expect(store.deviceById("acct-a")).toBeNull()
+  expect(introductionTokens(store)).toEqual([kept.token])
+})
+
+test("watch.session and watch.home: pending approval, then the folded last reply", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-watch-")))
+  const store = new Store(":memory:")
+  const events: Frame[] = []
+  const adapter = createFakeAdapter()
+  adapter.reply = async (_text, ctx) => {
+    await ctx.askPermission({ tool: "Bash", kind: "execute", title: "Run", detail: "rm -rf build", options: FAKE_PERMISSION_OPTIONS })
+    await ctx.emit({ type: "text", id: "t1", text: "Done.\n```\nx\n```" })
+  }
+  const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: cwd })
+  try {
+    const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+    await service.invoke("message.send", { sessionId, text: "go" }, "w0")
+    await waitFor(() => events.some((e) => e.name === "permission.asked"))
+    const session = (await service.invoke("watch.session", { sessionId }, "w1")).result as { state: string; permission: { id: string; risk: string; options: Array<{ kind: string }> } }
+    expect(session.state).toBe("needsYou")
+    expect(session.permission.risk).toBe("irreversible")
+    expect(session.permission.options.some((option) => option.kind.includes("always"))).toBe(false)
+    const home = (await service.invoke("watch.home", {}, "w2")).result as { version: number; items: Array<{ sessionId: string; needs?: string }> }
+    expect(home.items[0]).toMatchObject({ sessionId, needs: "permission" })
+    expect(home.version).toBe(store.sessionVersion())
+    // The refresher asks on every broadcast: the count comes from the pending maps, not a scan of every session.
+    const listSessions = store.listSessions.bind(store)
+    let scans = 0
+    store.listSessions = (...args) => {
+      scans += 1
+      return listSessions(...args)
+    }
+    expect(service.needsYouCount()).toBe(1)
+    expect(scans).toBe(0)
+    store.listSessions = listSessions
+    // An irreversible step is approved by naming its option (the app); a bare allow from a card is refused (v182 2304).
+    await service.invoke("permission.respond", { id: session.permission.id, optionId: "allow_once" }, "w3")
+    await waitFor(() => events.some((e) => e.name === "agent.status" && payload(e).sessionId === sessionId && payload(e).status === "idle"))
+    const done = (await service.invoke("watch.session", { sessionId }, "w4")).result as { state: string; lastReply: { codeBlocks: number } }
+    expect(done.state).toBe("done")
+    expect(done.lastReply.codeBlocks).toBe(1)
+    expect((await service.invoke("watch.session", { sessionId: "nope" }, "w5")).error?.code).toBe("not_found")
+    expect(service.needsYouCount()).toBe(0)
+  } finally {
+    await service.shutdown()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+const WATCH_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAADAAEABf4C/tzMWecAAAAASUVORK5CYII=",
+  "base64",
+)
+
+test("watch.session: the last reply keeps its own turn's pictures, also while a newer turn has no text yet", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-watch-img-")))
+  const store = new Store(":memory:")
+  const events: Frame[] = []
+  const adapter = createFakeAdapter()
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  let turn = 0
+  adapter.reply = async (_text, ctx) => {
+    turn += 1
+    if (turn === 1) {
+      await ctx.emit({ type: "image", id: "img1", name: "a.png", mediaType: "image/png", width: 1, height: 1, bytes: new Uint8Array(WATCH_PNG) })
+      ctx.emit({ type: "text", id: "t1", text: "Here it is." })
+    } else {
+      ctx.emit({ type: "reasoning", id: "r2", text: "thinking", done: false, startedAt: Date.now() })
+      await gate
+    }
+  }
+  const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: cwd })
+  const watch = async (id: string) => (await service.invoke("watch.session", { sessionId: id }, `w-${Math.random()}`)).result as { state: string; lastReply?: { text: string; images: Array<{ id: string; width: number; height: number }> } }
+  try {
+    const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+    await service.invoke("message.send", { sessionId, text: "one" }, "i1")
+    await waitFor(() => events.some((e) => e.name === "agent.status" && payload(e).sessionId === sessionId && payload(e).status === "idle"))
+    const first = await watch(sessionId)
+    expect(first.lastReply?.text).toBe("Here it is.")
+    expect(first.lastReply?.images.map((image) => image.width)).toEqual([1])
+    await service.invoke("message.send", { sessionId, text: "two" }, "i2")
+    await waitFor(() => events.some((e) => e.name === "agent.status" && payload(e).sessionId === sessionId && payload(e).status === "running" && turn === 2))
+    const second = await watch(sessionId)
+    expect(second.state).toBe("running")
+    expect(second.lastReply?.text).toBe("Here it is.")
+    expect(second.lastReply?.images).toHaveLength(1)
+    release()
+  } finally {
+    release()
+    await service.shutdown()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test("watch.session: with two open approvals the oldest one is shown", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-watch-two-")))
+  const store = new Store(":memory:")
+  const events: Frame[] = []
+  const adapter = createFakeAdapter()
+  adapter.reply = async (_text, ctx) => {
+    void ctx.askPermission({ tool: "Bash", kind: "execute", title: "first", detail: "ls first", options: FAKE_PERMISSION_OPTIONS })
+    void ctx.askPermission({ tool: "Bash", kind: "execute", title: "second", detail: "ls second", options: FAKE_PERMISSION_OPTIONS })
+    await new Promise((resolve) => setTimeout(resolve, 300))
+  }
+  const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: cwd })
+  try {
+    const sessionId = store.createSession({ title: "t", agent: "claude", cwd }).id
+    await service.invoke("message.send", { sessionId, text: "go" }, "o1")
+    await waitFor(() => events.filter((e) => e.name === "permission.asked").length === 2)
+    const view = (await service.invoke("watch.session", { sessionId }, "o2")).result as { permission: { title: string } }
+    expect(view.permission.title).toBe("first")
+  } finally {
+    await service.shutdown()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test("watch.home, watch.session, and needsYouCount project protocol & inferred replyCards and bump session_version", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-watch-replycard-")))
+  const store = new Store(":memory:")
+  const events: Frame[] = []
+  let mode: "protocol" | "inferred" | "plain" = "protocol"
+  let release: () => void = () => {}
+  const adapter = createFakeAdapter()
+  adapter.reply = async (_text, ctx) => {
+    if (mode === "protocol") {
+      ctx.emit({
+        type: "text",
+        id: "proto-1",
+        text: "Answer:",
+        replyQuestions: [
+          { question: "Ship?", options: [{ label: "Now" }, { label: "Wait" }], multiSelect: false, allowsOther: true },
+        ],
+      })
+      await new Promise<void>((resolve) => { release = resolve })
+    } else if (mode === "inferred") {
+      ctx.emit({ type: "text", id: "inf-1", text: "请选择：\n1. 合并进 main（推荐）\n2. 保留分支" })
+    } else {
+      ctx.emit({ type: "text", id: "plain-1", text: "好的，已合并。" })
+    }
+  }
+  const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: cwd })
+  try {
+    store.putDevice({ id: "watch-1", session_key: "w-key", name: "Watch", created_at: Date.now(), push_token: null, kind: "watch" })
+    store.putDevice({ id: "phone-1", session_key: "p-key", name: "Phone", created_at: Date.now(), push_token: null, kind: "phone" })
+    const sessionId = store.createSession({ title: "card test", agent: "codex", cwd }).id
+
+    const v0 = store.sessionVersion()
+    await service.invoke("message.send", { sessionId, text: "go" }, "s1")
+    await waitFor(() => !!store.getMessage("proto-1"))
+
+    const vProto = store.sessionVersion()
+    expect(vProto).toBeGreaterThan(v0)
+    expect(service.needsYouCount()).toBe(1)
+
+    const protoHome = (await service.invoke("watch.home", {}, "h1")).result as { items: Array<Record<string, unknown>> }
+    expect(protoHome.items[0]).toMatchObject({ sessionId, state: "needsYou", needs: "question" })
+    expect(protoHome.items[0]).not.toHaveProperty("hasChoices")
+
+    const protoSession = (await service.invoke("watch.session", { sessionId }, "w1")).result as {
+      state: string
+      question?: { id: string; status: string }
+      replyCard?: { id: string; origin: string; kind: string; status: string }
+    }
+    expect(protoSession.state).toBe("needsYou")
+    expect(protoSession.question).toMatchObject({ id: "proto-1", status: "pending" })
+    expect(protoSession.replyCard).toMatchObject({ id: "proto-1", origin: "protocol", kind: "question", status: "pending" })
+
+    release()
+    await waitFor(() => events.some((e) => e.name === "agent.status" && payload(e).status === "idle"))
+
+    mode = "inferred"
+    await service.invoke("message.send", { sessionId, text: "options" }, "s2")
+    await waitFor(() => store.getSession(sessionId)?.status === "idle" && !!store.getMessage("inf-1"))
+    const vInferred = store.sessionVersion()
+    expect(vInferred).toBeGreaterThan(vProto)
+    expect(service.needsYouCount()).toBe(0)
+
+    const choiceHome = (await service.invoke("watch.home", {}, "h2")).result as { items: Array<Record<string, unknown>> }
+    expect(choiceHome.items[0]).toMatchObject({ sessionId, state: "done", hasChoices: true })
+
+    const choiceSession = (await service.invoke("watch.session", { sessionId }, "w2")).result as {
+      state: string
+      replyCard?: { id: string; origin: string; kind: string; status: string }
+    }
+    expect(choiceSession.state).toBe("done")
+    expect(choiceSession.replyCard).toMatchObject({ id: "inf-1", origin: "inferred", kind: "choice", status: "pending" })
+
+    mode = "plain"
+    const res = await service.invoke("message.send", {
+      sessionId,
+      text: "合并进 main",
+      clientMessageId: crypto.randomUUID(),
+      replyCardAnswer: { cardId: "inf-1", itemId: "1", optionId: "1" },
+    }, "s3", { deviceKey: "w-key" })
+    expect(res.type).toBe("result")
+    expect(store.sessionVersion()).toBeGreaterThan(vInferred)
+    await waitFor(() => store.getSession(sessionId)?.status === "idle" && !!store.getMessage("plain-1"))
+
+    const receiptView = (await service.invoke("watch.session", { sessionId, receiptId: "inf-1" }, "w3")).result as {
+      state: string
+      replyCard?: { id: string; status: string; selectedOptionIds?: Record<string, string[]>; answeredBy?: { kind: string } }
+    }
+    expect(receiptView.state).toBe("done")
+    expect(receiptView.replyCard).toMatchObject({
+      id: "inf-1",
+      status: "answered",
+      selectedOptionIds: { "1": ["1"] },
+      answeredBy: { kind: "watch" },
+    })
+  } finally {
+    release()
+    await service.shutdown()
+    rmSync(cwd, { recursive: true, force: true })
+  }
 })

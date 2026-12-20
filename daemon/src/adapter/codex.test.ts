@@ -1,11 +1,15 @@
-import { closeSync, existsSync, ftruncateSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, ftruncateSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, test } from "bun:test"
-import { CODEX_PERMISSION_OPTIONS, codexPermissionOptions, createCodexAdapter, type CodexAdapterOptions } from "./codex"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { CODEX_PERMISSION_OPTIONS, codexHistoryEntries, codexPermissionOptions, createCodexAdapter, type CodexAdapterOptions } from "./codex"
 import { BUILTIN_AGENTS } from "./index"
-import type { AdapterContext, AgentAdapter, AgentEvent, PermissionRequest, QuestionRequest } from "./types"
+import { ProcessLifecycleLog } from "./process-supervisor"
+import { BackgroundListSkipped, type AdapterContext, type AgentAdapter, type AgentEvent, type PermissionRequest, type QuestionRequest } from "./types"
 import { callMatch } from "../v32"
+import { historyRows } from "../handoff/history"
+import { scaled } from "../test-support/wait"
+import { mergeDefault } from "../session/effective-settings"
 
 const FIXTURES = join(import.meta.dir, "fixtures", "codex")
 const FAKE_SERVER = join(FIXTURES, "fake-app-server.ts")
@@ -82,7 +86,7 @@ const lastTool = (events: AgentEvent[], id: string) => toolStates(events, id).at
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(10)
   }
 }
@@ -142,11 +146,13 @@ describe("codex adapter (offline replay)", () => {
     await adapter.reply("Read hello.txt", first.ctx)
 
     expect(of(first.events, "native")).toEqual([{ type: "native", nativeId: "thr-basic" }])
-    expect(of(first.events, "text").map((event) => [event.id, event.text])).toEqual([
-      ["codex:thr-basic:msg_b1", "Reading "],
-      ["codex:thr-basic:msg_b1", "Reading the file."],
-      ["codex:thr-basic:msg_b2", "pelican"],
-      ["codex:thr-basic:msg_b2", "pelican-42"],
+    expect(of(first.events, "text").map((event) => [event.id, event.text, event.phase])).toEqual([
+      ["codex:thr-basic:msg_b1", "Reading ", undefined],
+      ["codex:thr-basic:msg_b1", "Reading the file.", undefined],
+      ["codex:thr-basic:msg_b1", "Reading the file.", "commentary"],
+      ["codex:thr-basic:msg_b2", "pelican", undefined],
+      ["codex:thr-basic:msg_b2", "pelican-42", undefined],
+      ["codex:thr-basic:msg_b2", "pelican-42", "final"],
     ])
     expect(of(first.events, "reasoning")).toEqual([])
     const command = "codex:thr-basic:exec-b1"
@@ -158,6 +164,7 @@ describe("codex adapter (offline replay)", () => {
       output: "The secret word is: pelican-42\nls: /missing: No such file or directory\n",
       exitCode: 1,
     })
+    expect(of(first.events, "contextSnapshot").map((event) => event.used)).toEqual([27757, 34058, 34154])
     // 3 model requests, last re-reported once: input excludes cached (95710 - 61312).
     expect(of(first.events, "usage")).toEqual([
       {
@@ -207,8 +214,8 @@ describe("codex adapter (offline replay)", () => {
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
       sandboxPolicy: WORKSPACE_WRITE,
-      summary: "detailed",
     })
+    expect(turns[0]).not.toHaveProperty("summary")
     // Unknown server request: answered with a JSON-RPC error so the turn does not hang.
     expect(answerTo(wire, 0)?.error).toMatchObject({ code: -32601, message: expect.stringContaining("item/tool/call") })
   })
@@ -313,7 +320,8 @@ describe("codex adapter (offline replay)", () => {
     expect(new Set(reasoning.map((event) => event.id))).toEqual(new Set(["codex:thr-reason:rs_r1"]))
     expect(of(events, "usage")[0]?.usage).toMatchObject({ reasoningTokens: 70, contextSize: 475000 })
     expect(requests(log(), "thread/start")[0]).toMatchObject({ model: "gpt-6.1-sol" })
-    expect(requests(log(), "turn/start")[0]).toMatchObject({ model: "gpt-6.1-sol", effort: "high", summary: "detailed" })
+    expect(requests(log(), "turn/start")[0]).toMatchObject({ model: "gpt-6.1-sol", effort: "high" })
+    expect(requests(log(), "turn/start")[0]).not.toHaveProperty("summary")
     expect(requests(log(), "turn/start")[0]).not.toHaveProperty("serviceTier")
   })
 
@@ -336,11 +344,95 @@ describe("codex adapter (offline replay)", () => {
     const run = context()
     await adapter.reply("Choose a record", run.ctx)
     const texts = of(run.events, "text")
-    expect(texts.at(-2)).toMatchObject({
+    expect(texts.filter((event) => event.id.endsWith(":ask-1")).at(-1)).toMatchObject({
       id: "codex:thr-async-question:ask-1",
       replyChoices: ["Keep both (Recommended)", "Keep one"],
     })
-    expect(texts.at(-1)).toMatchObject({ id: "codex:thr-async-question:follow-up", text: "I am ready to continue." })
+    expect(texts.at(-1)).toMatchObject({ id: "codex:thr-async-question:follow-up", text: "I am ready to continue.", phase: "final" })
+  })
+
+  test("emits replyQuestions for multi-question Codex async messages while keeping legacy single-question fields", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-multi-"))
+    const scriptPath = join(dir, "multi.jsonl")
+    const logPath = join(dir, "log.jsonl")
+    const lines = [
+      { expect: "initialize", result: { userAgent: "rudder/0.168.0" } },
+      { expect: "initialized" },
+      { expect: "thread/start", result: { thread: { id: "thr-async-multi", turns: [] } } },
+      { expect: "turn/start", result: { turn: { id: "turn-async-multi", status: "inProgress" } } },
+      { send: { method: "item/started", params: { threadId: "thr-async-multi", turnId: "turn-async-multi", item: { type: "agentMessage", id: "ask-2", text: "" } } } },
+      { send: { method: "item/agentMessage/delta", params: { threadId: "thr-async-multi", turnId: "turn-async-multi", itemId: "ask-2", delta: "Answer both:" } } },
+      {
+        send: {
+          method: "item/completed",
+          params: {
+            threadId: "thr-async-multi",
+            turnId: "turn-async-multi",
+            item: {
+              type: "agentMessage",
+              id: "ask-2",
+              text: "Answer both:",
+              delivery: "async",
+              questions: [
+                { title: "Scope?", options: ["Same", "Full"] },
+                { title: "Verify?", options: ["Same", "Manual"] },
+              ],
+            },
+          },
+        },
+      },
+      { send: { method: "turn/completed", params: { threadId: "thr-async-multi", turn: { id: "turn-async-multi", status: "completed" } } } },
+    ]
+    writeFileSync(scriptPath, lines.map((entry) => JSON.stringify(entry)).join("\n"))
+    const adapter = createCodexAdapter({ spec: SPEC, command: [process.execPath, FAKE_SERVER, scriptPath, logPath] })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const run = context()
+    await adapter.reply("Need answers", run.ctx)
+    const askEvent = of(run.events, "text").filter((event) => event.id.endsWith(":ask-2")).at(-1)
+    expect(askEvent).toBeDefined()
+    expect(askEvent!.replyChoices).toBeUndefined()
+    expect(askEvent!.replyQuestion).toBeUndefined()
+    expect(askEvent!.replyQuestions).toHaveLength(2)
+    expect(askEvent!.replyQuestions![0]!.options.map((o) => o.label)).toEqual(["Same", "Full"])
+    expect(askEvent!.replyQuestions![1]!.options.map((o) => o.label)).toEqual(["Same", "Manual"])
+
+    const entries = codexHistoryEntries("thr-async-multi", {
+      id: "ask-2",
+      type: "agentMessage",
+      text: "Answer both:",
+      delivery: "async",
+      questions: [
+        { title: "Scope?", options: ["Same", "Full"] },
+        { title: "Verify?", options: ["Same", "Manual"] },
+      ],
+    })
+    const rows = historyRows(entries)
+    const payload = JSON.parse(rows[0]!.payload)
+    expect(payload.replyChoices).toBeUndefined()
+    expect(payload.replyQuestion).toBeUndefined()
+    expect(payload.replyCard).toMatchObject({
+      version: 1,
+      id: "codex:thr-async-multi:ask-2",
+      origin: "protocol",
+      kind: "question",
+      status: "expired",
+    })
+    expect(payload.replyCard.items).toHaveLength(2)
+  })
+
+  test("restores structured options and reply identity from Codex history", () => {
+    const entries = codexHistoryEntries("thread", {
+      id: "question", type: "agentMessage", text: "Which?", delivery: "async",
+      questions: [{ title: "Which?", options: ["Both", "One"] }],
+    })
+    const rows = historyRows(entries)
+    expect(JSON.parse(rows[0]!.payload)).toMatchObject({
+      replyGroupId: "codex:thread:question", replyChoices: ["Both", "One"],
+    })
   })
 
   // Plan 2026-11-17-agent-questions Task 2 (shapes from recorded/ask-default.jsonl and recorded/elicit-form.jsonl).
@@ -356,7 +448,8 @@ describe("codex adapter (offline replay)", () => {
     await adapter.reply("ask", run.ctx)
     expect(asked).toHaveLength(1)
     expect(asked[0]!.questions).toEqual([
-      { question: "Which color do you prefer: red or blue?", header: "Color", multiSelect: false, allowsOther: true,
+      { question: "Which color do you prefer: red or blue?", nativeId: "color_choice",
+        header: "Color", multiSelect: false, allowsOther: true,
         options: [{ label: "Red", description: "Choose red." }, { label: "Blue", description: "Choose blue." }] },
     ])
     expect(answerTo(log(), 0)?.result).toEqual({ answers: { color_choice: { answers: ["Red"] }, token: { answers: [] } } })
@@ -449,8 +542,8 @@ describe("codex adapter (offline replay)", () => {
     expect(codes).toEqual(["mcp_form_unsupported", "question_secret_skipped"])
   })
 
-  test("the built-in Codex command turns on request_user_input outside plan mode", () => {
-    expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === "codex")!.command).toEqual(["codex", "app-server", "-c", "features.default_mode_request_user_input=true"])
+  test("the built-in Codex command follows the CLI's own config without extra feature flags", () => {
+    expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === "codex")!.command).toEqual(["codex", "app-server"])
   })
 
   test.each([
@@ -482,18 +575,16 @@ describe("codex adapter (offline replay)", () => {
     expect(answerTo(log(), 0)).toEqual({ jsonrpc: "2.0", id: 0, result: { decision: "accept" } })
   })
 
-  test("after the parent turn, only a direct subagent's end offers a continuation, never a grandchild's", async () => {
+  test("after the parent turn, a finished subagent does not start an unsolicited extra turn", async () => {
     const { adapter } = replay("subagent-late")
     const offers: import("./types").ContinuationOffer[] = []
     adapter.setContinuationSink!((offer) => offers.push(offer) > 0)
     await adapter.reply("Check with a subagent", context({ executionIdentity: { sessionId: "rudder-1", turnId: "t1", generation: 0, agentId: "codex" } }).ctx)
-    const deadline = Date.now() + 2000
-    while (offers.length === 0 && Date.now() < deadline) await Bun.sleep(10)
-    await Bun.sleep(50)
-    expect(offers.map((offer) => [offer.key, offer.detail, offer.delivery])).toEqual([["thr-child", "Subagent finished:\nCHILD", "message_text"]])
+    await Bun.sleep(80)
+    expect(offers).toEqual([])
   })
 
-  test("a subagent that ends during a later turn of its parent's thread offers a continuation, not a silent drop", async () => {
+  test("a subagent that ends during a later turn of its parent's thread does not start an extra continuation turn", async () => {
     // Frame shapes from recorded/wake-child.jsonl (codex 0.169): the child's end only reaches its own thread; the
     // parent thread gets no item or turn for it.
     const { adapter } = replay("subagent-other-turn")
@@ -504,10 +595,8 @@ describe("codex adapter (offline replay)", () => {
     expect(offers).toEqual([])
     const second = context({ nativeId: "thr-other", executionIdentity: identity("t2") })
     await adapter.reply("Something else", second.ctx)
-    await Bun.sleep(50)
-    expect(offers.map((offer) => [offer.key, offer.detail, offer.delivery, offer.identity.nativeSessionId])).toEqual([
-      ["thr-other-child", "Subagent finished:\nCHILD_DONE", "message_text", "thr-other"],
-    ])
+    await Bun.sleep(80)
+    expect(offers).toEqual([])
     // The child's words are not the second turn's reply, and it draws no card of its own there.
     expect(of(second.events, "text").map((event) => event.text)).toEqual(["Second answer."])
     expect(second.events.filter((event) => event.type === "tool")).toEqual([])
@@ -658,14 +747,27 @@ describe("codex adapter (offline replay)", () => {
   })
 
   test("turn/completed while the thread is still active waits for its idle", async () => {
-    const { adapter } = replay("completed-active")
+    const { adapter, log } = replay("completed-active")
     const run = context()
     const started = Date.now()
     await adapter.reply("go", run.ctx)
     expect(Date.now() - started).toBeGreaterThanOrEqual(350)
     expect(of(run.events, "text").map((event) => event.text)).toEqual(["done"])
+    expect(requests(log(), "thread/read")).toEqual([])
     expect(run.events.at(-1)).toMatchObject({ type: "lifecycle", phase: "terminal", terminalStatus: "completed", pendingFinalization: false })
   })
+
+  test("a completed Codex turn reconciles idle when the status notification was missed", async () => {
+    const { adapter, log } = replay("completed-stale-active")
+    const run = context()
+    await Promise.race([
+      adapter.reply("go", run.ctx),
+      Bun.sleep(8_000).then(() => { throw new Error("the completed turn remained active") }),
+    ])
+    expect(requests(log(), "thread/read")).toEqual([{ threadId: "thr-busy" }, { threadId: "thr-busy" }])
+    expect(of(run.events, "text").map((event) => event.text)).toEqual(["done"])
+    expect(run.events.at(-1)).toMatchObject({ type: "lifecycle", phase: "terminal", terminalStatus: "completed", pendingFinalization: false })
+  }, 9_000)
 
   test("a turn whose turn/completed is in refuses a steer", async () => {
     const { adapter, log } = replay("completed-active")
@@ -713,11 +815,11 @@ describe("codex adapter (offline replay)", () => {
     expect(asked[0]!.toolId).toBeUndefined()
     await waitFor(() => answerTo(log(), 0) !== undefined)
     expect(answerTo(log(), 0)).toEqual({ jsonrpc: "2.0", id: 0, result: { decision: "accept" } })
-    // Nothing was sent to Codex for the continuation itself; the child's end then wakes the parent as before.
+    // Nothing was sent to Codex for the continuation itself, and the child's completion does not open an extra turn.
     expect(requests(log(), "turn/start")).toHaveLength(1)
     expect(of(later.events, "replyDisposition")).toEqual([{ type: "replyDisposition", value: "not_applicable", nativeMessageIds: [] }])
-    await waitFor(() => offers.length === 2)
-    expect(offers[1]).toMatchObject({ key: "thr-child", delivery: "message_text", detail: "Subagent finished:\nCHILD_DONE" })
+    await Bun.sleep(80)
+    expect(offers).toHaveLength(1)
   })
 
   test("a subagent's card still open when its parent's turn ends moves to a continuation instead of going unanswered", async () => {
@@ -778,6 +880,29 @@ describe("codex adapter (offline replay)", () => {
     expect(of(run.events, "text").at(-1)?.text).toBe("done CHERRY")
     expect(await adapter.steer!("s1", "late")).toBe(false)
     expect(await adapter.steer!("other", "none")).toBe(false)
+  })
+
+  test("steer sends image attachments as localImage entries", async () => {
+    const { adapter, log } = replay("steer")
+    let steered: Promise<boolean> | undefined
+    const run = context({}, (event) => {
+      if (event.type === "tool" && event.status === "running" && !steered) {
+        steered = adapter.steer!("s1", "Also inspect this.", [{ path: "/tmp/shot.png", mediaType: "image/png", bytes: 4 }])
+      }
+    })
+    await adapter.reply("sleep 6", run.ctx)
+    expect(await steered).toBe(true)
+    expect(requests(log(), "turn/steer")).toEqual([
+      {
+        threadId: "thr-steer",
+        expectedTurnId: "turn-s1",
+        clientUserMessageId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+        input: [
+          { type: "text", text: "Also inspect this.", text_elements: [] },
+          { type: "localImage", path: "/tmp/shot.png" },
+        ],
+      },
+    ])
   })
 
   test("after an app-server crash the next turn respawns and resumes the thread", async () => {
@@ -997,8 +1122,8 @@ if (m.method === "initialize" || m.method === "account/read") console.log(JSON.s
     const { adapter } = replay("logged-out")
     expect(await adapter.detect!()).toEqual({
       available: false,
-      reason: "Codex 未登录：在电脑上运行 codex login",
-      reasonCopy: { code: "agent_signed_out", args: { agent: "Codex", command: "codex login" }, text: "Codex 未登录：在电脑上运行 codex login" },
+      reason: "Codex 未登录。请在电脑上运行 codex login。",
+      reasonCopy: { code: "agent_signed_out", args: { agent: "Codex", command: "codex login" }, text: "Codex 未登录。请在电脑上运行 codex login。" },
     })
     const missing: AgentAdapter = createCodexAdapter({ spec: SPEC, command: ["rudder-no-such-codex", "app-server"] })
     expect(await missing.detect!()).toEqual({ available: false, reason: "未找到命令 rudder-no-such-codex", reasonCopy: { code: "command_missing", args: { command: "rudder-no-such-codex" }, text: "未找到命令 rudder-no-such-codex" } })
@@ -1028,7 +1153,10 @@ if (m.method === "initialize" || m.method === "account/read") console.log(JSON.s
       { minutes: 300, usedPercent: 86, resetsAt: 1793400000_000 },
       { minutes: 10080, usedPercent: 61, resetsAt: 1793700000_000 },
     ])
-    // Within the TTL the cache answers: one read.
+    // Within the TTL the cache answers with the latest observation time.
+    expect(merged?.updatedAt).toBeGreaterThan(first?.updatedAt ?? 0)
+    await Bun.sleep(10)
+    expect((await adapter.limits!())?.updatedAt).toBe(merged?.updatedAt)
     expect(requests(log(), "account/rateLimits/read")).toHaveLength(1)
   })
 
@@ -1037,6 +1165,18 @@ if (m.method === "initialize" || m.method === "account/read") console.log(JSON.s
     expect(await adapter.limits!()).toBeUndefined()
     const missing = createCodexAdapter({ spec: SPEC, command: ["rudder-no-such-codex", "app-server"] })
     expect(await missing.limits!()).toBeUndefined()
+  })
+
+  // Owner 2026-12-05: Codex dropped off the stats page whenever a read was slow, then popped back in.
+  test("a read that times out is a failure to retry, not an account without limits", async () => {
+    const { adapter } = replay("rate-limits-silent", { rateLimitsTimeoutMs: 50 })
+    await expect(adapter.limits!()).rejects.toThrow("account/rateLimits/read")
+  })
+
+  test("a transient spawn or transport crash throws when rateLimits is unset so persisted quota survives restart", async () => {
+    const crashing = createCodexAdapter({ spec: SPEC, command: ["sh", "-c", "exit 1"] })
+    cleanup.push(() => crashing.dispose?.())
+    await expect(crashing.limits!()).rejects.toThrow()
   })
 
   test("a malformed item does not stop the reader; plan updates become plan events", async () => {
@@ -1102,6 +1242,7 @@ await Bun.sleep(1e9)`
     expect(first.events.filter((event) => event.type === "nativeTurn")).toEqual([{ type: "nativeTurn", nativeId: "thr-rv", turnId: "turn-r1" }])
     expect(await adapter.rewind!("s1", { nativeId: "thr-rv", beforeTurnId: "turn-r1" })).toBe(true)
     expect(requests(log(), "thread/revert")).toEqual([{ threadId: "thr-rv", beforeTurnId: "turn-r1" }])
+    expect(requests(log(), "thread/unsubscribe")).toEqual([{ threadId: "thr-rv" }])
     // Unloaded: the next turn resumes with its own settings.
     await adapter.reply("two", context({ nativeId: "thr-rv" }).ctx)
     expect(requests(log(), "thread/resume")).toHaveLength(1)
@@ -1110,6 +1251,7 @@ await Bun.sleep(1e9)`
     // Not loaded any more: resumed bare first, since thread/revert only sees loaded threads.
     expect(await adapter.rewind!("s1", { nativeId: "thr-rv", beforeTurnId: "turn-gone" })).toBe(false)
     expect(requests(log(), "thread/resume").at(-1)).toEqual({ threadId: "thr-rv", excludeTurns: true })
+    expect(requests(log(), "thread/unsubscribe")).toEqual([{ threadId: "thr-rv" }, { threadId: "thr-rv" }, { threadId: "thr-rv" }])
   })
 
   test("thread/closed unloads the thread and drops the session from processes until it resumes", async () => {
@@ -1126,6 +1268,19 @@ await Bun.sleep(1e9)`
     const { adapter, log } = replay("unsubscribe", { threadIdleMs: 50 })
     await adapter.reply("one", context().ctx)
     expect(adapter.processes!()[0]?.sessionIds).toEqual(["s1"])
+    await waitFor(() => requests(log(), "thread/unsubscribe").length === 1)
+    expect(requests(log(), "thread/unsubscribe")).toEqual([{ threadId: "thr-idle" }])
+    expect(adapter.processes!()[0]?.sessionIds).toEqual([])
+    await adapter.reply("two", context({ nativeId: "thr-idle" }).ctx)
+    expect(requests(log(), "thread/resume")).toHaveLength(1)
+    expect(adapter.processes!()[0]?.sessionIds).toEqual(["s1"])
+  })
+
+  test("release(sessionId) unsubscribes an idle thread while keeping resume identity", async () => {
+    const { adapter, log } = replay("unsubscribe", { threadIdleMs: 60_000 })
+    await adapter.reply("one", context().ctx)
+    expect(adapter.processes!()[0]?.sessionIds).toEqual(["s1"])
+    adapter.release?.("s1")
     await waitFor(() => requests(log(), "thread/unsubscribe").length === 1)
     expect(requests(log(), "thread/unsubscribe")).toEqual([{ threadId: "thr-idle" }])
     expect(adapter.processes!()[0]?.sessionIds).toEqual([])
@@ -1434,4 +1589,1193 @@ test("subagent notifications before turn/start response retain their original pa
   await adapter.reply("fixture",run.ctx)
   expect(offers).toEqual([])
   expect(run.events.filter(event => event.type === "tool" && event.tool === "Agent").at(-1)).toMatchObject({status:"completed",output:"CHILD REPORT: 3 failures"})
+})
+
+describe("Codex process supervision", () => {
+  function writeCodexScript(dir: string, version: string, releasesWriter = true) {
+    const file = join(dir, `codex-${version}.ts`)
+    writeFileSync(
+      file,
+      `import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+const lock = ${JSON.stringify(join(dir, "thr-b.writer"))};
+const mode = ${JSON.stringify(join(dir, "writer-mode"))};
+const held = () => {
+  if (!existsSync(lock)) return false;
+  const pid = Number(readFileSync(lock, "utf8"));
+  if (pid === process.pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+const dec = new TextDecoder();
+let buf = "";
+let turnCount = 0;
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex/" + ${JSON.stringify(version)}, version: ${JSON.stringify(version)}, codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "thread/start") {
+      send({ id: msg.id, result: { thread: { id: "thr-1", cwd: ${JSON.stringify(dir)}, status: { type: "idle" }, turns: [] } } });
+      send({ method: "thread/started", params: { thread: { id: "thr-1" } } });
+    } else if (msg.method === "thread/resume") {
+      const threadId = msg.params.threadId;
+      if (threadId === "thr-b") {
+        if (held()) {
+          send({ id: msg.id, error: { code: -32000, message: "thread thr-b already has an active writer" } });
+          continue;
+        }
+        writeFileSync(lock, String(process.pid));
+      }
+      if (threadId === "thr-b" && existsSync(mode) && readFileSync(mode, "utf8") === "defer") {
+        writeFileSync(mode, "waiting");
+        while (readFileSync(mode, "utf8") === "waiting") await Bun.sleep(10);
+      }
+      const resumedId = threadId === "thr-b" && existsSync(mode) && readFileSync(mode, "utf8") === "wrong" ? "other-thread" : threadId;
+      send({ id: msg.id, result: { thread: { id: resumedId } } });
+    } else if (msg.method === "thread/unsubscribe") {
+      if (${releasesWriter} && msg.params.threadId === "thr-b" && existsSync(lock) && readFileSync(lock, "utf8") === String(process.pid)) unlinkSync(lock);
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "turn/start") {
+      turnCount += 1;
+      const turnId = "turn-" + turnCount;
+      send({ id: msg.id, result: { turn: { id: turnId, items: [], status: "inProgress", error: null } } });
+      send({ method: "turn/started", params: { threadId: msg.params.threadId, turn: { id: turnId, items: [], status: "inProgress", error: null } } });
+      if (msg.params.input?.[0]?.text === "askOnce") {
+        send({ id: 900 + turnCount, method: "item/commandExecution/requestApproval", params: { threadId: msg.params.threadId, turnId, itemId: "cmd-1", command: "echo hi" } });
+      } else {
+        send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnCount, text: "ok-" + ${JSON.stringify(version)} } } });
+        send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: turnId, status: "completed", error: null } } });
+      }
+    } else if (typeof msg.id === "number" && msg.id > 900 && msg.result && turnCount > 0) {
+      send({ method: "item/completed", params: { threadId: "thr-1", turnId: "turn-" + (msg.id - 900), item: { type: "agentMessage", id: "msg-1", text: "approved-" + ${JSON.stringify(version)} } } });
+      send({ method: "turn/completed", params: { threadId: "thr-1", turn: { id: "turn-" + (msg.id - 900), status: "completed", error: null } } });
+    } else if (msg.method === "thread/list") {
+      send({ id: msg.id, result: { data: [{ id: "ext-1", cwd: ${JSON.stringify(dir)}, name: "from-" + ${JSON.stringify(version)}, updatedAt: Math.floor(Date.now() / 1000) }], nextCursor: null } });
+    }
+  }
+}
+`,
+    )
+    return file
+  }
+
+  function writeWrapper(bin: string, scriptPath: string) {
+    writeFileSync(bin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`, { mode: 0o755 })
+    chmodSync(bin, 0o755)
+  }
+
+  test("hands an idle thread off while a different thread keeps the retiring writer alive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-writer-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const lock = join(dir, "thr-b.writer")
+    const adapter = createCodexAdapter({
+      spec: SPEC, command: [process.execPath, writeCodexScript(dir, "0.173.0")],
+      lockHolders: async () => existsSync(lock) ? new Map([["thr-b", [Number(readFileSync(lock, "utf8"))]]]) : new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+    await adapter.reply("hello", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const oldPid = adapter.processes!()[0]!.pid
+    let allow!: (choice: string) => void
+    let ready!: () => void
+    const asked = new Promise<void>(resolve => { ready = resolve })
+    const a = adapter.reply("askOnce", context({
+      cwd: dir, sessionId: "a",
+      askPermission: () => new Promise(resolve => { allow = resolve; ready() }),
+    }).ctx)
+    await asked
+    try {
+      expect(await adapter.recycleProcess!(oldPid, "high_memory_soft")).toBe("draining")
+      const b = context({ cwd: dir, sessionId: "b", nativeId: "thr-b" })
+      await adapter.reply("hello again", b.ctx)
+      expect(of(b.events, "text").map(event => event.text)).toEqual(["ok-0.173.0"])
+      expect(Number(readFileSync(lock, "utf8"))).not.toBe(oldPid)
+      expect(adapter.processStats!().find(p => p.pid === oldPid)).toMatchObject({ busy: true, draining: true })
+    } finally {
+      allow("accept")
+      await a
+    }
+  })
+
+  test.each([false, true])("a hard-breach replacement waits for the writer and preserves identity (wrong identity=%s)", async (wrongIdentity) => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-hard-replacement-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const lock = join(dir, "thr-b.writer")
+    const adapter = createCodexAdapter({
+      spec: SPEC, command: [process.execPath, writeCodexScript(dir, "0.173.0", false)],
+      lockHolders: async () => {
+        if (!existsSync(lock)) return new Map()
+        const pid = Number(readFileSync(lock, "utf8"))
+        try { process.kill(pid, 0); return new Map([["thr-b", [pid]]]) } catch { return new Map() }
+      },
+    })
+    cleanup.push(() => adapter.dispose?.())
+    await adapter.reply("hello", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const oldPid = adapter.processes!()[0]!.pid
+    const ready = Promise.withResolvers<void>()
+    const approval = Promise.withResolvers<string>()
+    const a = adapter.reply("askOnce", context({
+      cwd: dir, sessionId: "a", askPermission: () => { ready.resolve(); return approval.promise },
+    }).ctx)
+    await ready.promise
+    try {
+      adapter.observeProcessMemory!(oldPid, true, "normal")
+      expect(await adapter.recycleProcess!(oldPid, "high_memory_soft")).toBe("draining")
+      if (wrongIdentity) writeFileSync(join(dir, "writer-mode"), "wrong")
+      const next = context({ cwd: dir, sessionId: "b", nativeId: "thr-b" })
+      const resumed = adapter.reply("continue once", next.ctx)
+      await waitFor(() => adapter.processes!().length === 2)
+      expect(of(next.events, "text")).toEqual([])
+      approval.resolve("accept")
+      await a
+      if (wrongIdentity) {
+        await expect(resumed).rejects.toThrow("did not confirm the original thread")
+        expect(of(next.events, "text")).toEqual([])
+      } else {
+        await resumed
+        expect(of(next.events, "text").map((event) => event.text)).toEqual(["ok-0.173.0"])
+      }
+    } finally {
+      approval.resolve("accept")
+      await a
+    }
+  })
+
+  test("retirement during native resume does not cancel the accepted send", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-preparing-retirement-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const marker = join(dir, "writer-mode")
+    writeFileSync(marker, "defer")
+    const adapter = createCodexAdapter({
+      spec: SPEC, command: [process.execPath, writeCodexScript(dir, "0.173.0")],
+    })
+    cleanup.push(() => adapter.dispose?.())
+    const run = context({ cwd: dir, sessionId: "b", nativeId: "thr-b" })
+    const reply = adapter.reply("continue once", run.ctx)
+    try {
+      await waitFor(() => readFileSync(marker, "utf8") === "waiting")
+      const pid = adapter.processes!()[0]!.pid
+      expect(await adapter.recycleProcess!(pid, "high_memory_soft")).toBe("draining")
+    } finally {
+      writeFileSync(marker, "released")
+      await reply
+    }
+    expect(of(run.events, "text").map((event) => event.text)).toEqual(["ok-0.173.0"])
+    await waitFor(() => adapter.processes!().length === 0)
+  })
+
+  test("replaces an idle codex app-server when binary or diskVersion upgrades", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-upgrade-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const bin = join(dir, "codex")
+    const s1 = writeCodexScript(dir, "0.163.0")
+    const s2 = writeCodexScript(dir, "0.165.0")
+    writeWrapper(bin, s1)
+    utimesSync(bin, 1_000, 1_000)
+
+    let diskVer = "0.163.0"
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [bin, "app-server"],
+      diskVersion: () => diskVer,
+      lifecycleLog,
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    const r1 = context({ cwd: dir })
+    await adapter.reply("hello", r1.ctx)
+    const pid1 = adapter.processes!()[0]!.pid
+    expect(of(r1.events, "text").map((e) => e.text)).toEqual(["ok-0.163.0"])
+
+    // Replace binary on disk with preserved mtime + bumped diskVersion.
+    writeWrapper(bin, s2)
+    utimesSync(bin, 1_000, 1_000)
+    diskVer = "0.165.0"
+
+    const r2 = context({ cwd: dir, nativeId: "thr-1" })
+    await adapter.reply("hello", r2.ctx)
+    const pid2 = adapter.processes!()[0]!.pid
+    expect(pid2).not.toBe(pid1)
+    expect(of(r2.events, "text").map((e) => e.text)).toEqual(["ok-0.165.0"])
+
+    // Only diskVersion bumps (wrapper unchanged).
+    diskVer = "0.166.0"
+    const listed = await adapter.listExternal!({ since: 0, limit: 10 })
+    expect(listed).toHaveLength(1)
+    const pid3 = adapter.processes!()[0]!.pid
+    expect(pid3).not.toBe(pid2)
+    expect(lifecycleLog.recent().filter((e) => e.reason === "cli_upgraded" && e.action === "closed").length).toBeGreaterThanOrEqual(2)
+  })
+
+  test("drains a busy codex app-server on upgrade without killing active turn, and closes once idle", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-drain-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const bin = join(dir, "codex")
+    const s1 = writeCodexScript(dir, "0.163.0")
+    const s2 = writeCodexScript(dir, "0.165.0")
+    writeWrapper(bin, s1)
+
+    let diskVer = "0.163.0"
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [bin, "app-server"],
+      diskVersion: () => diskVer,
+      lifecycleLog,
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    let releasePermission!: (choice: string | null) => void
+    let turnPromise!: Promise<void>
+    const asked = new Promise<void>((resolve) => {
+      const turnCtx = context({
+        cwd: dir,
+        askPermission: () => {
+          resolve()
+          return new Promise<string | null>((r) => {
+            releasePermission = r
+          })
+        },
+      })
+      turnPromise = adapter.reply("askOnce", turnCtx.ctx)
+    })
+    await asked
+    const pid1 = adapter.processes!()[0]!.pid
+
+    writeWrapper(bin, s2)
+    diskVer = "0.165.0"
+
+    const listed = await adapter.listExternal!({ since: 0, limit: 10 })
+    expect(listed[0]?.title).toBe("from-0.165.0")
+    const stats = adapter.processStats!()
+    const pid2 = stats.find((p) => p.pid !== pid1)?.pid
+    expect(pid2).toBeDefined()
+    expect(stats.find((p) => p.pid === pid1)).toMatchObject({ busy: true, draining: true })
+
+    releasePermission("accept")
+    await turnPromise
+    await waitFor(() => !adapter.processStats!().some((p) => p.pid === pid1))
+    expect(lifecycleLog.recent().some((e) => e.pid === pid1 && e.reason === "cli_upgraded" && e.action === "closed")).toBe(true)
+  })
+
+  test("poisons a reused connection on thread/list timeout and retries once, without retrying cold timeouts or aborts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-timeout-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const spawnsFile = join(dir, "spawns.txt")
+    const script = join(dir, "hang-list.ts")
+    writeFileSync(
+      script,
+      `import { appendFileSync, readFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(spawnsFile)}, process.pid + "\\n");
+const spawnNo = readFileSync(${JSON.stringify(spawnsFile)}, "utf8").trim().split("\\n").length;
+let listCount = 0;
+const dec = new TextDecoder();
+let buf = "";
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { version: "0.165.0", codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "thread/list") {
+      listCount += 1;
+      if (spawnNo === 1 && listCount === 2) continue;
+      if (spawnNo >= 3) continue;
+      send({ id: msg.id, result: { data: [{ id: "ext-" + spawnNo, cwd: ${JSON.stringify(dir)}, name: "ok-" + spawnNo, updatedAt: Math.floor(Date.now() / 1000) }], nextCursor: null } });
+    }
+  }
+}
+`,
+    )
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, script],
+      requestTimeoutMs: 120,
+      listTimeoutMs: 120,
+      lifecycleLog,
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    // Spawn #1 warm call succeeds.
+    const first = await adapter.listExternal!({ since: 0, limit: 10 })
+    expect(first[0]?.nativeId).toBe("ext-1")
+    const pid1 = adapter.processes!()[0]!.pid
+
+    // Reused call on #1 hangs -> poisons pid1, retries once on #2 and succeeds!
+    const second = await adapter.listExternal!({ since: 0, limit: 10 })
+    expect(second[0]?.nativeId).toBe("ext-2")
+    const pid2 = adapter.processes!()[0]!.pid
+    expect(pid2).not.toBe(pid1)
+    expect(lifecycleLog.recent().some((e) => e.pid === pid1 && e.reason === "control_timeout")).toBe(true)
+
+    // Caller AbortSignal aborts on reused #2 -> poisons #2 without retrying onto #3.
+    const ctrl = new AbortController()
+    const listPromise = adapter.listExternal!({ since: 0, limit: 10, signal: ctrl.signal })
+    ctrl.abort(new Error("caller gave up"))
+    await expect(listPromise).rejects.toThrow()
+    await waitFor(() => adapter.processes!().length === 0)
+
+    // Cold spawn #3 hangs -> throws cleanly with no retry loop.
+    await expect(adapter.listExternal!({ since: 0, limit: 10 })).rejects.toThrow(/did not answer thread\/list/)
+    expect(readFileSync(spawnsFile, "utf8").trim().split("\n")).toHaveLength(3)
+  })
+
+  test("retires an idle codex app-server after processIdleMs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-idle-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const script = writeCodexScript(dir, "0.165.0")
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, script],
+      runtimePolicy: { processIdleMs: 60 },
+      lifecycleLog,
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    await adapter.reply("hello", context({ cwd: dir }).ctx)
+    const pid1 = adapter.processes!()[0]!.pid
+    await waitFor(() => adapter.processes!().length === 0)
+    expect(lifecycleLog.recent().some((e) => e.pid === pid1 && e.reason === "idle_retired" && e.action === "closed")).toBe(true)
+  })
+
+  test("allows hard-breach replacement under normal host pressure and keeps the retiring process under emergency", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-host-pressure-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, writeCodexScript(dir, "0.173.0")],
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    await adapter.reply("hello", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const pid1 = adapter.processes!()[0]!.pid
+
+    const ready1 = Promise.withResolvers<void>()
+    const approval1 = Promise.withResolvers<string>()
+    const turn1 = adapter.reply(
+      "askOnce",
+      context({
+        cwd: dir,
+        sessionId: "a",
+        askPermission: () => {
+          ready1.resolve()
+          return approval1.promise
+        },
+      }).ctx,
+    )
+    await ready1.promise
+    try {
+      adapter.observeProcessMemory!(pid1, true, "normal")
+      expect(await adapter.recycleProcess!(pid1, "high_memory_soft")).toBe("draining")
+
+      const b = context({ cwd: dir, sessionId: "b", nativeId: "thr-b" })
+      await adapter.reply("hello again", b.ctx)
+      expect(of(b.events, "text").map((event) => event.text)).toEqual(["ok-0.173.0"])
+      expect(adapter.processes!()).toHaveLength(2)
+    } finally {
+      approval1.resolve("accept")
+      await turn1
+    }
+    await waitFor(() => adapter.processes!().length === 1)
+
+    const pid2 = adapter.processes!()[0]!.pid
+    const ready2 = Promise.withResolvers<void>()
+    const approval2 = Promise.withResolvers<string>()
+    const turn2 = adapter.reply(
+      "askOnce",
+      context({
+        cwd: dir,
+        sessionId: "a2",
+        askPermission: () => {
+          ready2.resolve()
+          return approval2.promise
+        },
+      }).ctx,
+    )
+    await ready2.promise
+    try {
+      adapter.observeProcessMemory!(pid2, true, "emergency")
+      expect(await adapter.recycleProcess!(pid2, "high_memory_soft")).toBe("draining")
+
+      const c = context({ cwd: dir, sessionId: "c", nativeId: "thr-c" })
+      await adapter.reply("hello", c.ctx)
+      expect(of(c.events, "text").map((event) => event.text)).toEqual(["ok-0.173.0"])
+      expect(adapter.processes!().map((process) => process.pid)).toEqual([pid2])
+    } finally {
+      approval2.resolve("accept")
+      await turn2
+    }
+  })
+
+  function writeGraceCodexScript(
+    dir: string,
+    opts: {
+      version?: string
+      releasesWriter?: boolean
+      unsubscribeDelayMs?: number
+      unsubscribeUnsupported?: boolean
+      unsubscribeLog?: string
+    } = {},
+  ) {
+    const version = opts.version ?? "0.173.0"
+    const file = join(dir, `codex-grace-${crypto.randomUUID()}.ts`)
+    writeFileSync(
+      file,
+      `import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+const lockFor = (threadId) => ${JSON.stringify(dir)} + "/" + threadId + ".writer";
+const mode = ${JSON.stringify(join(dir, "writer-mode"))};
+const held = (threadId) => {
+  const lock = lockFor(threadId);
+  if (!existsSync(lock)) return false;
+  const pid = Number(readFileSync(lock, "utf8"));
+  if (pid === process.pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+const dec = new TextDecoder();
+let buf = "";
+let turnCount = 0;
+let startCount = 0;
+const asks = new Map();
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex/" + ${JSON.stringify(version)}, version: ${JSON.stringify(version)}, codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "thread/start") {
+      startCount += 1;
+      const threadId = "thr-start-" + startCount;
+      send({ id: msg.id, result: { thread: { id: threadId, cwd: ${JSON.stringify(dir)}, status: { type: "idle" }, turns: [] } } });
+      send({ method: "thread/started", params: { thread: { id: threadId } } });
+    } else if (msg.method === "thread/resume") {
+      const threadId = msg.params.threadId;
+      if (held(threadId)) {
+        send({ id: msg.id, error: { code: -32000, message: "thread " + threadId + " already has an active writer" } });
+        continue;
+      }
+      writeFileSync(lockFor(threadId), String(process.pid));
+      const resumedId = threadId === "thr-b" && existsSync(mode) && readFileSync(mode, "utf8") === "wrong" ? "other-thread" : threadId;
+      send({ id: msg.id, result: { thread: { id: resumedId } } });
+    } else if (msg.method === "thread/unsubscribe") {
+      ${opts.unsubscribeLog ? `appendFileSync(${JSON.stringify(opts.unsubscribeLog)}, JSON.stringify({ pid: process.pid, threadId: msg.params.threadId }) + "\\n");` : ""}
+      if (${Boolean(opts.unsubscribeUnsupported)}) {
+        send({ id: msg.id, error: { code: -32601, message: "unknown variant thread/unsubscribe" } });
+        continue;
+      }
+      const threadId = msg.params.threadId;
+      if (${opts.releasesWriter !== false}) {
+        const dropLock = () => {
+          const lock = lockFor(threadId);
+          if (existsSync(lock) && readFileSync(lock, "utf8") === String(process.pid)) unlinkSync(lock);
+        };
+        const delay = ${opts.unsubscribeDelayMs ?? 0};
+        if (delay > 0) setTimeout(dropLock, delay);
+        else dropLock();
+      }
+      send({ id: msg.id, result: { status: "unsubscribed" } });
+    } else if (msg.method === "turn/start") {
+      turnCount += 1;
+      const turnId = "turn-" + turnCount;
+      const threadId = msg.params.threadId;
+      send({ id: msg.id, result: { turn: { id: turnId, items: [], status: "inProgress", error: null } } });
+      send({ method: "turn/started", params: { threadId, turn: { id: turnId, items: [], status: "inProgress", error: null } } });
+      if (msg.params.input?.[0]?.text === "askOnce") {
+        const reqId = 900 + turnCount;
+        asks.set(reqId, { threadId, turnId });
+        send({ id: reqId, method: "item/commandExecution/requestApproval", params: { threadId, turnId, itemId: "cmd-" + turnCount, command: "echo hi" } });
+      } else {
+        send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnCount, text: "ok-" + ${JSON.stringify(version)} } } });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", error: null } } });
+      }
+    } else if (typeof msg.id === "number" && asks.has(msg.id) && msg.result) {
+      const { threadId, turnId } = asks.get(msg.id);
+      asks.delete(msg.id);
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnId, text: "approved-" + ${JSON.stringify(version)} } } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", error: null } } });
+    }
+  }
+}
+`,
+    )
+    return file
+  }
+
+  function lockHoldersInDir(dir: string) {
+    return async (threadIds: string[]) => {
+      const result = new Map<string, number[]>()
+      for (const threadId of threadIds) {
+        const lock = join(dir, `${threadId}.writer`)
+        if (!existsSync(lock)) continue
+        const pid = Number(readFileSync(lock, "utf8"))
+        try {
+          process.kill(pid, 0)
+          result.set(threadId, [pid])
+        } catch {
+          // Stale lock from an exited process.
+        }
+      }
+      return result
+    }
+  }
+
+  test("proactively unsubscribes idle threads on draining and when turns finish while draining", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-proactive-unload-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const unsubLog = join(dir, "unsub.jsonl")
+    const readUnsub = () =>
+      existsSync(unsubLog)
+        ? readFileSync(unsubLog, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as { pid: number; threadId: string })
+        : []
+
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, writeGraceCodexScript(dir, { unsubscribeLog: unsubLog })],
+      lockHolders: lockHoldersInDir(dir),
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    await adapter.reply("hello b", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const oldPid = adapter.processes!()[0]!.pid
+
+    const readyA = Promise.withResolvers<void>()
+    const approvalA = Promise.withResolvers<string>()
+    const turnA = adapter.reply(
+      "askOnce",
+      context({
+        cwd: dir,
+        sessionId: "a",
+        nativeId: "thr-a",
+        askPermission: () => {
+          readyA.resolve()
+          return approvalA.promise
+        },
+      }).ctx,
+    )
+    const readyC = Promise.withResolvers<void>()
+    const approvalC = Promise.withResolvers<string>()
+    const turnC = adapter.reply(
+      "askOnce",
+      context({
+        cwd: dir,
+        sessionId: "c",
+        nativeId: "thr-c",
+        askPermission: () => {
+          readyC.resolve()
+          return approvalC.promise
+        },
+      }).ctx,
+    )
+    await Promise.all([readyA.promise, readyC.promise])
+
+    try {
+      expect(await adapter.recycleProcess!(oldPid, "high_memory_soft")).toBe("draining")
+      await waitFor(() => readUnsub().some((entry) => entry.pid === oldPid && entry.threadId === "thr-b"))
+      expect(readUnsub().some((entry) => entry.pid === oldPid && entry.threadId === "thr-a")).toBe(false)
+      expect(readUnsub().some((entry) => entry.pid === oldPid && entry.threadId === "thr-c")).toBe(false)
+
+      approvalC.resolve("accept")
+      await turnC
+      await waitFor(() => readUnsub().some((entry) => entry.pid === oldPid && entry.threadId === "thr-c"))
+      expect(readUnsub().some((entry) => entry.pid === oldPid && entry.threadId === "thr-a")).toBe(false)
+    } finally {
+      approvalA.resolve("accept")
+      approvalC.resolve("accept")
+      await Promise.all([turnA, turnC])
+    }
+    await waitFor(() => adapter.processes!().length === 0)
+  })
+
+  test.each([false, true])("waits through unsubscribe grace window for delayed writer release and preserves identity (wrongIdentity=%s)", async (wrongIdentity) => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-grace-release-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, writeGraceCodexScript(dir, { unsubscribeDelayMs: 220 })],
+      lockHolders: lockHoldersInDir(dir),
+      writerReleaseTimeoutMs: 120,
+      unsubscribeGraceTimeoutMs: 600,
+      writerReleasePollMs: 20,
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    await adapter.reply("hello", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const oldPid = adapter.processes!()[0]!.pid
+
+    const readyA = Promise.withResolvers<void>()
+    const approvalA = Promise.withResolvers<string>()
+    const turnA = adapter.reply(
+      "askOnce",
+      context({
+        cwd: dir,
+        sessionId: "a",
+        nativeId: "thr-a",
+        askPermission: () => {
+          readyA.resolve()
+          return approvalA.promise
+        },
+      }).ctx,
+    )
+    await readyA.promise
+    try {
+      if (wrongIdentity) writeFileSync(join(dir, "writer-mode"), "wrong")
+      expect(await adapter.recycleProcess!(oldPid, "high_memory_soft")).toBe("draining")
+
+      const b = context({ cwd: dir, sessionId: "b", nativeId: "thr-b" })
+      if (wrongIdentity) {
+        await expect(adapter.reply("hello again", b.ctx)).rejects.toThrow("did not confirm the original thread")
+        expect(of(b.events, "text")).toEqual([])
+      } else {
+        await adapter.reply("hello again", b.ctx)
+        expect(of(b.events, "text").map((event) => event.text)).toEqual(["ok-0.173.0"])
+        expect(Number(readFileSync(join(dir, "thr-b.writer"), "utf8"))).not.toBe(oldPid)
+      }
+    } finally {
+      approvalA.resolve("accept")
+      await turnA
+    }
+  })
+
+  test("times out cleanly at grace or base deadline when lock stays stuck and cancels immediately on abort", async () => {
+    // 1. Accepted unsubscribe whose lock never releases waits up to unsubscribeGraceTimeoutMs and throws.
+    const dirGrace = mkdtempSync(join(tmpdir(), "rudder-codex-stuck-grace-"))
+    cleanup.push(() => rmSync(dirGrace, { recursive: true, force: true }))
+    const adapterGrace = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, writeGraceCodexScript(dirGrace, { releasesWriter: false })],
+      lockHolders: lockHoldersInDir(dirGrace),
+      writerReleaseTimeoutMs: 60,
+      unsubscribeGraceTimeoutMs: 220,
+      writerReleasePollMs: 20,
+    })
+    cleanup.push(() => adapterGrace.dispose?.())
+
+    await adapterGrace.reply("hello", context({ cwd: dirGrace, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const pidGrace = adapterGrace.processes!()[0]!.pid
+    const readyGrace = Promise.withResolvers<void>()
+    const approvalGrace = Promise.withResolvers<string>()
+    const turnGrace = adapterGrace.reply(
+      "askOnce",
+      context({
+        cwd: dirGrace,
+        sessionId: "a",
+        nativeId: "thr-a",
+        askPermission: () => {
+          readyGrace.resolve()
+          return approvalGrace.promise
+        },
+      }).ctx,
+    )
+    await readyGrace.promise
+    try {
+      expect(await adapterGrace.recycleProcess!(pidGrace, "high_memory_soft")).toBe("draining")
+      const started = performance.now()
+      await expect(adapterGrace.reply("stuck", context({ cwd: dirGrace, sessionId: "b", nativeId: "thr-b" }).ctx)).rejects.toThrow(
+        "The retiring Codex process is still writing this session. The message was not started.",
+      )
+      expect(performance.now() - started).toBeGreaterThanOrEqual(180)
+
+      // Abort cancels immediately without waiting for release timeout.
+      const abortCtrl = new AbortController()
+      const aborted = context({ cwd: dirGrace, sessionId: "b", nativeId: "thr-b", signal: abortCtrl.signal })
+      const abortStarted = performance.now()
+      const abortPromise = adapterGrace.reply("abort me", aborted.ctx)
+      setTimeout(() => abortCtrl.abort(), 30)
+      await abortPromise
+      expect(performance.now() - abortStarted).toBeLessThan(180)
+      expect(of(aborted.events, "text").map((event) => event.text)).toEqual(["Cancelled."])
+    } finally {
+      approvalGrace.resolve("accept")
+      await turnGrace
+    }
+
+    // 2. Unsupported unsubscribe (-32601) does NOT extend deadline past base writerReleaseTimeoutMs.
+    const dirBase = mkdtempSync(join(tmpdir(), "rudder-codex-stuck-base-"))
+    cleanup.push(() => rmSync(dirBase, { recursive: true, force: true }))
+    const adapterBase = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, writeGraceCodexScript(dirBase, { releasesWriter: false, unsubscribeUnsupported: true })],
+      lockHolders: lockHoldersInDir(dirBase),
+      writerReleaseTimeoutMs: 100,
+      unsubscribeGraceTimeoutMs: 1_500,
+      writerReleasePollMs: 20,
+    })
+    cleanup.push(() => adapterBase.dispose?.())
+
+    await adapterBase.reply("hello", context({ cwd: dirBase, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const pidBase = adapterBase.processes!()[0]!.pid
+    const readyBase = Promise.withResolvers<void>()
+    const approvalBase = Promise.withResolvers<string>()
+    const turnBase = adapterBase.reply(
+      "askOnce",
+      context({
+        cwd: dirBase,
+        sessionId: "a",
+        nativeId: "thr-a",
+        askPermission: () => {
+          readyBase.resolve()
+          return approvalBase.promise
+        },
+      }).ctx,
+    )
+    await readyBase.promise
+    try {
+      expect(await adapterBase.recycleProcess!(pidBase, "high_memory_soft")).toBe("draining")
+      const started = performance.now()
+      await expect(adapterBase.reply("stuck", context({ cwd: dirBase, sessionId: "b", nativeId: "thr-b" }).ctx)).rejects.toThrow(
+        "The retiring Codex process is still writing this session. The message was not started.",
+      )
+      expect(performance.now() - started).toBeLessThan(800)
+    } finally {
+      approvalBase.resolve("accept")
+      await turnBase
+    }
+  })
+
+  test("releaseRetiringWriter skips lockHolders while retiring connection still holds thread unloading in memory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-skip-lsof-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const script = join(dir, "slow-unsub-codex.ts")
+    writeFileSync(
+      script,
+      `const dec = new TextDecoder();
+let buf = "";
+let turnCount = 0;
+const asks = new Map();
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex/0.173.0", version: "0.173.0", codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "thread/resume") {
+      send({ id: msg.id, result: { thread: { id: msg.params.threadId } } });
+    } else if (msg.method === "thread/unsubscribe") {
+      setTimeout(() => send({ id: msg.id, result: { status: "unsubscribed" } }), 140);
+    } else if (msg.method === "turn/start") {
+      turnCount += 1;
+      const turnId = "turn-" + turnCount;
+      const threadId = msg.params.threadId;
+      send({ id: msg.id, result: { turn: { id: turnId, items: [], status: "inProgress", error: null } } });
+      send({ method: "turn/started", params: { threadId, turn: { id: turnId, items: [], status: "inProgress", error: null } } });
+      if (msg.params.input?.[0]?.text === "askOnce") {
+        const reqId = 900 + turnCount;
+        asks.set(reqId, { threadId, turnId });
+        send({ id: reqId, method: "item/commandExecution/requestApproval", params: { threadId, turnId, itemId: "cmd-" + turnCount, command: "echo hi" } });
+      } else {
+        send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnCount, text: "ok" } } });
+        send({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", error: null } } });
+      }
+    } else if (typeof msg.id === "number" && asks.has(msg.id) && msg.result) {
+      const { threadId, turnId } = asks.get(msg.id);
+      asks.delete(msg.id);
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "msg-" + turnId, text: "approved" } } });
+      send({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", error: null } } });
+    }
+  }
+}`,
+    )
+    const lockCalls: number[] = []
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, script],
+      writerReleasePollMs: 20,
+      lockHolders: async () => {
+        lockCalls.push(Date.now())
+        return new Map()
+      },
+    })
+    cleanup.push(() => adapter.dispose?.())
+
+    await adapter.reply("hello b", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    const oldPid = adapter.processes!()[0]!.pid
+
+    const readyA = Promise.withResolvers<void>()
+    const approvalA = Promise.withResolvers<string>()
+    const turnA = adapter.reply(
+      "askOnce",
+      context({
+        cwd: dir,
+        sessionId: "a",
+        nativeId: "thr-a",
+        askPermission: () => {
+          readyA.resolve()
+          return approvalA.promise
+        },
+      }).ctx,
+    )
+    await readyA.promise
+
+    // While thread/unsubscribe response is still pending in memory (140ms), lockHolders must NOT be polled.
+    expect(await adapter.recycleProcess!(oldPid, "high_memory_soft")).toBe("draining")
+    const startedAt = Date.now()
+    const replyB = adapter.reply("two b", context({ cwd: dir, sessionId: "b", nativeId: "thr-b" }).ctx)
+    await Bun.sleep(60)
+    expect(lockCalls).toEqual([])
+    await replyB
+    approvalA.resolve("accept")
+    await turnA
+    expect(lockCalls.every((ts) => ts - startedAt >= 100)).toBe(true)
+  })
+
+  test.each(["completed", "interrupted"])("tracks Codex 0.174 subAgentActivity with %s child status", async (status) => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-subagent-activity-"))
+    const scriptPath = join(dir, "activity.jsonl")
+    const logPath = join(dir, "log.jsonl")
+    const lines = [
+      { expect: "initialize", result: { userAgent: "rudder/0.174.0" } },
+      { expect: "initialized" },
+      { expect: "thread/start", result: { thread: { id: "thr-p", turns: [] } } },
+      { expect: "turn/start", result: { turn: { id: "turn-p1", status: "inProgress" } } },
+      { send: { method: "turn/started", params: { threadId: "thr-p", turn: { id: "turn-p1", status: "inProgress" } } } },
+      {
+        send: {
+          method: "item/completed",
+          params: {
+            threadId: "thr-p",
+            turnId: "turn-p1",
+            item: { type: "subAgentActivity", id: "sa-1", kind: "started", agentThreadId: "thr-c1", agentPath: "/root/review" },
+          },
+        },
+      },
+      { send: { method: "turn/started", params: { threadId: "thr-c1", turn: { id: "turn-c1", status: "inProgress" } } } },
+      {
+        send: {
+          id: 0,
+          method: "item/commandExecution/requestApproval",
+          params: {
+            kind: "command",
+            threadId: "thr-c1",
+            turnId: "turn-c1",
+            itemId: "exec-c1",
+            command: "/bin/zsh -lc 'bun test'",
+            commandActions: [{ type: "unknown", command: "bun test" }],
+            reason: "Run the tests",
+          },
+        },
+      },
+      { reply: 0 },
+      {
+        send: {
+          method: "item/completed",
+          params: {
+            threadId: "thr-p",
+            turnId: "turn-p1",
+            item: { type: "subAgentActivity", id: "sa-2", kind: "interacted", agentThreadId: "thr-c1", agentPath: "/root/review" },
+          },
+        },
+      },
+      {
+        send: {
+          method: "item/completed",
+          params: {
+            threadId: "thr-c1",
+            turnId: "turn-c1",
+            item: { type: "agentMessage", id: "msg_c1", text: status === "completed" ? "CHILD REVIEW: ok" : "", phase: "final_answer" },
+          },
+        },
+      },
+      ...(status === "interrupted" ? [{ send: { method: "item/completed", params: { threadId: "thr-p", turnId: "turn-p1",
+        item: { type: "subAgentActivity", id: "interrupt", kind: "interrupted", agentThreadId: "thr-c1" } } } }] : []),
+      { send: { method: "turn/completed", params: { threadId: "thr-c1", turn: { id: "turn-c1", itemsView: "full", status } } } },
+      {
+        send: {
+          method: "item/completed",
+          params: {
+            threadId: "thr-p",
+            turnId: "turn-p1",
+            item: { type: "subAgentActivity", id: "sa-3", kind: "completed", agentThreadId: "thr-c1", agentPath: "/root/review" },
+          },
+        },
+      },
+      {
+        send: {
+          method: "item/completed",
+          params: {
+            threadId: "thr-p",
+            turnId: "turn-p1",
+            item: { type: "agentMessage", id: "msg_p1", text: "Parent done", phase: "final_answer" },
+          },
+        },
+      },
+      { send: { method: "turn/completed", params: { threadId: "thr-p", turn: { id: "turn-p1", itemsView: "full", status: "completed" } } } },
+      { send: { method: "thread/status/changed", params: { threadId: "thr-p", status: { type: "idle" } } } },
+    ]
+    writeFileSync(scriptPath, lines.map((entry) => JSON.stringify(entry)).join("\n"))
+    const adapter = createCodexAdapter({ spec: SPEC, command: [process.execPath, FAKE_SERVER, scriptPath, logPath] })
+    const warn = spyOn(console, "warn").mockImplementation(() => {})
+    cleanup.push(async () => {
+      warn.mockRestore()
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const run = context({
+      askPermission: async (request) => {
+        run.asked.push(request)
+        return "accept"
+      },
+    })
+    await adapter.reply("Check with subagent", run.ctx)
+    expect(warn.mock.calls.some((args) => String(args[0]).includes("with no Rudder turn"))).toBe(false)
+    expect(run.asked).toHaveLength(1)
+    expect(run.asked[0]).toMatchObject({ tool: "Shell", kind: "execute", detail: "bun test", title: "Run the tests" })
+    expect(answerTo(readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as LogEntry), 0)).toEqual({
+      jsonrpc: "2.0",
+      id: 0,
+      result: { decision: "accept" },
+    })
+    const cards = of(run.events, "tool")
+    expect(new Set(cards.map((card) => card.id))).toEqual(new Set(["codex:thr-p:sa-1"]))
+    expect(cards[0]).toMatchObject({ tool: "Agent", title: "review", detail: "/root/review", kind: "other", status: "running" })
+    expect(cards.at(-1)).toMatchObject({ id: "codex:thr-p:sa-1", ...(status === "interrupted"
+      ? { status: "cancelled" } : { status: "completed", output: "CHILD REVIEW: ok" }) })
+    expect(of(run.events, "text").map((event) => event.text)).toEqual(["Parent done"])
+  })
+
+  test("codexHistoryEntries restores subAgentActivity started once and skips non-start kinds", () => {
+    expect(
+      codexHistoryEntries("thr-h", {
+        id: "sa-1",
+        type: "subAgentActivity",
+        kind: "started",
+        agentThreadId: "thr-c1",
+        agentPath: "/root/review",
+      }),
+    ).toEqual([
+      {
+        type: "tool",
+        id: "codex:thr-h:sa-1",
+        status: "completed",
+        tool: "Agent",
+        title: "review",
+        kind: "other",
+        detail: "/root/review",
+      },
+    ])
+    for (const kind of ["interacted", "completed", "interrupted"] as const) {
+      expect(
+        codexHistoryEntries("thr-h", {
+          id: `sa-${kind}`,
+          type: "subAgentActivity",
+          kind,
+          agentThreadId: "thr-c1",
+          agentPath: "/root/review",
+        }),
+      ).toEqual([])
+    }
+  })
+
+  test("rewind unloads freshly resumed thread and schedules process idle retirement", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-rewind-idle-"))
+    const logPath = join(dir, "requests.jsonl")
+    const script = `const fs = require("fs");
+for await (const line of console) {
+  const m = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(m) + "\\n");
+  if (m.id === undefined) continue;
+  if (m.method === "thread/resume") console.log(JSON.stringify({ id: m.id, result: { thread: { id: m.params.threadId } } }));
+  else if (m.method === "thread/revert") console.log(JSON.stringify({ id: m.id, result: { thread: { id: m.params.threadId, turns: [] } } }));
+  else if (m.method === "thread/unsubscribe") console.log(JSON.stringify({ id: m.id, result: { status: "unsubscribed" } }));
+  else console.log(JSON.stringify({ id: m.id, result: {} }));
+}`
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, "-e", script],
+      runtimePolicy: { processIdleMs: 40 },
+      lifecycleLog,
+    })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    expect(await adapter.rewind!("s-idle", { nativeId: "thr-idle-rw", beforeTurnId: "turn-1" })).toBe(true)
+    const sent = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> })
+    expect(sent.filter((m) => m.method === "thread/unsubscribe").map((m) => m.params)).toEqual([{ threadId: "thr-idle-rw" }])
+    await waitFor(() => adapter.processes!().length === 0)
+    expect(lifecycleLog.recent().some((entry) => entry.reason === "idle_retired" && entry.action === "closed")).toBe(true)
+  })
+})
+
+describe("Codex effective settings (#3)", () => {
+  test("config/read beats model/list's isDefault; thread/start and turn overrides report what the thread runs", async () => {
+    const { adapter, log } = replay("effective")
+    const models = await adapter.listModels!()
+    expect(models.find((model) => model.isDefault)?.id).toBe("gpt-6.3-astra")
+    const report = await adapter.effectiveSettings!({ cwd: "/tmp/ws" })
+    expect(report).toEqual({ model: "gpt-6-sol", effort: "high", source: "config" })
+    expect(requests(log(), "config/read")).toEqual([{ cwd: "/tmp/ws", includeLayers: false }])
+    expect(mergeDefault(report, models, "catalog")).toEqual({ model: { id: "gpt-6-sol", label: "GPT-6-Sol" }, effort: "high", source: "config" })
+
+    const first = context()
+    await adapter.reply("one", first.ctx)
+    expect(of(first.events, "effective")).toEqual([{ type: "effective", model: "gpt-6-sol", effort: "high" }])
+    const second = context({ nativeId: "thr-eff", effort: "low" })
+    await adapter.reply("two", second.ctx)
+    expect(of(second.events, "effective")).toEqual([{ type: "effective", model: "gpt-6-sol", effort: "low" }])
+    // Back to following: turn/start overrides persist in the thread, so the config default is sent explicitly.
+    const third = context({ nativeId: "thr-eff" })
+    await adapter.reply("three", third.ctx)
+    expect(of(third.events, "effective")).toEqual([{ type: "effective", model: "gpt-6-sol", effort: "high" }])
+    const turnStarts = () => requests(log(), "turn/start") as Array<{ model?: string; effort?: string }>
+    expect(turnStarts()[1]).toMatchObject({ effort: "low" })
+    expect(turnStarts()[2]).toMatchObject({ effort: "high" })
+    expect(turnStarts()[2]).not.toHaveProperty("model")
+    expect(requests(log(), "config/read")).toHaveLength(2)
+
+    // The same for the model; a config naming none follows the last model/list's isDefault (no new catalog read).
+    const fourth = context({ nativeId: "thr-eff", model: "gpt-6.3-astra" })
+    await adapter.reply("four", fourth.ctx)
+    expect(of(fourth.events, "effective")).toEqual([{ type: "effective", model: "gpt-6.3-astra", effort: "high" }])
+    const fifth = context({ nativeId: "thr-eff", cwd: "/tmp/ws2" })
+    await adapter.reply("five", fifth.ctx)
+    expect(turnStarts()[4]).toMatchObject({ model: "gpt-6.3-astra" })
+    expect(turnStarts()[4]).not.toHaveProperty("effort")
+    expect(of(fifth.events, "effective")).toEqual([{ type: "effective", model: "gpt-6.3-astra", effort: "high" }])
+    expect(requests(log(), "config/read")).toHaveLength(3)
+    expect(requests(log(), "model/list")).toHaveLength(1)
+  })
+
+  test("going back to follow when no default can be read: one attempt, the override stays and is reported (N1, N4)", async () => {
+    const { adapter, log } = replay("effective-follow-fails")
+    const first = context({ model: "gpt-6-sol" })
+    await adapter.reply("one", first.ctx)
+    const second = context({ nativeId: "thr-ff" })
+    await adapter.reply("two", second.ctx)
+    const third = context({ nativeId: "thr-ff" })
+    await adapter.reply("three", third.ctx)
+    const turnStarts = requests(log(), "turn/start") as Array<{ model?: string }>
+    expect(turnStarts[0]).toMatchObject({ model: "gpt-6-sol" })
+    expect(turnStarts[1]).not.toHaveProperty("model")
+    expect(turnStarts[2]).not.toHaveProperty("model")
+    // config/read failed once; the revert was given up, so the next turn does not ask again.
+    expect(requests(log(), "config/read")).toHaveLength(1)
+    expect(requests(log(), "model/list")).toEqual([])
+    expect(of(second.events, "effective")).toEqual([{ type: "effective", model: "gpt-6-sol" }])
+    expect(adapter.processStats!().every((stat) => !stat.poisoned)).toBe(true)
+  })
+
+  test("a config/read that times out fails the display read only; the app-server is not recycled", async () => {
+    const { adapter, log } = replay("effective-slow", { effectiveReadTimeoutMs: 50 })
+    await expect(adapter.effectiveSettings!({ cwd: "/tmp/ws" })).rejects.toThrow(/config\/read/)
+    expect((await adapter.listModels!()).map((model) => model.id)).toEqual(["gpt-6.3-astra", "gpt-6-sol"])
+    expect(log().filter((entry) => entry.spawn !== undefined)).toHaveLength(1)
+    expect(adapter.processStats!().every((stat) => !stat.poisoned)).toBe(true)
+  })
+
+  test("a session that never overrode sends nothing extra when it follows", async () => {
+    const { adapter, log } = replay("basic")
+    await adapter.reply("hi", context().ctx)
+    expect(requests(log(), "config/read")).toEqual([])
+  })
+
+  test("abort while awaiting turn/start settles immediately and interrupts if turn/start answers later", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-abort-turn-start-"))
+    const logPath = join(dir, "requests.jsonl")
+    const script = `const fs=require("fs");
+for await(const line of console){const m=JSON.parse(line);fs.appendFileSync(${JSON.stringify(logPath)},JSON.stringify(m)+"\\n");
+ if(m.method==="thread/start"){console.log(JSON.stringify({id:m.id,result:{thread:{id:"thr-ab"}}}));continue}
+ if(m.method==="turn/start"){setTimeout(()=>console.log(JSON.stringify({id:m.id,result:{turn:{id:"turn-late",status:"inProgress",error:null}}})),80);continue}
+ if(m.id!==undefined)console.log(JSON.stringify({id:m.id,result:{}}))
+}`
+    const { adapter } = replay("basic", { command: [process.execPath, "-e", script], threadIdleMs: 60_000 })
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const readEntries = (): Array<{ method?: string; params?: { turnId?: string } }> =>
+      existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []
+
+    const run = context()
+    const t0 = Date.now()
+    const reply = adapter.reply("hi", run.ctx)
+    await waitFor(() => readEntries().some((entry) => entry.method === "turn/start"))
+    run.abort.abort()
+    await reply
+    expect(Date.now() - t0).toBeLessThan(60)
+    expect(run.events.some((event) => event.type === "text" && event.text === "Cancelled.")).toBe(true)
+    await waitFor(() => readEntries().some((entry) => entry.method === "turn/interrupt" && entry.params?.turnId === "turn-late"))
+  })
+
+  test("limits({ noSpawn: true }) skips cold spawns, and detect/limits retire on processIdleMs", async () => {
+    const { adapter: coldAdapter, log: coldLog } = replay("rate-limits", { runtimePolicy: { processIdleMs: 60 } })
+    await expect(coldAdapter.limits!({ noSpawn: true })).rejects.toBeInstanceOf(BackgroundListSkipped)
+    expect(coldLog()).toEqual([])
+
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-detect-limits-idle-"))
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }))
+    const script = join(dir, "control-server.ts")
+    let spawns = 0
+    writeFileSync(
+      script,
+      `const dec = new TextDecoder();
+let buf = "";
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex/0.173.0", version: "0.173.0", codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "account/read") {
+      send({ id: msg.id, result: { account: { email: "u@example.com" }, requiresOpenaiAuth: true } });
+    } else if (msg.method === "account/rateLimits/read") {
+      send({ id: msg.id, result: { rateLimits: { limitId: "codex", limitName: null, planType: "pro", credits: null, primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1793400000 }, secondary: null }, rateLimitsByLimitId: null } });
+    }
+  }
+}`,
+    )
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, script],
+      runtimePolicy: { processIdleMs: 60 },
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(() => adapter.dispose?.())
+    expect(spawns).toBe(0)
+
+    expect((await adapter.detect!()).available).toBe(true)
+    expect((await adapter.limits!())?.plan).toBe("pro")
+    expect((await adapter.limits!({ noSpawn: true }))?.plan).toBe("pro")
+    expect(adapter.processes!()).toHaveLength(1)
+
+    await waitFor(() => adapter.processes!().length === 0)
+    expect(adapter.processes!()).toEqual([])
+  })
 })

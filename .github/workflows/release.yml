@@ -1,0 +1,149 @@
+name: release
+# A v<version> tag builds both macOS binaries from that tag, signs them with the Developer ID, has Apple notarize
+# them, records build provenance, attaches them to a release on rudderagents/homebrew-tap and opens a pull request
+# there for the formula. The signing material lives in the `release` environment, which waits for the owner's
+# approval and only admits v* tags.
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  release:
+    runs-on: macos-15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: packaging/notices/BUN_VERSION
+      - run: bun install --frozen-lockfile
+        working-directory: daemon
+
+      - name: Tag matches the daemon version
+        working-directory: daemon
+        run: |
+          built=$(bun run src/main.ts --version)
+          if [ "$built" != "rudder ${GITHUB_REF_NAME#v}" ]; then
+            echo "tag $GITHUB_REF_NAME does not match '$built'" >&2
+            exit 1
+          fi
+
+      - name: Signing keychain and notary key
+        env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$RUNNER_TEMP/release.keychain-db"
+          security set-keychain-settings -lut 3600 "$RUNNER_TEMP/release.keychain-db"
+          security unlock-keychain -p "$password" "$RUNNER_TEMP/release.keychain-db"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$RUNNER_TEMP/release.keychain-db" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$RUNNER_TEMP/release.keychain-db" > /dev/null
+          security list-keychains -d user -s "$RUNNER_TEMP/release.keychain-db" $(security list-keychains -d user | tr -d '"')
+          umask 077
+          printf '%s' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+
+      - name: Prepare Rust toolchain
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup default "$channel"
+          rustup target add --toolchain "$channel" aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build, sign and notarize
+        working-directory: daemon
+        env:
+          RUDDER_SIGN_IDENTITY: "Developer ID Application: yu zhu (RU6YBAV7ZA)"
+          RUDDER_PLATFORMS: darwin
+          RUDDER_NOTARIZE: "1"
+          RUDDER_NOTARY_KEY: ${{ runner.temp }}/notary.p8
+          RUDDER_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          RUDDER_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          bun run build
+          version=${GITHUB_REF_NAME#v}
+          test "$(dist/rudder-$version-darwin-arm64/bin/rudder --version)" = "rudder $version"
+          test "$(dist/rudder-$version-darwin-arm64/libexec/rudder-runtime --version)" = "rudder $version"
+          (cd dist && shasum -a 256 rudder-$version-darwin-arm64.tar.gz rudder-$version-darwin-x64.tar.gz > SHA256SUMS)
+
+      - name: Keep notarization diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: notarization-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            daemon/dist/*-notary-submit.json
+            daemon/dist/*-notary.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            daemon/dist/*.tar.gz
+            daemon/dist/*/bin/rudder
+            daemon/dist/*/libexec/rudder-runtime
+
+      - name: Release on the tap
+        working-directory: daemon/dist
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          gh release create "rudder-v$version" -R rudderagents/homebrew-tap --title "rudder $version" \
+            --notes "Rudder $version, built from https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME ($GITHUB_SHA), Developer ID signed and notarized by Apple. Verify with: gh attestation verify <file> --repo $GITHUB_REPOSITORY" \
+            rudder-$version-darwin-arm64.tar.gz rudder-$version-darwin-x64.tar.gz SHA256SUMS
+
+      - name: Formula pull request
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          arm=$(awk '/darwin-arm64.tar.gz/ {print $1}' daemon/dist/SHA256SUMS)
+          x64=$(awk '/darwin-x64.tar.gz/ {print $1}' daemon/dist/SHA256SUMS)
+          gh repo clone rudderagents/homebrew-tap "$RUNNER_TEMP/tap" -- --depth 1
+          cd "$RUNNER_TEMP/tap"
+          git switch -c "rudder-$version"
+          python3 - "$version" "$arm" "$x64" <<'PY'
+          import re, sys
+          version, arm, x64 = sys.argv[1:]
+          path = "Formula/rudder.rb"
+          text = open(path).read()
+          text = re.sub(r'version "[^"]+"', f'version "{version}"', text, count=1)
+          text = re.sub(r'(darwin-arm64\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}', rf"\g<1>{arm}", text)
+          text = re.sub(r'(darwin-x64\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}', rf"\g<1>{x64}", text)
+          if 'bin.install "rudder"' in text:
+              text = text.replace(
+                  '    bin.install "rudder"\n',
+                  '    bin.install "bin/rudder"\n    libexec.install "libexec/rudder-runtime", "libexec/rudder-runtime.version"\n',
+              )
+          if 'libexec/rudder-runtime --version' not in text:
+              text = text.replace(
+                  '    assert_match "rudder #{version}", shell_output("#{bin}/rudder --version")\n',
+                  '    assert_match "rudder #{version}", shell_output("#{bin}/rudder --version")\n'
+                  '    assert_match "rudder #{version}", shell_output("#{libexec}/rudder-runtime --version")\n'
+                  '    assert_equal version.to_s, (libexec/"rudder-runtime.version").read.strip\n',
+              )
+          open(path, "w").write(text)
+          PY
+          git -c user.name="rudder release" -c user.email="release@rudderagents.com" commit -am "rudder $version"
+          git push origin "rudder-$version"
+          gh pr create --title "rudder $version" --body "Binaries: https://github.com/rudderagents/homebrew-tap/releases/tag/rudder-v$version" --head "rudder-$version"
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary.p8"

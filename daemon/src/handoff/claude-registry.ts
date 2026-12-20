@@ -1,8 +1,8 @@
 // Claude Code's live-process registry: every running `claude` writes ~/.claude/sessions/<pid>.json
 // ({pid, sessionId, cwd, status, entrypoint, procStart, …}). Only that JSON is read; the
 // messaging socket and peer protocol it names are private to Claude and never touched.
-import { spawnSync } from "node:child_process"
 import { readdirSync, readFileSync, statSync } from "node:fs"
+import { readdir, readFile, stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { isObject, num, str } from "../adapter/json"
 
@@ -17,6 +17,8 @@ export type RegistryEntry = {
   version: string
   /** When `status` last changed, ms. */
   since: number
+  /** When this Claude process started, ms; 0 when the entry does not say. */
+  startedAt: number
   file: string
 }
 
@@ -27,6 +29,8 @@ export type ProcessProbe = {
   startTime(pid: number): string | null
   /** Looks up several start times in one `ps` off the event loop, so `startTime` answers from memory. Optional. */
   prefetch?(pids: readonly number[]): Promise<void>
+  /** Fresh uncached start time for a single pid right before signalling; falls back to `startTime` when absent. */
+  freshStartTime?(pid: number): Promise<string | null>
 }
 
 const collapse = (text: string) => text.trim().replace(/\s+/g, " ")
@@ -41,29 +45,26 @@ export function parsePsStarts(stdout: string): Map<number, string> {
   return starts
 }
 
-const psSync = (pid: number): string | null => {
-  const run = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 })
-  return run.status === 0 ? (run.stdout ?? "") : null
-}
-
 const psBatch = async (pids: readonly number[]): Promise<string> => {
   try {
     const child = Bun.spawn(["ps", "-o", "pid=,lstart=", "-p", pids.join(",")], { stdout: "pipe", stderr: "ignore" })
     const timer = setTimeout(() => child.kill(), 2000)
+    timer.unref?.()
     try {
       return await new Response(child.stdout).text()
     } finally {
       clearTimeout(timer)
     }
   } catch {
-    // No `ps` (Windows): nothing prefetched, `startTime` falls back to the synchronous check.
+    // No `ps` (Windows): nothing prefetched.
     return ""
   }
 }
 
-export function systemProbe(run: { sync: (pid: number) => string | null; batch: (pids: readonly number[]) => Promise<string> } = { sync: psSync, batch: psBatch }): ProcessProbe {
+export function systemProbe(run: { batch: (pids: readonly number[]) => Promise<string> } = { batch: psBatch }): ProcessProbe {
   // A pid's start time never changes while it lives; ask `ps` once per pid.
   const starts = new Map<number, string>()
+  const asked = new Set<number>()
   const alive = (pid: number) => {
     try {
       process.kill(pid, 0)
@@ -82,34 +83,70 @@ export function systemProbe(run: { sync: (pid: number) => string | null; batch: 
     startTime(pid) {
       const known = starts.get(pid)
       if (known) return known
-      const start = collapse(run.sync(pid) ?? "")
-      if (!start) return null
-      starts.set(pid, start)
-      return start
+      // A miss never blocks: the batch fills the cache in the background and the next poll sees it.
+      if (!asked.has(pid)) {
+        asked.add(pid)
+        void run.batch([pid]).then(
+          (stdout) => {
+            const start = parsePsStarts(stdout).get(pid)
+            if (start) starts.set(pid, start)
+          },
+          () => {},
+        ).finally(() => asked.delete(pid))
+      }
+      return null
     },
     async prefetch(pids) {
       // Dead pids (a registry file left by a crashed Claude) would have `ps` spawned for them every poll.
+      // Prune cached start times of processes that have since exited so `starts` stays bounded.
+      for (const cached of starts.keys()) {
+        if (!alive(cached)) starts.delete(cached)
+      }
       const unknown = pids.filter((pid) => !starts.has(pid) && alive(pid))
       if (unknown.length === 0) return
-      for (const [pid, start] of parsePsStarts(await run.batch(unknown))) if (unknown.includes(pid) && start) starts.set(pid, start)
+      for (const [pid, start] of parsePsStarts(await run.batch(unknown))) {
+        if (unknown.includes(pid) && start) {
+          starts.set(pid, start)
+          if (starts.size > 512) {
+            const oldest = starts.keys().next().value
+            if (oldest !== undefined) starts.delete(oldest)
+          }
+        }
+      }
+    },
+    async freshStartTime(pid) {
+      starts.delete(pid)
+      if (!alive(pid)) return null
+      try {
+        const start = parsePsStarts(await run.batch([pid])).get(pid) ?? null
+        if (start) starts.set(pid, start)
+        return start
+      } catch {
+        return null
+      }
     },
   }
 }
 
 /** Pids named by the registry's files (through the parse cache), minus `exclude`; what the poll prefetches. */
-export function registryPids(dir: string, exclude: ReadonlySet<number> = new Set()): number[] {
+export function registryPids(
+  dir: string,
+  exclude: ReadonlySet<number> | (() => ReadonlySet<number>) = new Set(),
+): number[] {
   let names: string[]
   try {
-    names = readdirSync(dir).filter((name) => name.endsWith(".json"))
+    names = readdirSync(dir).filter((name) => name.endsWith(".json")) // hotpath-lint: allow(no-sync-fs-hotpath) test-only sync helper; production uses async counterpart
   } catch {
     return []
   }
+  if (names.length === 0) return []
+  const excluded = typeof exclude === "function" ? exclude() : exclude
   const pids: number[] = []
   for (const name of names) {
     try {
       const value = readJsonCached(join(dir, name))
       const pid = isObject(value) ? num(value.pid) : undefined
-      if (pid !== undefined && Number.isSafeInteger(pid) && pid > 1 && !exclude.has(pid)) pids.push(pid)
+      if (pid !== undefined && Number.isSafeInteger(pid) && pid > 1 && !excluded.has(pid)) pids.push(pid)
     } catch {
       // Unreadable file: readRegistry skips it too.
     }
@@ -126,34 +163,33 @@ export function registryPids(dir: string, exclude: ReadonlySet<number> = new Set
 const parsedFiles = new Map<string, { key: string; value: unknown }>()
 
 function readJsonCached(file: string): unknown {
-  const stat = statSync(file)
+  const stat = statSync(file) // hotpath-lint: allow(no-sync-fs-hotpath) test-only sync helper; production uses async counterpart
   // "busy" and "idle" are the same length: size alone would miss a status change, so the inode and both times count.
   const key = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
   const known = parsedFiles.get(file)
   if (known?.key === key) return known.value
-  const value: unknown = JSON.parse(readFileSync(file, "utf8"))
+  const value: unknown = JSON.parse(readFileSync(file, "utf8")) // hotpath-lint: allow(no-sync-fs-hotpath) test-only sync helper; production uses async counterpart
   parsedFiles.set(file, { key, value })
   return value
 }
 
-export function readRegistry(dir: string, probe: ProcessProbe, exclude: ReadonlySet<number> = new Set()): RegistryEntry[] {
-  let names: string[]
-  try {
-    names = readdirSync(dir).filter((name) => name.endsWith(".json"))
-  } catch {
-    return []
-  }
-  const present = new Set(names.map((name) => join(dir, name)))
-  for (const file of parsedFiles.keys()) if (dirname(file) === dir && !present.has(file)) parsedFiles.delete(file)
+async function readJsonCachedAsync(file: string): Promise<unknown> {
+  const info = await stat(file)
+  const key = `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+  const known = parsedFiles.get(file)
+  if (known?.key === key) return known.value
+  const value: unknown = JSON.parse(await readFile(file, "utf8"))
+  parsedFiles.set(file, { key, value })
+  return value
+}
+
+function buildRegistryEntries(
+  files: Array<{ file: string; value: unknown }>,
+  probe: ProcessProbe,
+  exclude: ReadonlySet<number>,
+): RegistryEntry[] {
   const entries: RegistryEntry[] = []
-  for (const name of names) {
-    const file = join(dir, name)
-    let value: unknown
-    try {
-      value = readJsonCached(file)
-    } catch {
-      continue
-    }
+  for (const { file, value } of files) {
     if (!isObject(value)) continue
     const pid = num(value.pid)
     const sessionId = str(value.sessionId)
@@ -170,10 +206,83 @@ export function readRegistry(dir: string, probe: ProcessProbe, exclude: Readonly
       procStart,
       version: str(value.version),
       since: num(value.statusUpdatedAt) ?? num(value.updatedAt) ?? num(value.startedAt) ?? Date.now(),
+      startedAt: num(value.startedAt) ?? 0,
       file,
     })
   }
   return entries
+}
+
+/**
+ * Single async directory scan that extracts candidate pids, invokes `probe.prefetch` when present,
+ * and builds verified entries without touching synchronous `readdirSync`/`statSync`.
+ */
+export async function readRegistryAsync(
+  dir: string,
+  probe: ProcessProbe,
+  exclude: ReadonlySet<number> | (() => ReadonlySet<number>) = new Set(),
+): Promise<RegistryEntry[]> {
+  let names: string[]
+  try {
+    names = (await readdir(dir)).filter((name) => name.endsWith(".json"))
+  } catch {
+    for (const file of parsedFiles.keys()) if (dirname(file) === dir) parsedFiles.delete(file)
+    return []
+  }
+  const present = new Set(names.map((name) => join(dir, name)))
+  for (const file of parsedFiles.keys()) if (dirname(file) === dir && !present.has(file)) parsedFiles.delete(file)
+  if (names.length === 0) {
+    if (probe.prefetch) await probe.prefetch([])
+    return []
+  }
+  const files: Array<{ file: string; value: unknown }> = []
+  const CONCURRENCY = 8
+  for (let i = 0; i < names.length; i += CONCURRENCY) {
+    const chunk = names.slice(i, i + CONCURRENCY)
+    const settled = await Promise.all(
+      chunk.map(async (name) => {
+        const file = join(dir, name)
+        try {
+          return { file, value: await readJsonCachedAsync(file) }
+        } catch {
+          return null
+        }
+      }),
+    )
+    for (const item of settled) if (item) files.push(item)
+  }
+  const excluded = typeof exclude === "function" ? exclude() : exclude
+  if (probe.prefetch) {
+    const pids: number[] = []
+    for (const { value } of files) {
+      const pid = isObject(value) ? num(value.pid) : undefined
+      if (pid !== undefined && Number.isSafeInteger(pid) && pid > 1 && !excluded.has(pid)) pids.push(pid)
+    }
+    await probe.prefetch(pids)
+  }
+  const finalExclude = typeof exclude === "function" ? exclude() : excluded
+  return buildRegistryEntries(files, probe, finalExclude)
+}
+
+export function readRegistry(dir: string, probe: ProcessProbe, exclude: ReadonlySet<number> = new Set()): RegistryEntry[] {
+  let names: string[]
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith(".json")) // hotpath-lint: allow(no-sync-fs-hotpath) test-only sync helper; production uses async counterpart
+  } catch {
+    return []
+  }
+  const present = new Set(names.map((name) => join(dir, name)))
+  for (const file of parsedFiles.keys()) if (dirname(file) === dir && !present.has(file)) parsedFiles.delete(file)
+  const files: Array<{ file: string; value: unknown }> = []
+  for (const name of names) {
+    const file = join(dir, name)
+    try {
+      files.push({ file, value: readJsonCached(file) })
+    } catch {
+      continue
+    }
+  }
+  return buildRegistryEntries(files, probe, exclude)
 }
 
 /** Terminal sessions only: the daemon's own `claude -p` and other SDK clients say `sdk-*`. */

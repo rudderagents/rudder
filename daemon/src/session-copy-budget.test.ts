@@ -109,7 +109,7 @@ test("copyDoesNotBlockAnUnrelatedSessionWrite", async () => {
       store.insertMessage({ id: "other-message", session_id: other.id, kind: "text", role: "user", text: "still responsive", created_at: 1 })
       const job = store.db.query("SELECT destination_id FROM session_copy_jobs").get() as { destination_id: string }
       expect(store.getSession(job.destination_id)).toBeNull()
-      expect(store.usage()).toMatchObject({ sessions: 2, messages: 451 })
+      expect(await store.usageAsync()).toMatchObject({ sessions: 2, messages: 451 })
     } })
     expect(worked).toBe(true)
     expect(store.listMessages(other.id)[0]?.text).toBe("still responsive")

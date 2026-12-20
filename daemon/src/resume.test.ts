@@ -9,13 +9,14 @@ import { currentPairingToken, redeemPairing } from "./pair"
 import { eventFrame, invokeFrame, type Frame } from "./protocol"
 import { startServer, type ServerOptions } from "./server"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 type Payload = Record<string, unknown>
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -136,6 +137,11 @@ describe("event ids and replay", () => {
     const outline = await outlined.call("hello", { features: ["outline", "nope"] })
     expect(outline.result).toMatchObject({ features: ["outline"] })
     await outlined.close()
+
+    const ackCursored = await connect(port, key)
+    const ackCursor = await ackCursored.call("hello", { features: ["markUnread", "ackCursor"] })
+    expect(ackCursor.result).toMatchObject({ features: ["markUnread", "ackCursor"] })
+    await ackCursored.close()
   })
 
   test("a socket that comes back within the ring gets exactly what it missed, and the transcript has no gap", async () => {
@@ -233,6 +239,56 @@ describe("event ids and replay", () => {
 })
 
 describe("delta frames", () => {
+  test("reply metadata updates without new text reach delta clients and history", async () => {
+    const gate = Promise.withResolvers<void>()
+    const choicesGate = Promise.withResolvers<void>()
+    const adapter: AgentAdapter = {
+      spec: { ...FAKE_SPEC, id: "s" },
+      async reply(_text, ctx) {
+        const id = `t-${ctx.sessionId}`
+        ctx.emit({ type: "text", id, text: "Progress" })
+        await gate.promise
+        ctx.emit({ type: "text", id, text: "Progress", replyGroupId: "native-reply" })
+        await choicesGate.promise
+        ctx.emit({ type: "text", id, text: "Progress", replyGroupId: "native-reply", phase: "final", replyChoices: ["Keep both", "Keep one"] })
+      },
+    }
+    const { store, port, key } = boot(adapter)
+    const client = await connect(port, key)
+    try {
+      await client.call("hello", { features: ["delta"] })
+      const session = ((await client.call("session.create", { agent: "s" })).result as { session: { id: string } }).session
+      await client.call("session.get", { id: session.id })
+      await client.call("message.send", { sessionId: session.id, text: "go" })
+      const id = `t-${session.id}`
+      await waitFor(() => client.events("message.append").some((frame) => payload(frame).id === id))
+      const cursor = Math.max(...client.events().map((frame) => frame.eventId ?? 0))
+      gate.resolve()
+      await waitFor(() => client.events("message.append").some((frame) => payload(frame).replyGroupId === "native-reply"))
+      choicesGate.resolve()
+      await waitFor(() => store.getSession(session.id)?.status === "idle")
+      await waitFor(() => client.events("agent.status").some((frame) => payload(frame).status === "idle"))
+      const frames = client.events("message.append").filter((frame) => payload(frame).id === id)
+      expect(frames.map((frame) => payload(frame).replyGroupId)).toEqual([undefined, "native-reply", "native-reply"])
+      expect(payload(frames.at(-1)!).replyChoices).toEqual(["Keep both", "Keep one"])
+      const history = await client.call("session.get", { id: session.id, outline: true })
+      expect(JSON.stringify(history.result)).toContain('"replyGroupId":"native-reply"')
+      const resumed = await connect(port, key)
+      try {
+        const hello = await resumed.call("hello", { features: ["delta"], lastEventId: cursor, sessionId: session.id })
+        expect(hello.result).toMatchObject({ resync: false })
+        await waitFor(() => resumed.events("message.append").some((frame) =>
+          payload(frame).id === id && Array.isArray(payload(frame).replyChoices)))
+      } finally {
+        await resumed.close()
+      }
+    } finally {
+      gate.resolve()
+      choicesGate.resolve()
+      await client.close()
+    }
+  })
+
   test("a delta socket gets offsets that rebuild the text; a legacy socket gets full appends only", async () => {
     const { store, port, key } = boot(streaming(30, 12))
     const delta = await connect(port, key)
@@ -298,6 +354,89 @@ describe("per-session fan-out", () => {
       expect(client.events("agent.status").some((frame) => payload(frame).sessionId === one)).toBe(true)
     }
     for (const client of [a, b, idle]) await client.close()
+  })
+
+  test("session.open focuses its socket on the chat; a peek leaves the open chat alone", async () => {
+    const { store, port, key } = boot(streaming(3, 5))
+    const opener = await connect(port, key)
+    const peeker = await connect(port, key)
+    for (const client of [opener, peeker]) await client.call("hello", { features: ["delta", "open"] })
+    const one = ((await opener.call("session.create", { agent: "s" })).result as { session: { id: string } }).session.id
+    const two = ((await opener.call("session.create", { agent: "s" })).result as { session: { id: string } }).session.id
+    expect((await opener.call("session.open", { id: one, outline: true })).type).toBe("result")
+    // The peeker has `two` open; a peek at `one` must not move it.
+    expect((await peeker.call("session.open", { id: two, outline: true })).type).toBe("result")
+    const peeked = await peeker.call("session.open", { id: one, outline: true, peek: true })
+    expect(peeked.type).toBe("result")
+    expect((peeked.result as { eventId?: number }).eventId).toBeUndefined()
+    await opener.call("message.send", { sessionId: one, text: "go" })
+    await waitFor(() => store.getSession(one)?.status === "idle")
+    await waitFor(() => peeker.events("agent.status").some((frame) => payload(frame).sessionId === one && payload(frame).status === "idle"))
+
+    const messageSessions = (client: Client) =>
+      new Set(client.events().filter((frame) => frame.name!.startsWith("message.")).map((frame) => payload(frame).sessionId))
+    expect(messageSessions(opener)).toEqual(new Set([one]))
+    expect(messageSessions(peeker).size).toBe(0)
+    for (const client of [opener, peeker]) await client.close()
+  })
+
+  test("with interest negotiated, session.open does not focus; interest.set does", async () => {
+    const { store, port, key } = boot(streaming(3, 5))
+    const client = await connect(port, key)
+    const hello = await client.call("hello", { features: ["delta", "open", "interest"] })
+    expect((hello.result as { features: string[] }).features).toContain("interest")
+    const id = ((await client.call("session.create", { agent: "s" })).result as { session: { id: string } }).session.id
+    expect((await client.call("session.open", { id, outline: true })).type).toBe("result")
+    await client.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => store.getSession(id)?.status === "idle")
+    await waitFor(() => client.events("agent.status").some((frame) => payload(frame).status === "idle"))
+    expect(client.events().filter((frame) => frame.name!.startsWith("message."))).toHaveLength(0)
+
+    const set = await client.call("interest.set", { seq: 1, focus: id, visible: [] })
+    expect(set.result).toEqual({ applied: true, focus: id, visible: [] })
+    await client.call("message.send", { sessionId: id, text: "again" })
+    await waitFor(() => client.events("message.append").length > 0)
+    expect((await client.call("interest.set", { seq: 2, focus: 7, visible: [] })).error?.code).toBe("invalid")
+    await client.close()
+  })
+
+  test("without interest, session.open still focuses (old apps)", async () => {
+    const { store, port, key } = boot(streaming(3, 5))
+    const client = await connect(port, key)
+    await client.call("hello", { features: ["delta", "open"] })
+    const id = ((await client.call("session.create", { agent: "s" })).result as { session: { id: string } }).session.id
+    await client.call("session.open", { id, outline: true })
+    await client.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => store.getSession(id)?.status === "idle")
+    expect(client.events("message.append").length).toBeGreaterThan(0)
+    await client.close()
+  })
+
+  test("a watching socket hears a session's tail at turn end; an old app never does", async () => {
+    const { store, port, key } = boot(streaming(3, 5))
+    const sender = await connect(port, key)
+    const watcher = await connect(port, key)
+    const old = await connect(port, key)
+    await sender.call("hello", { features: ["delta"] })
+    await watcher.call("hello", { features: ["delta", "tailPush"] })
+    await old.call("hello", { features: ["delta"] })
+    const one = ((await sender.call("session.create", { agent: "s" })).result as { session: { id: string } }).session.id
+    expect((await watcher.call("session.watch", { ids: [one] })).result).toEqual({ watching: [one] })
+    expect((await old.call("session.watch", { ids: [one] })).result).toEqual({ watching: [] })
+    expect((await watcher.call("session.watch", { ids: "nope" })).type).toBe("error")
+    expect((await watcher.call("session.watch", { ids: [one] })).result).toEqual({ watching: [one] })
+    await sender.call("session.get", { id: one })
+    await sender.call("message.send", { sessionId: one, text: "go" })
+    await waitFor(() => store.getSession(one)?.status === "idle")
+    await waitFor(() => watcher.events("session.tail").length >= 1)
+    const tail = payload(watcher.events("session.tail").at(-1)!)
+    expect(tail.sessionId).toBe(one)
+    expect(tail.complete).toBe(true)
+    expect((tail.rows as Array<{ role: string }>)[0]?.role).toBe("user")
+    // The sender has the chat open and gets its message.* events instead.
+    expect(sender.events("session.tail")).toEqual([])
+    expect(old.events("session.tail")).toEqual([])
+    for (const client of [sender, watcher, old]) await client.close()
   })
 
   test("a socket that never says hello still gets events once its hold ends", async () => {

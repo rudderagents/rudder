@@ -1,11 +1,12 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, posix } from "node:path"
 import { APP_VERSION, DAEMON_HOST, DAEMON_PORT, DEFAULT_DATA_DIR, TLS_ENABLED } from "./config"
 import { terminalLocale } from "./qr"
 import { describeRelayState, readRelayState } from "./relay/state"
-import { CERT_FILE, KEY_FILE } from "./tls"
-import { newerVersion, readUpdateCache, shouldCheckForUpdates, updateLogLine, updateNotice } from "./update-check"
+import { isPurgeableDataDirectory, purgeDataDirectory } from "./data-purge"
+import { EPHEMERAL_LAUNCHER_ENV, launcherEnv } from "./update/launcher-env"
+import { newerVersion, readAvailableUpdate, updateCheckEnabled, updateLogLine, updateNotice } from "./update-check"
 
 /** RUDDER_LAUNCHD_LABEL overrides it, so a test install never touches the real one. */
 export const DEFAULT_LABEL = "com.zysuccess.rudderd"
@@ -50,7 +51,7 @@ export const runCommand: Runner = (argv, options = {}) => {
   }
 }
 
-export type ServiceCommand = { kind: "install" } | { kind: "uninstall"; purge: boolean } | { kind: "status" }
+export type ServiceCommand = { kind: "install" } | { kind: "uninstall"; purge: boolean } | { kind: "status"; json: boolean }
 
 export function parseServiceArgs(argv: string[]): ServiceCommand {
   const [command, ...flags] = argv
@@ -66,8 +67,8 @@ export function parseServiceArgs(argv: string[]): ServiceCommand {
       allow("--purge")
       return { kind: "uninstall", purge: flags.includes("--purge") }
     case "status":
-      allow()
-      return { kind: "status" }
+      allow("--json")
+      return { kind: "status", json: flags.includes("--json") }
     default:
       throw new UsageError(`unknown command: ${command}`)
   }
@@ -83,13 +84,15 @@ export type Program = { kind: "source"; bun: string; main: string } | { kind: "b
  * `B:\~BUN\` on Windows (the Windows test box, 2026-10-30: install took `B:\~BUN\root\main.ts` for a source run). */
 const COMPILED_ROOTS = ["/$bunfs/", "B:\\~BUN\\", "B:/~BUN/"]
 
-export function programFor(dir: string, execPath: string): Program {
-  if (COMPILED_ROOTS.some((root) => dir.startsWith(root))) return { kind: "binary", path: execPath }
+export function programFor(dir: string, execPath: string, env: Record<string, string | undefined> = process.env): Program {
+  // Under the launcher the running binary lives in a versioned runtimes/<ver>/ dir that the next cleanup deletes; the
+  // service must run the launcher, which picks the current runtime itself (D6).
+  if (COMPILED_ROOTS.some((root) => dir.startsWith(root))) return { kind: "binary", path: launcherEnv(env)?.launcher ?? execPath }
   return { kind: "source", bun: execPath, main: join(dir, "main.ts") }
 }
 
 export function currentProgram(): Program {
-  return programFor(import.meta.dir, process.execPath)
+  return programFor(import.meta.dir, process.execPath, process.env)
 }
 
 /** How a person types this CLI, for hints. */
@@ -194,12 +197,9 @@ export function renderPlist(spec: AgentSpec): string {
     `\t</dict>`,
     `\t<key>RunAtLoad</key>`,
     `\t<true/>`,
-    // Restart after a crash, kill -9 or OOM kill. SIGTERM (kill <pid>, logout) makes rudderd exit 0, and that stays down.
+    // Restart after any exit, SIGTERM's exit 0 included: something else may have stopped it. `uninstall` unloads the job.
     `\t<key>KeepAlive</key>`,
-    `\t<dict>`,
-    `\t\t<key>SuccessfulExit</key>`,
-    `\t\t<false/>`,
-    `\t</dict>`,
+    `\t<true/>`,
     `\t<key>ThrottleInterval</key>`,
     `\t<integer>10</integer>`,
     `\t<key>StandardOutPath</key>`,
@@ -212,10 +212,11 @@ export function renderPlist(spec: AgentSpec): string {
   ].join("\n")
 }
 
-/** RUDDER_* settings set at install time go into the plist; the label override is for this CLI only. */
+/** RUDDER_* settings set at install time go into the plist; label and ephemeral launcher vars stay out. */
 export function rudderEnvironment(env: Record<string, string | undefined>): Record<string, string> {
   const entries = Object.entries(env).filter(
-    (entry): entry is [string, string] => entry[0].startsWith("RUDDER_") && entry[0] !== LABEL_ENV && entry[1] !== undefined,
+    (entry): entry is [string, string] =>
+      entry[0].startsWith("RUDDER_") && entry[0] !== LABEL_ENV && !EPHEMERAL_LAUNCHER_ENV.has(entry[0]) && entry[1] !== undefined,
   )
   return Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b)))
 }
@@ -260,7 +261,17 @@ export function captureLoginPath(run: Runner, shell: string, env: Record<string,
   return path
 }
 
-export type ServiceState = { state: string; pid: number | null; lastExit: string | null; lastSignal: string | null; runs: number | null }
+export type ServiceState = {
+  state: string
+  pid: number | null
+  lastExit: string | null
+  lastSignal: string | null
+  runs: number | null
+  /** The executable launchd starts; an SMAppService job has none (it names `parentBundle` instead). */
+  program: string | null
+  /** The app whose SMAppService registration this is (`parent bundle identifier`). */
+  parentBundle: string | null
+}
 
 /** Top-level fields of `launchctl print`; nested blocks (coalitions) are indented further and skipped. */
 export function parseLaunchctlPrint(text: string): ServiceState {
@@ -272,7 +283,34 @@ export function parseLaunchctlPrint(text: string): ServiceState {
     lastExit: field("last exit code"),
     lastSignal: field("last terminating signal"),
     runs: int(field("runs")),
+    program: field("program"),
+    parentBundle: field("parent bundle identifier"),
   }
+}
+
+export type ServiceOwner = "none" | "cli" | "app"
+
+/** The Mac app's bundle id: its SMAppService jobs carry it as `parent bundle identifier`. */
+export const APP_BUNDLE_ID = "com.zysuccess.rudder.mac"
+
+/**
+ * Who registered the loaded service: Rudder.app (SMAppService) or this CLI. A registration whose app was deleted is
+ * stale and counts as this CLI's, so `rudder install` can take the service back; a running job proves its app is there.
+ */
+export function serviceOwner(
+  state: ServiceState | null,
+  exists: (path: string) => boolean = existsSync,
+  appInstalled: (bundleId: string) => boolean = findApp,
+): ServiceOwner {
+  if (state === null) return "none"
+  if (state.parentBundle === APP_BUNDLE_ID) return state.state === "running" || appInstalled(APP_BUNDLE_ID) ? "app" : "cli"
+  return state.program?.includes(".app/Contents/") && exists(state.program) ? "app" : "cli"
+}
+
+/** Spotlight's answer for where an app is installed; no answer counts as not installed. */
+function findApp(bundleId: string): boolean {
+  const result = runCommand(["/usr/bin/mdfind", `kMDItemCFBundleIdentifier == '${bundleId}'`], { timeoutMs: 5_000 })
+  return result.exitCode === 0 && result.stdout.split("\n").some((path) => path.endsWith(".app") && existsSync(path))
 }
 
 /**
@@ -295,7 +333,11 @@ export function daemonOrigin(daemon: ServiceContext["daemon"]): string {
 export async function probeHealth(url: string): Promise<boolean> {
   try {
     const response = await fetch(url, { tls: { rejectUnauthorized: false }, signal: AbortSignal.timeout(2000) })
-    return response.ok && ((await response.json()) as { ok?: unknown }).ok === true
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined)
+      return false
+    }
+    return ((await response.json()) as { ok?: unknown }).ok === true
   } catch {
     // Refused, reset, timed out or not JSON: nothing healthy answers there.
     return false
@@ -314,6 +356,13 @@ function check(ctx: ServiceContext, argv: string[]): RunResult {
   const result = ctx.run(argv)
   if (result.exitCode !== 0) throw commandError(argv, result)
   return result
+}
+
+const APP_MANAGED = 'Rudder.app manages the service on this Mac. Use the app\'s settings, or "Hand Back to Homebrew" there first.'
+
+/** install and uninstall leave a service Rudder.app registered alone: two owners would fight over one data dir. */
+function refuseAppManaged(ctx: ServiceContext) {
+  if (serviceOwner(queryService(ctx)) === "app") throw new LaunchdError(APP_MANAGED)
 }
 
 function queryService(ctx: ServiceContext): ServiceState | null {
@@ -364,13 +413,33 @@ function readInstalledPlist(ctx: ServiceContext, path: string): InstalledPlist {
 }
 
 function lastLines(text: string, count: number): string {
-  return text.trimEnd().split("\n").slice(-count).join("\n").trim()
+  return text.trimEnd().split(/\r?\n/).slice(-count).join("\n").trim()
 }
 
-function logTail(file: string): string {
-  if (!existsSync(file)) return ""
-  const tail = lastLines(readFileSync(file, "utf8"), 15)
-  return tail ? `\nlast lines of ${file}:\n${tail}` : ""
+const LOG_TAIL_MAX_BYTES = 64 * 1024
+
+export function serviceLogTail(file: string): string {
+  try {
+    if (!lstatSync(file).isFile()) return ""
+    const fd = openSync(file, "r")
+    let text = ""
+    try {
+      const size = fstatSync(fd).size
+      const length = Math.min(size, LOG_TAIL_MAX_BYTES)
+      if (length > 0) {
+        const buf = Buffer.allocUnsafe(length)
+        const bytesRead = readSync(fd, buf, 0, length, size - length)
+        text = buf.subarray(0, bytesRead).toString("utf8")
+      }
+    } finally {
+      closeSync(fd)
+    }
+    const tail = lastLines(text, 15)
+    return tail ? `\nlast lines of ${file}:\n${tail}` : ""
+  } catch {
+    // Diagnostics are optional when the log is missing, inaccessible or no longer a regular file.
+    return ""
+  }
 }
 
 function requireFixedPort(port: number, shown: string | undefined) {
@@ -381,13 +450,15 @@ function requireFixedPort(port: number, shown: string | undefined) {
 
 export async function install(ctx: ServiceContext): Promise<void> {
   requireFixedPort(ctx.daemon.port, ctx.env.RUDDER_PORT)
+  refuseAppManaged(ctx)
   const file = ctx.program.kind === "binary" ? ctx.program.path : ctx.program.main
   if (!existsSync(file)) throw new LaunchdError(`${file} is not on disk; run install from the rudder you want to keep running`)
   const path = captureLoginPath(ctx.run, ctx.shell, ctx.env)
   const programArguments = loginLaunchArguments(ctx.shell, launchArguments(ctx.program, ctx.which, path))
   const paths = servicePaths(ctx.home, ctx.label)
   // A reinstall keeps the previous RUDDER_* settings this shell does not set, so running install again cannot drop them.
-  const previous = existsSync(paths.plist) ? rudderEnvironment(readInstalledPlist(ctx, paths.plist).environment) : {}
+  const savedPlist = existsSync(paths.plist) ? readFileSync(paths.plist) : undefined
+  const previous = savedPlist ? rudderEnvironment(readInstalledPlist(ctx, paths.plist).environment) : {}
   const given = rudderEnvironment(ctx.env)
   const kept = Object.keys(previous).filter((key) => !(key in given))
   if (kept.length > 0) ctx.log(`keeping ${kept.join(", ")} from the previous install (set them to change; uninstall first to drop them)`)
@@ -410,24 +481,26 @@ export async function install(ctx: ServiceContext): Promise<void> {
   })
 
   const existing = queryService(ctx)
-  if (existing) {
-    ctx.log(`${ctx.label} is loaded${existing.pid ? ` (pid ${existing.pid})` : ""}; stopping it to reinstall`)
-    await bootout(ctx)
-  }
   const origin = daemonOrigin(daemon)
-  if (await ctx.probe(`${origin}/health`)) {
-    const previous = existing ? "; the previous install is stopped, its plist loads again at next login" : ""
-    throw new LaunchdError(`${origin} already answers: another rudderd (a terminal \`bun start\`?) holds port ${daemon.port}. Stop it and run install again${previous}`)
-  }
-
-  mkdirSync(paths.logDir, { recursive: true })
-  mkdirSync(dirname(paths.plist), { recursive: true })
-  const tmp = `${paths.plist}.tmp`
-  rmSync(tmp, { force: true })
-  writeFileSync(tmp, xml, { mode: 0o644 })
-  renameSync(tmp, paths.plist)
+  const tmp = `${paths.plist}.${process.pid}.tmp`
+  let replaced = false
+  let bootstrapping = false
   try {
+    if (existing) {
+      ctx.log(`${ctx.label} is loaded${existing.pid ? ` (pid ${existing.pid})` : ""}; stopping it to reinstall`)
+      await bootout(ctx)
+    }
+    if (await ctx.probe(`${origin}/health`)) {
+      throw new LaunchdError(`${origin} already answers: another rudderd (a terminal \`bun start\`?) holds port ${daemon.port}. Stop it and run install again`)
+    }
+    mkdirSync(paths.logDir, { recursive: true })
+    mkdirSync(dirname(paths.plist), { recursive: true })
+    rmSync(tmp, { force: true })
+    writeFileSync(tmp, xml, { mode: 0o644 })
+    renameSync(tmp, paths.plist)
+    replaced = true
     check(ctx, [PLUTIL, "-lint", paths.plist])
+    bootstrapping = true
     check(ctx, [LAUNCHCTL, "bootstrap", domain(ctx), paths.plist])
     const guarded = privacyFolder(ctx.home, file)
     const timeoutMs = guarded ? PROMPT_TIMEOUT_MS : START_TIMEOUT_MS
@@ -447,9 +520,20 @@ export async function install(ctx: ServiceContext): Promise<void> {
         : ""
       throw new LaunchdError(`${ctx.label} did not answer on ${origin}/health within ${timeoutMs / 1000}s (launchd: ${seen})${prompt}`)
     }
-    ctx.log(`installed ${ctx.label}: pid ${running.pid}, starts at login, restarts after a crash (a clean exit stays down)`)
+    ctx.log(`installed ${ctx.label}: pid ${running.pid}, starts at login, restarts whenever it stops`)
   } catch (error) {
-    throw new LaunchdError(`${error instanceof Error ? error.message : String(error)}${await rollback(ctx, paths.plist)}${logTail(paths.stderr)}`)
+    let restored = ""
+    if (replaced || (existing && savedPlist)) {
+      const previousAddress = daemonOrigin({
+        host: previous.RUDDER_HOST ?? ctx.daemon.host,
+        port: previous.RUDDER_PORT === undefined ? ctx.daemon.port : Number(previous.RUDDER_PORT),
+        tls: previous.RUDDER_TLS === undefined ? ctx.daemon.tls : previous.RUDDER_TLS !== "0",
+      })
+      restored = await rollback(ctx, paths.plist, savedPlist, existing !== null, previousAddress, bootstrapping)
+    }
+    throw new LaunchdError(`${error instanceof Error ? error.message : String(error)}${restored}${serviceLogTail(paths.stderr)}`)
+  } finally {
+    rmSync(tmp, { force: true })
   }
   const names = Object.keys(environment).filter((key) => key !== "PATH")
   ctx.log(`  serving   ${origin}`)
@@ -463,34 +547,42 @@ export async function install(ctx: ServiceContext): Promise<void> {
   ctx.log(`pair a phone: ${commandName(ctx.program)} pair (the log hides the token; this prints a fresh QR code)`)
 }
 
-/** Leaves nothing behind after a failed install: a crash-looping job would otherwise come back at every login. */
-async function rollback(ctx: ServiceContext, plist: string): Promise<string> {
-  let note = ""
+/** Reloads the exact previous launch definition when a reinstall failed. */
+async function rollback(ctx: ServiceContext, plist: string, saved: Buffer | undefined, wasLoaded: boolean, origin: string, bootstrapping: boolean): Promise<string> {
   try {
-    if (queryService(ctx)) await bootout(ctx)
+    if (bootstrapping && queryService(ctx)) await bootout(ctx)
+    if (!saved) {
+      rmSync(plist, { force: true })
+      return "; rolled back, nothing is installed"
+    }
+    const rollbackTmp = `${plist}.${process.pid}.rollback.tmp`
+    try {
+      writeFileSync(rollbackTmp, saved, { mode: 0o644 })
+      renameSync(rollbackTmp, plist)
+    } finally {
+      rmSync(rollbackTmp, { force: true })
+    }
+    if (!wasLoaded) return "; restored the previous LaunchAgent definition"
+    if (!queryService(ctx)) check(ctx, [LAUNCHCTL, "bootstrap", domain(ctx), plist])
+    const healthy = await waitFor(ctx, START_TIMEOUT_MS, async () => {
+      const state = queryService(ctx)
+      return state?.state === "running" && state.pid !== null && await ctx.probe(`${origin}/health`) ? state : null
+    })
+    return healthy ? "; restored the previous LaunchAgent and verified its health" : "; restored the previous LaunchAgent definition; health probe did not pass"
   } catch (error) {
-    note = ` (rollback: ${error instanceof Error ? error.message : String(error)})`
-  }
-  rmSync(plist, { force: true })
-  return `; rolled back, nothing is installed${note}`
-}
-
-/** Refuses anything that does not hold rudderd's own files, so a stray RUDDER_HOME=~ cannot wipe a home folder. */
-function checkPurgeable(dir: string, home: string): void {
-  if (!existsSync(dir)) return
-  const resolved = resolve(dir)
-  const ours = ["rudder.sqlite", CERT_FILE, KEY_FILE].some((file) => existsSync(join(dir, file)))
-  if (resolved === "/" || resolved === resolve(home) || !ours) {
-    throw new LaunchdError(`refusing to delete ${dir}: it is not a Rudder data dir (no rudder.sqlite or TLS key); nothing was changed`)
+    return `; rollback could not restore the previous LaunchAgent: ${error instanceof Error ? error.message : String(error)}`
   }
 }
 
 export async function uninstall(ctx: ServiceContext, purge: boolean): Promise<void> {
+  refuseAppManaged(ctx)
   const paths = servicePaths(ctx.home, ctx.label)
   const installed = existsSync(paths.plist) ? readInstalledPlist(ctx, paths.plist) : null
   // The data dir the installed daemon used, not whatever this shell has set.
   const dataDir = (installed ? installed.environment.RUDDER_HOME : ctx.env.RUDDER_HOME) ?? ctx.defaultDataDir
-  if (purge) checkPurgeable(dataDir, ctx.home)
+  if (purge && !isPurgeableDataDirectory(dataDir, ctx.home, posix)) {
+    throw new LaunchdError(`refusing to delete ${dataDir}: it is not a Rudder data dir (no rudder.sqlite or TLS key); nothing was changed`)
+  }
   const state = queryService(ctx)
   if (state) {
     await bootout(ctx)
@@ -503,13 +595,13 @@ export async function uninstall(ctx: ServiceContext, purge: boolean): Promise<vo
   if (!state && !installed) ctx.log(`${ctx.label} is not installed`)
   if (!purge) {
     // The db keeps every device key: a reinstall lets those phones straight back in (r59 F-03).
-    ctx.log("paired phones stay paired for a later reinstall; `rudder devices revoke <name>` removes one first")
+    ctx.log("paired devices stay paired for a later reinstall; `rudder devices revoke <name>` removes one first")
     ctx.log(`kept ${dataDir} and ${paths.logDir}; uninstall --purge deletes them`)
     return
   }
   if (existsSync(dataDir)) {
-    ctx.log(`deleting ${dataDir}: database, TLS key and pairing; paired phones must pair again`)
-    rmSync(dataDir, { recursive: true, force: true })
+    ctx.log(`deleting ${dataDir}: database, TLS key and pairing; paired devices must pair again`)
+    purgeDataDirectory(dataDir, ctx.defaultDataDir, posix)
   }
   for (const file of [paths.stdout, paths.stderr]) rmSync(file, { force: true })
   if (existsSync(paths.logDir) && readdirSync(paths.logDir).length === 0) rmdirSync(paths.logDir)
@@ -517,10 +609,24 @@ export async function uninstall(ctx: ServiceContext, purge: boolean): Promise<vo
 }
 
 /** Exit 0 when the job is running, 1 otherwise, so scripts can test it. */
-export function status(ctx: ServiceContext): number {
+export function status(ctx: ServiceContext, options: { json?: boolean } = {}): number {
   const paths = servicePaths(ctx.home, ctx.label)
   const state = queryService(ctx)
   const installed = existsSync(paths.plist) ? readInstalledPlist(ctx, paths.plist) : null
+  if (options.json) {
+    // One line for scripts and Rudder.app over SSH; the field names are a fixed contract.
+    const port = installed?.environment.RUDDER_PORT
+    ctx.log(
+      JSON.stringify({
+        running: state?.state === "running",
+        version: APP_VERSION,
+        owner: serviceOwner(state),
+        dataDir: (installed ? installed.environment.RUDDER_HOME : ctx.env.RUDDER_HOME) ?? ctx.defaultDataDir,
+        port: port !== undefined ? Number(port) : ctx.daemon.port,
+      }),
+    )
+    return state?.state === "running" ? 0 : 1
+  }
   const summary = state ? state.state : installed ? "not loaded (the plist loads at next login; install loads it now)" : "not installed"
   ctx.log(`${ctx.label}: ${summary}`)
   if (state) {
@@ -539,10 +645,16 @@ export function status(ctx: ServiceContext): number {
   const dataDir = (installed ? installed.environment.RUDDER_HOME : ctx.env.RUDDER_HOME) ?? ctx.defaultDataDir
   const relay = state?.state === "running" ? readRelayState(dataDir) : null
   for (const [index, line] of describeRelayState(relay).entries()) ctx.log(`  ${index === 0 ? "relay    " : "         "} ${line}`)
-  // The same cached answer the daemon printed; status never checks the network itself.
-  if (ctx.program.kind === "binary" && shouldCheckForUpdates(ctx.program.path, ctx.env)) {
-    const newer = newerVersion(readUpdateCache(dataDir)?.latest ?? null, APP_VERSION)
-    if (newer) ctx.log(ctx.tty ? updateNotice(newer, APP_VERSION, terminalLocale(ctx.env)) : updateLogLine(newer, APP_VERSION))
+  // What the daemon's update coordinator saved (update/state.json); status never checks the network itself.
+  if (ctx.program.kind === "binary" && updateCheckEnabled(ctx.env)) {
+    const available = readAvailableUpdate(dataDir)
+    if (available && newerVersion(available.version, APP_VERSION)) {
+      ctx.log(
+        ctx.tty
+          ? updateNotice(available.version, APP_VERSION, terminalLocale(ctx.env), undefined, available.level)
+          : updateLogLine(available.version, APP_VERSION),
+      )
+    }
   }
   return state?.state === "running" ? 0 : 1
 }
@@ -562,7 +674,7 @@ function defaultContext(): ServiceContext {
     home: homedir(),
     shell,
     program,
-    // A source install runs in daemon/; the binary has no checkout, so it starts in the home folder.
+    // A source install runs in rudderd/; the binary has no checkout, so it starts in the home folder.
     workingDirectory: program.kind === "source" ? dirname(dirname(program.main)) : homedir(),
     env: process.env,
     daemon: { host: DAEMON_HOST, port: DAEMON_PORT, tls: TLS_ENABLED },
@@ -581,7 +693,7 @@ export async function runService(command: ServiceCommand, makeContext: () => Ser
     const ctx = makeContext()
     if (command.kind === "install") await install(ctx)
     else if (command.kind === "uninstall") await uninstall(ctx, command.purge)
-    else return status(ctx)
+    else return status(ctx, { json: command.json })
     return 0
   } catch (error) {
     if (!(error instanceof LaunchdError)) throw error

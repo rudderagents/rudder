@@ -3,23 +3,32 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
-import { BUILTIN_AGENTS, CLAUDE_DETECT_TTL_MS, cachedDetect, createAdapterRegistry, type AdapterRegistry } from "./adapter"
+import { BUILTIN_AGENTS, CLAUDE_DETECT_TTL_MS, DETECT_TTL_MS, cachedDetect, createAdapterRegistry, type AdapterRegistry } from "./adapter"
 import { APP_VERSION } from "./config"
 import { describeTool } from "./adapter/claude"
+import { antigravitySchemaGrouper, elicitForm, formQuestions } from "./adapter/elicitation"
+import { recordedSpawn } from "./adapter/fixtures/recorded"
 import { createFakeAdapter, FAKE_NATIVE_PREFIX, FAKE_SPEC } from "./adapter/fake"
-import { ACP_ASK, ACP_PLAN, GROK_BYPASS_MODE, capabilityModes, modesForAutoApproval } from "./adapter/modes"
+import { ACP_ASK, ACP_EDIT, ACP_PLAN, GROK_BYPASS_MODE, OPENCODE_MODES, PI_MODES, capabilityModes, modesForAutoApproval } from "./adapter/modes"
 import { unavailable } from "./adapter/types"
-import { phoneCopy } from "./phone-copy"
-import type { AdapterContext, AgentAdapter, AgentCapabilities, NativeCut, PermissionModeInfo, PermissionRequest } from "./adapter/types"
+import { EventHub } from "./event-hub"
+import { assertProcessCardInvariants } from "./cards/process-invariants"
+import { createAcpAdapter } from "./adapter/acp"
+import { createClaudeAdapter } from "./adapter/claude"
+import { piAcpLegacyDialect } from "./adapter/fixtures/pi-acp-legacy-dialect"
+import { copyError, phoneCopy } from "./phone-copy"
+import type { AdapterContext, AgentAdapter, AgentCapabilities, AgentEvent, AgentSpec, NativeCut, PermissionModeInfo, PermissionRequest } from "./adapter/types"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { attachmentDir, findAttachment } from "./attachments"
-import { messagePublic, previewText, sessionPublic, Store, TOOL_DIFF_LIMIT, TOOL_OUTPUT_LIMIT } from "./store"
+import { messagePublic, parseSteer, previewText, sessionPublic, Store, TOOL_DIFF_LIMIT, TOOL_OUTPUT_LIMIT } from "./store"
+import { scaled } from "./test-support/wait"
+import { watchQuestion } from "./watch/view"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -162,6 +171,168 @@ describe("reasoning start signal", () => {
 })
 
 describe("questions that take options only", () => {
+  test("hello includes top-level cards capability without being overwritten by event-hub", async () => {
+    const h = harness(createFakeAdapter())
+    const hello = await h.service.invoke("hello", {}, "hello")
+    const result = hello.result as { features: string[]; cards?: unknown; questionAnswerSpec?: unknown }
+    expect(result.features).not.toContain("answerSpec")
+    expect(result).toMatchObject({ cards: { answerSpec: 1, replyCard: 1 }, questionAnswerSpec: 1 })
+
+    const hub = new EventHub(null)
+    const socket = { send: () => {} }
+    hub.attach(socket)
+    const resume = hub.resume(socket, { features: ["delta"] })
+    const merged = { ...result, ...resume.result }
+    expect(merged.features).toEqual(["delta"])
+    expect(merged.cards).toEqual({ answerSpec: 1, replyCard: 1 })
+    expect(merged.questionAnswerSpec).toBe(1)
+  })
+
+  test("accepts one answer across legacy and answer-spec views", async () => {
+    const received: unknown[] = []
+    const h = harness(scripted("s", async (_prompt, ctx) => {
+      const form = formQuestions("Pick", {
+        type: "object",
+        properties: {
+          color: { type: "string", oneOf: [{ const: "red", title: "Same" }, { const: "blue", title: "Same" }] },
+          note: { type: "string" },
+        },
+        required: ["color"],
+      })!
+      received.push(await elicitForm(form, ctx.askQuestion, ctx.signal))
+    }))
+    const sessionId = await h.create()
+    await h.turn(sessionId, "go")
+    await waitFor(() => h.named("question.asked").length === 1)
+    const question = messagePublic(h.rows(sessionId, "question")[0]!).question!
+    const hello = await h.service.invoke("hello", {}, "hello")
+    expect(hello.result).toMatchObject({ cards: { answerSpec: 1 }, questionAnswerSpec: 1 })
+    expect(question.answerSpec).toMatchObject({ version: 1, kind: "form", intro: "Pick" })
+    const [color] = question.answerSpec!.items
+    const [legacyColor, legacyNote] = question.interaction!.items
+    const invoke = (params: Record<string, unknown>) =>
+      h.service.invoke("question.respond", { id: question.id, sessionId, ...params }, crypto.randomUUID())
+
+    const ambiguous = await invoke({ answer: "Same" })
+    expect(ambiguous.error?.code).toBe("invalid")
+    expect(messagePublic(h.store.getMessage(question.id)!).question?.status).toBe("pending")
+    const missingRequired = await invoke({ answerSpecVersion: 1, specSelections: {} })
+    expect(missingRequired.error?.code).toBe("invalid")
+    expect(messagePublic(h.store.getMessage(question.id)!).question?.status).toBe("pending")
+    const invalid = await invoke({ answerSpecVersion: 1, specSelections: { [color!.id]: { optionIds: ["unknown"] } } })
+    expect(invalid.error?.code).toBe("invalid")
+    const unsupported = await invoke({ answerSpecVersion: 2, specSelections: {} })
+    expect(unsupported.error?.code).toBe("invalid")
+    expect(received).toEqual([])
+    const snapshot = await h.service.invoke("session.get", { id: sessionId, markRead: false }, "snapshot")
+    expect(snapshot.result).toMatchObject({
+      messages: expect.arrayContaining([
+        expect.objectContaining({ id: question.id, question: expect.objectContaining({ answerSpec: question.answerSpec }) }),
+      ]),
+    })
+
+    const [oldAnswer, newAnswer] = await Promise.all([
+      invoke({
+        selections: {
+          [legacyColor!.id]: { optionIds: [legacyColor!.options[1]!.id] },
+          [legacyNote!.id]: { optionIds: [legacyNote!.options[0]!.id] },
+        },
+      }),
+      invoke({ answerSpecVersion: 1, specSelections: { [color!.id]: { optionIds: [color!.options[1]!.id] } } }),
+    ])
+    expect([oldAnswer.type, newAnswer.type]).toEqual(["result", "error"])
+    await h.waitIdle(sessionId, 1)
+    expect(received).toEqual([{ action: "accept", content: { color: "blue" } }])
+    expect(messagePublic(h.rows(sessionId, "question")[0]!).question).toMatchObject({
+      status: "answered",
+      answerSpec: question.answerSpec,
+    })
+
+    await h.turn(sessionId, "again")
+    await waitFor(() => h.named("question.asked").length === 2)
+    const next = messagePublic(h.rows(sessionId, "question").at(-1)!).question!
+    const selections = { [color!.id]: { optionIds: [color!.options[0]!.id] } }
+    const accepted = await h.service.invoke("question.respond", {
+      id: next.id,
+      sessionId,
+      answerSpecVersion: 1,
+      specSelections: selections,
+    }, "new-answer")
+    expect(accepted.type).toBe("result")
+    await h.waitIdle(sessionId, 2)
+    expect(received.at(-1)).toEqual({ action: "accept", content: { color: "red" } })
+    expect(messagePublic(h.store.getMessage(next.id)!).question).toMatchObject({
+      status: "answered",
+      specSelections: selections,
+      selectedOptionIds: { [legacyColor!.id]: [legacyColor!.options[0]!.id] },
+    })
+  })
+
+  test.each(["answerSpec", "legacy"] as const)("a mixed Antigravity %s answer survives reopening while queued chat stays independent", async (client) => {
+    const frames = recordedSpawn(join(import.meta.dir, "adapter/fixtures/antigravity/recorded/elicit-mixed-both.jsonl"))
+    const request = frames.find((line) => line.dir === "out" && "frame" in line && line.frame.method === "elicitation/create")
+    if (!request || !("frame" in request)) throw new Error("missing recorded elicitation request")
+    const shape = request.frame.params
+    const form = formQuestions(shape.message, shape.requestedSchema, antigravitySchemaGrouper)!
+    const prompts: string[] = []
+    const received: unknown[] = []
+    const h = harness(scripted("antigravity", async (prompt, ctx) => {
+      prompts.push(prompt)
+      if (prompt === "按推荐") return
+      received.push(await elicitForm(form, ctx.askQuestion, ctx.signal))
+    }))
+    const id = await h.create()
+    await h.turn(id, "Ask about checks")
+    await waitFor(() => h.named("question.asked").length === 1)
+    const question = messagePublic(h.rows(id, "question")[0]!).question!
+    expect(question.answerSpec?.items.map((item) => item.otherFieldId)).toEqual(["field-1", undefined, "field-3", undefined])
+    expect(watchQuestion(question).phoneOnly).toBe(true)
+
+    const queued = await h.service.invoke("message.send", { sessionId: id, text: "按推荐", clientMessageId: crypto.randomUUID() }, "queue")
+    expect(queued.result).toHaveProperty("queued")
+    const open = async () => {
+      const result = await h.service.invoke("session.open", { id, markRead: false, queue: true }, crypto.randomUUID())
+      // Exercise the serialized client view, not the service's live queue array.
+      return JSON.parse(JSON.stringify(result.result)) as unknown
+    }
+    expect(await open()).toMatchObject({
+      queue: { items: [expect.objectContaining({ text: "按推荐" })] },
+      messages: expect.arrayContaining([{ ...messagePublic(h.store.getMessage(question.id)!) }]),
+    })
+    expect(prompts).toEqual(["Ask about checks"])
+    expect(received).toEqual([])
+
+    const selections = {
+      "field-0": { optionIds: ["option-0"] },
+      "field-2": { optionIds: ["option-0", "option-1"] },
+      "field-3": { text: "Run an accessibility audit" },
+    }
+    const [first, firstOther, checks, checksOther] = question.interaction!.items
+    const response = client === "answerSpec" ? { answerSpecVersion: 1, specSelections: selections } : {
+      selections: {
+        [first!.id]: { optionIds: [first!.options[0]!.id] },
+        [firstOther!.id]: { optionIds: [firstOther!.options.at(-1)!.id] },
+        [checks!.id]: { optionIds: [checks!.options[0]!.id, checks!.options[1]!.id] },
+        [checksOther!.id]: { text: "Run an accessibility audit" },
+      },
+    }
+    const answer = await h.service.invoke("question.respond", { id: question.id, sessionId: id, ...response }, "answer")
+    expect(answer.type).toBe("result")
+    await waitFor(() => prompts.length === 2)
+    expect(prompts).toEqual(["Ask about checks", "按推荐"])
+    expect(received).toEqual([{ action: "accept", content: { q1: "1", q2: ["1", "2"], q2_other: "Run an accessibility audit" } }])
+    expect(await open()).toMatchObject({
+      queue: { items: [] },
+      messages: expect.arrayContaining([
+        expect.objectContaining({ id: question.id, question: expect.objectContaining({
+          status: "answered",
+          specSelections: client === "answerSpec" ? selections : { ...selections, "field-1": { action: "omit" } },
+        }) }),
+        expect.objectContaining({ role: "user", kind: "text", text: "按推荐" }),
+      ]),
+    })
+  })
+
   const STRICT = { question: "旧快照怎么处理？", options: [{ label: "保留 30 天" }, { label: "全部保留" }], multiSelect: false, allowsOther: false }
 
   test("question.respond rejects typed text for allowsOther false and accepts a listed label", async () => {
@@ -181,6 +352,33 @@ describe("questions that take options only", () => {
     const listed = await h.service.invoke("question.respond", { id: asked.id, answers: { [STRICT.question]: "全部保留", "备注？": "随便写" } }, "q2")
     expect(listed.type).toBe("result")
     await h.waitIdle(id, 1)
+  })
+
+  test("answers a blocking question by ID without matching its display text", async () => {
+    let got: unknown
+    const h = harness(scripted("s", async (_text, ctx) => {
+      got = await ctx.askQuestion({ questions: [
+        { ...STRICT, nativeId: "q-a" },
+        { ...STRICT, nativeId: "q-b", question: "第二题" },
+      ] })
+    }))
+    const id = await h.create()
+    await h.turn(id, "go")
+    await waitFor(() => h.named("question.asked").length > 0)
+    const asked = payload(h.named("question.asked")[0]!)
+    expect(asked.question).toMatchObject({
+      interaction: { mode: "blocking", items: [{ id: "q-a" }, { id: "q-b" }] },
+    })
+    const invalid = await h.service.invoke("question.respond", { id: asked.id, selections: {
+      "q-a": { optionIds: ["other-id"] }, "q-b": { optionIds: ["2"] },
+    } }, "q1")
+    expect(invalid.error?.code).toBe("invalid")
+    const result = await h.service.invoke("question.respond", { id: asked.id, selections: {
+      "q-a": { optionIds: ["1"] }, "q-b": { optionIds: ["2"] },
+    } }, "q2")
+    expect(result.type).toBe("result")
+    await h.waitIdle(id, 1)
+    expect(got).toEqual({ [STRICT.question]: "保留 30 天", "第二题": "全部保留" })
   })
 
   test("the fake agent asks the design's three kinds by prefix", async () => {
@@ -576,6 +774,12 @@ describe("questions", () => {
 
     const bad = await h.service.invoke("question.respond", { id: asked.id, answers: { "Pick one": 3 } }, "q0")
     expect(bad.error?.code).toBe("invalid")
+    for (const params of [{ answer: "A" }, { answers: { "Pick one": "A", "Pick many": [] } }]) {
+      const partial = await h.service.invoke("question.respond", { id: asked.id, ...params }, "incomplete")
+      expect(partial.error?.code).toBe("invalid")
+      expect(messagePublic(h.store.getMessage(asked.id as string)!).question?.status).toBe("pending")
+      expect(received).toBeUndefined()
+    }
     const answers = { "Pick one": "A", "Pick many": ["x", "y"] }
     const responded = await h.service.invoke("question.respond", { id: asked.id, answers }, "q1")
     expect(responded.result).toEqual({ ok: true, answers, answer: "A" })
@@ -689,6 +893,22 @@ describe("usage and native session", () => {
     await h.turn(id, "again")
     await h.waitIdle(id, 4)
     expect(r.seen.at(-1)).toEqual({ text: "again", nativeId: "N1" })
+  })
+
+  test("a committed rewind already uses safe fallback while the native cut is pending", async () => {
+    const cutting = Promise.withResolvers<void>()
+    const confirm = Promise.withResolvers<boolean>()
+    const r = nativeRewinder(() => { cutting.resolve(); return confirm.promise })
+    const h = harness(r.adapter)
+    const id = await h.create({ agent: "native" })
+    const prompts = await threeTurns(h, id)
+    const rewinding = h.service.invoke("session.rewind", { id, seq: prompts[2]! - 1 }, "rewind")
+    await cutting.promise
+    expect(h.store.getSession(id)).toMatchObject({ generation: 1, native_id: null, carry_seq: prompts[2]! - 1 })
+    expect(h.rows(id).filter((row) => row.role === "user").map((row) => row.text)).toEqual(["one", "two"])
+    confirm.resolve(true)
+    expect((await rewinding).type).toBe("result")
+    expect(h.store.getSession(id)).toMatchObject({ generation: 1, native_id: "N1", carry_seq: 0 })
   })
 
   test("a rewind inside a turn, or one the agent refuses, carries the transcript over instead", async () => {
@@ -846,6 +1066,56 @@ describe("agent selection", () => {
     expect(agent.unavailableCopy).toEqual({ code: "command_missing", args: { command: "ghost-cli" }, text: "未找到命令 ghost-cli" })
   })
 
+  test("cold hello returns CLI presence while Antigravity verifies sign-in", async () => {
+    const registry = createAdapterRegistry("live")
+    const agent = registry.get("antigravity")!
+    expect(agent.initialAvailability).toBeFunction()
+    let completeProbe!: (availability: { available: boolean; reason: string }) => void
+    const probe = new Promise<{ available: boolean; reason: string }>((resolve) => { completeProbe = resolve })
+    const h = harness(registryOf({
+      ...agent,
+      detect: () => probe,
+      version: undefined,
+      initialAvailability: () => ({ available: true }),
+    }))
+    const hello = h.service.invoke("hello", {}, "h1")
+    try {
+      const first = await Promise.race([hello, Bun.sleep(0).then(() => undefined)])
+      expect(first?.result).toMatchObject({ agents: [{ id: "antigravity", available: true }] })
+    } finally {
+      completeProbe({ available: false, reason: "Authentication required" })
+    }
+    await h.service.refreshAgents()
+    expect(payload(h.named("agents.upsert")[0]!)).toMatchObject({
+      agents: [{ id: "antigravity", available: false, unavailableCode: "auth_required" }],
+    })
+  })
+
+  test("cold hello survives a stalled Kimi auth probe", async () => {
+    const registry = createAdapterRegistry("live")
+    const agent = registry.get("kimi")!
+    expect(agent.initialAvailability).toBeFunction()
+    let completeProbe!: (availability: { available: boolean; reason: string }) => void
+    const probe = new Promise<{ available: boolean; reason: string }>((resolve) => { completeProbe = resolve })
+    const h = harness(registryOf({
+      ...agent,
+      detect: () => probe,
+      version: undefined,
+      initialAvailability: () => ({ available: true }),
+    }))
+    const hello = h.service.invoke("hello", {}, "h1")
+    try {
+      const first = await Promise.race([hello, Bun.sleep(0).then(() => undefined)])
+      expect(first?.result).toMatchObject({ agents: [{ id: "kimi", available: true }] })
+    } finally {
+      completeProbe({ available: false, reason: "Authentication required" })
+    }
+    await h.service.refreshAgents()
+    expect(payload(h.named("agents.upsert")[0]!)).toMatchObject({
+      agents: [{ id: "kimi", available: false, unavailableCode: "auth_required" }],
+    })
+  })
+
   test("hello includes the daemon version and waits to attach an agent version", async () => {
     let resolveVersion: (value: string | undefined) => void = () => {}
     const pending = new Promise<string | undefined>((resolve) => {
@@ -879,7 +1149,7 @@ describe("agent selection", () => {
     expect((hello.result as { agents: Array<Record<string, unknown>> }).agents[0]).toMatchObject({
       available: false,
       unavailableCode: "outdated",
-      unavailableReason: "old 版本太旧：电脑上是 0.40.0，需要 0.52.0 或更新",
+      unavailableReason: "old 版本过低（当前为 0.40.0，需要 0.52.0 或更高版本）。",
       minimumVersion: "0.52.0",
       upgradeCommand: "npm install -g @openai/codex@latest",
       version: "0.40.0",
@@ -888,7 +1158,7 @@ describe("agent selection", () => {
     await h.turn(id, "hi")
     await h.waitIdle(id, 1)
     expect(replies).toBe(0)
-    expect(h.rows(id, "error").at(-1)?.text).toContain("版本太旧")
+    expect(h.rows(id, "error").at(-1)?.text).toContain("版本过低")
 
     // Upgraded: the next probe answers the new version and the agent is available again, without the command.
     installed = "0.52.1"
@@ -945,6 +1215,27 @@ describe("agent selection", () => {
     await h.service.invoke("config.set", { permissionMode: "deny" }, "s1")
     const second = await h.service.invoke("session.create", { agent: "acpish" }, "c2")
     expect((second.result as { session: { permissionMode: string } }).session.permissionMode).toBe("plan")
+  })
+
+  test("model discovery does not wait for another agent's availability probe", async () => {
+    const probe = Promise.withResolvers<void>()
+    const models = [{ id: "ready", label: "Ready", efforts: [] }]
+    const h = harness(registryOf(
+      scripted("selected", async () => {}, { listModels: async () => models }),
+      scripted("slow", async () => {}, { detect: async () => {
+        await probe.promise
+        return { available: true }
+      } }),
+    ))
+    const refresh = h.service.refreshAgents()
+    try {
+      const result = h.service.invoke("models.list", { agent: "selected" }, "m")
+      const reply = await Promise.race([result, Bun.sleep(scaled(250)).then(() => undefined)])
+      expect((reply?.result as { models: unknown } | undefined)?.models).toEqual(models)
+    } finally {
+      probe.resolve()
+      await refresh
+    }
   })
 
   test("models.list uses the agent's own list when it has one", async () => {
@@ -1033,6 +1324,51 @@ describe("agent selection", () => {
     const hello = await h.service.invoke("hello", {}, "h1")
     expect((hello.result as { features: string[] }).features).toContain("compaction")
     expect((hello.result as { features: string[] }).features).toContain("contextWindow")
+  })
+
+  test("creating a session reuses the model list the sheet is already reading", async () => {
+    let calls = 0
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const grok = scripted("grok", async () => {}, {
+      listModels: async () => {
+        calls += 1
+        await gate
+        return [{ id: "grok-4.7", label: "Grok 4.7", efforts: [], contextWindows: [256000, 500000] }]
+      },
+    })
+    const h = harness(registryOf(grok))
+    const listing = h.service.invoke("models.list", { agent: "grok" }, "m1")
+    const creating = h.service.invoke("session.create", { agent: "grok", model: "grok-4.7", contextWindow: 500000 }, "c1")
+    await waitFor(() => calls === 1)
+    await Bun.sleep(20)
+    expect(calls).toBe(1)
+    release()
+    expect((await listing).type).toBe("result")
+    expect((await creating).type).toBe("result")
+    expect(calls).toBe(1)
+    const again = await h.service.invoke("session.create", { agent: "grok", model: "grok-4.7", contextWindow: 256000, title: "二" }, "c2")
+    expect(again.type).toBe("result")
+    expect(calls).toBe(1)
+  })
+
+  test("a failed model list is asked again on the next create", async () => {
+    let calls = 0
+    const grok = scripted("grok", async () => {}, {
+      listModels: async () => {
+        calls += 1
+        if (calls === 1) throw new Error("cold")
+        return [{ id: "grok-4.7", label: "Grok 4.7", efforts: [], contextWindows: [256000] }]
+      },
+    })
+    const h = harness(registryOf(grok))
+    const first = await h.service.invoke("session.create", { agent: "grok", model: "grok-4.7", contextWindow: 256000 }, "c1")
+    expect(first.type).toBe("error")
+    const second = await h.service.invoke("session.create", { agent: "grok", model: "grok-4.7", contextWindow: 256000, title: "二" }, "c2")
+    expect(second.type).toBe("result")
+    expect(calls).toBe(2)
   })
 
   test("models.list carries the permission modes; a live session's own modes can be chosen", async () => {
@@ -1332,6 +1668,279 @@ describe("steer and plan", () => {
     await h.waitIdle(id, 1)
   })
 
+  test("answers two async questions with the same labels independently", async () => {
+    let release: () => void = () => {}
+    const steered: string[] = []
+    const h = harness(scripted("s", async (_text, ctx) => {
+      for (const id of ["a", "b"]) {
+        ctx.emit({ type: "text", id, text: "Loading" })
+        ctx.emit({ type: "text", id, text: "Pick one", replyChoices: ["Keep", "Discard"], replyQuestion: {
+          question: `Question ${id}?`, options: [{ label: "Keep" }, { label: "Discard" }], multiSelect: false, allowsOther: false,
+        } })
+      }
+      await new Promise<void>((resolve) => { release = resolve })
+    }, { capabilities: { steer: true }, steer: async (_id, text) => {
+      steered.push(text)
+      return true
+    } }))
+    const session = await h.create()
+    await h.turn(session, "go")
+    await waitFor(() => h.rows(session).some((row) => row.id === "b"))
+    const respond = (id: string) => h.service.invoke("question.respond", { id, selections: { "1": { optionIds: ["1"] } } }, id)
+    expect(messagePublic(h.store.getMessage("a")!)).toMatchObject({
+      replyQuestion: { status: "pending", interaction: { mode: "reply" } },
+    })
+    expect((await respond("a")).type).toBe("result")
+    expect((await respond("a")).type).toBe("result")
+    expect((await respond("b")).type).toBe("result")
+    expect(steered).toEqual(["Question a?\n→ Keep", "Question b?\n→ Keep"])
+    expect(messagePublic(h.store.getMessage("a")!)).toMatchObject({ replyQuestion: { status: "answered" } })
+    release()
+    await h.waitIdle(session, 1)
+  })
+
+  test("an async question answer records who gave it", async () => {
+    let applied = 0
+    let release: () => void = () => {}
+    const h = harness(scripted("s", async (_text, ctx) => {
+      ctx.emit({ type: "text", id: "q", text: "Choose", replyQuestion: {
+        question: "Choose?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: false,
+      } })
+      await new Promise<void>((resolve) => { release = resolve })
+    }, { capabilities: { steer: true }, steer: async () => { applied++; return true } }))
+    const session = await h.create()
+    await h.turn(session, "go")
+    await waitFor(() => !!h.store.getMessage("q"))
+    const actor = { deviceId: "watch-1", kind: "watch", via: "phone-1" }
+    const answered = await h.service.invoke("question.respond", { id: "q", selections: { "1": { optionIds: ["1"] } } }, "r", { actor })
+    expect(answered.type).toBe("result")
+    expect(messagePublic(h.store.getMessage("q")!).replyQuestion).toMatchObject({ status: "answered", answeredBy: actor })
+    const retry = (deviceId: string, optionId: string) => h.service.invoke("question.respond",
+      { id: "q", selections: { "1": { optionIds: [optionId] } } }, "again", { actor: { kind: "watch", deviceId } })
+    expect((await retry(actor.deviceId, "1")).type).toBe("result")
+    expect((await retry(actor.deviceId, "2")).error?.code).toBe("conflict")
+    expect((await retry("watch-2", "1")).error?.code).toBe("conflict")
+    expect(applied).toBe(1)
+    release()
+    await h.waitIdle(session, 1)
+    const copy = await h.store.forkSession(session)
+    const copied = h.store.listMessages(copy!.id).map(messagePublic).find((row) => row.replyQuestion)!
+    expect((await h.service.invoke("question.respond", { id: copied.id, selections: { "1": { optionIds: ["1"] } } }, "copy", { actor })).error?.code).toBe("conflict")
+  })
+
+  test("rejects an older async answer after the next turn starts", async () => {
+    const received: string[] = []
+    const h = harness(scripted("s", async (text, ctx) => {
+      received.push(text)
+      if (text === "first") ctx.emit({ type: "text", id: "first-question", text: "Choose", replyQuestion: {
+        question: "Choose?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: false,
+      } })
+    }))
+    const session = await h.create()
+    await h.turn(session, "first")
+    await h.waitIdle(session, 1)
+    await h.turn(session, "second")
+    await h.waitIdle(session, 2)
+    const response = await h.service.invoke("question.respond", {
+      id: "first-question", selections: { "1": { optionIds: ["1"] } },
+    }, "q")
+    expect(response.error?.code).toBe("not_found")
+    expect(received).toEqual(["first", "second"])
+    expect(messagePublic(h.store.getMessage("first-question")!).replyQuestion?.status).toBe("expired")
+  })
+
+  test("does not re-forward an async answer after an uncertain restart", async () => {
+    let release: () => void = () => {}
+    let delivered = 0
+    const adapter = scripted("s", async (_text, ctx) => {
+      ctx.emit({ type: "text", id: "question", text: "Choose", replyQuestion: {
+        question: "Choose?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: false,
+      } })
+      await new Promise<void>((resolve) => { release = resolve })
+    }, { capabilities: { steer: true }, steer: async () => {
+      delivered++
+      throw new Error("lost acknowledgement")
+    } })
+    const h = harness(adapter)
+    const session = await h.create()
+    await h.turn(session, "go")
+    await waitFor(() => !!h.store.getMessage("question"))
+    const params = { id: "question", selections: { "1": { optionIds: ["1"] } } }
+    expect((await h.service.invoke("question.respond", params, "first")).type).toBe("error")
+    release()
+    await h.waitIdle(session, 1)
+    const restarted = new SessionService(h.store, adapter, () => {})
+    const retry = await restarted.invoke("question.respond", params, "retry")
+    expect(retry.error?.code).toBe("busy")
+    expect(delivered).toBe(1)
+    expect(messagePublic(h.store.getMessage("question")!).replyQuestion?.deliveryPending).toBe(true)
+  })
+
+  test("idle async answer is recorded only after native acceptance", async () => {
+    const received: string[] = []
+    let accept: () => void = () => {}
+    const h = harness(scripted("s", async (text, ctx) => {
+      received.push(text)
+      if (text === "ask") {
+        ctx.emit({ type: "text", id: "q", text: "Choose", replyQuestion: {
+          question: "Which?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: true,
+        } })
+      } else {
+        await new Promise<void>((resolve) => { accept = resolve })
+        ctx.emit({ type: "nativeTurn", nativeId: "native", turnId: "accepted" })
+      }
+    }))
+    const session = await h.create()
+    await h.turn(session, "ask")
+    await h.waitIdle(session, 1)
+    const answer = { id: "q", selections: { "1": { text: "A different answer" } } }
+    expect((await h.service.invoke("question.respond", answer, "typed")).type).toBe("result")
+    await waitFor(() => received.length === 2)
+    expect(received[1]).toBe("Which?\n→ A different answer")
+    expect(messagePublic(h.store.getMessage("q")!).replyQuestion).toMatchObject({ status: "pending", deliveryPending: true })
+    accept()
+    await h.waitIdle(session, 2)
+    expect(messagePublic(h.store.getMessage("q")!).replyQuestion).toMatchObject({ status: "answered", answer: "A different answer" })
+  })
+
+  test("changing agents makes the earlier async question historical", async () => {
+    const h = harness(registryOf(
+      scripted("s", async (_text, ctx) => {
+        ctx.emit({ type: "text", id: "q", text: "Choose", replyQuestion: {
+          question: "Which?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: true,
+        } })
+      }),
+      scripted("next", async () => { throw new Error("must not start a turn") }),
+    ))
+    const session = await h.create({ agent: "s" })
+    await h.turn(session, "ask")
+    await h.waitIdle(session, 1)
+    const copy = await h.store.forkSession(session)
+    const copied = h.store.listMessages(copy!.id).map(messagePublic).find((row) => row.replyQuestion)!
+    expect(copied.replyQuestion).toMatchObject({ id: copied.id, status: "expired" })
+    expect(copied.id).not.toBe("q")
+    expect((await h.service.invoke("session.switchAgent", { id: session, agent: "next", resume: false }, "switch")).type).toBe("result")
+    const result = await h.service.invoke("question.respond", { id: "q", selections: { "1": { optionIds: ["1"] } } }, "q")
+    expect(result.error?.code).toBe("not_found")
+    expect(messagePublic(h.store.getMessage("q")!).replyQuestion?.status).toBe("expired")
+  })
+
+  test("restart expires persisted unclaimed async questions from interrupted turns", async () => {
+    let release: () => void = () => {}
+    const adapter = scripted("s", async (_text, ctx) => {
+      ctx.emit({ type: "text", id: "q", text: "Choose", replyQuestion: {
+        question: "Which?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: true,
+      } })
+      await new Promise<void>((resolve) => { release = resolve })
+    })
+    const h = harness(adapter)
+    const session = await h.create()
+    await h.turn(session, "ask")
+    await waitFor(() => !!h.store.getMessage("q"))
+    new SessionService(h.store, adapter, () => {})
+    expect(messagePublic(h.store.getMessage("q")!).replyQuestion?.status).toBe("expired")
+    release()
+    await h.waitIdle(session, 1)
+  })
+
+  test("the first steer after an async question is its answer, drawn as an ordinary message", async () => {
+    let release: () => void = () => {}
+    let ask: () => void = () => {}
+    const steerable = scripted(
+      "steerable",
+      (_text, ctx) =>
+        new Promise<void>((resolve) => {
+          ask = () => ctx.emit({ type: "text", id: "ask", text: "Which one?", replyChoices: ["Keep both", "Keep one"] })
+          release = () => resolve()
+        }),
+      { capabilities: { steer: true }, steer: async () => true },
+    )
+    const h = harness(registryOf(steerable))
+    const id = await h.create({ agent: "steerable" })
+    await h.turn(id, "start")
+    const waitingOf = () => parseSteer(h.store.getMessage(String(h.rows(id).at(-1)!.id))?.payload ?? null)?.waiting
+    await h.service.invoke("message.steer", { sessionId: id, action: "steer", text: "before" }, "s1")
+    expect(waitingOf()).toBeUndefined()
+    ask()
+    await h.service.invoke("message.steer", { sessionId: id, action: "steer", text: "Option 1: Keep both" }, "s2")
+    expect(h.rows(id).at(-1)).toMatchObject({ text: "Option 1: Keep both" })
+    expect(waitingOf()).toBe(true)
+    await h.service.invoke("message.steer", { sessionId: id, action: "steer", text: "after" }, "s3")
+    expect(waitingOf()).toBeUndefined()
+    release()
+    await h.waitIdle(id, 1)
+  })
+
+  test("a tapped choice, or the first message after an async question, goes into the running turn at once", async () => {
+    let release: () => void = () => {}
+    let ask: () => void = () => {}
+    const steered: string[] = []
+    const steerable = scripted(
+      "steerable",
+      (_text, ctx) =>
+        new Promise<void>((resolve) => {
+          ask = () => ctx.emit({ type: "text", id: "ask", text: "Which one?", replyChoices: ["Keep both", "Keep one"] })
+          release = () => resolve()
+        }),
+      { capabilities: { steer: true }, steer: async (_sessionId, text) => { steered.push(text); return true } },
+    )
+    const h = harness(registryOf(steerable))
+    const id = await h.create({ agent: "steerable" })
+    await h.turn(id, "start")
+    const queue = () => (h.service as unknown as { outbound: Map<string, unknown[]> }).outbound.get(id) ?? []
+    const waitingOf = () => parseSteer(h.store.getMessage(String(h.rows(id).at(-1)!.id))?.payload ?? null)?.waiting
+
+    await h.service.invoke("message.send", { sessionId: id, text: "plain" }, "m1")
+    await Bun.sleep(20)
+    expect(steered).toEqual([])
+    expect(queue()).toHaveLength(1)
+    await h.service.invoke("queue.remove", { sessionId: id, id: String((queue()[0] as { id: string }).id) }, "m1r")
+
+    await h.service.invoke("message.send", { sessionId: id, text: "选 1：Keep both", answer: true }, "m2")
+    await waitFor(() => steered.length === 1)
+    expect(steered).toEqual(["选 1：Keep both"])
+    expect(waitingOf()).toBe(true)
+
+    ask()
+    await Bun.sleep(5)
+    await h.service.invoke("message.send", { sessionId: id, text: "Keep one" }, "m3")
+    await waitFor(() => steered.length === 2)
+    expect(waitingOf()).toBe(true)
+    expect(queue()).toHaveLength(0)
+    release()
+    await h.waitIdle(id, 1)
+  })
+
+  for (const via of ["steer", "send"] as const) {
+    test(`a message ${via === "steer" ? "steered" : "sent"} while a blocking question waits supersedes the card`, async () => {
+      const steered: string[] = []
+      let answered: unknown = "unset"
+      let release: () => void = () => {}
+      const steerable = scripted(
+        "steerable",
+        async (_text, ctx) => {
+          answered = await ctx.askQuestion({ questions: [{ question: "Merge?", options: [{ label: "Yes" }, { label: "No" }], multiSelect: false, allowsOther: true }] })
+          await new Promise<void>((resolve) => { release = resolve })
+        },
+        { capabilities: { steer: true }, steer: async (_sessionId, text) => { steered.push(text); return true } },
+      )
+      const h = harness(registryOf(steerable))
+      const id = await h.create({ agent: "steerable" })
+      await h.turn(id, "start")
+      await waitFor(() => h.rows(id, "question").length === 1)
+      if (via === "steer") await h.service.invoke("message.steer", { sessionId: id, action: "steer", text: "合并" }, "s1")
+      else await h.service.invoke("message.send", { sessionId: id, text: "合并" }, "m1")
+      await waitFor(() => answered !== "unset")
+      expect(answered).toBeNull()
+      expect(steered).toEqual(["合并"])
+      const question = messagePublic(h.rows(id, "question")[0]!).question
+      expect(question).toMatchObject({ status: "cancelled", cancelReason: "superseded" })
+      expect(parseSteer(h.store.getMessage(String(h.rows(id).at(-1)!.id))?.payload ?? null)?.waiting).toBe(true)
+      release()
+      await h.waitIdle(id, 1)
+    })
+  }
+
   test("plan events upsert one plan block", async () => {
     const h = harness(
       scripted("s", async (_text, ctx) => {
@@ -1365,6 +1974,30 @@ describe("adapter registry", () => {
     expect(registry.get("unknown")).toBeUndefined()
   })
 
+  test("registry declares recorded capabilities", () => {
+    const registry = createAdapterRegistry("live")
+    const ids = (id: string) => registry.get(id)?.spec.capabilities.modes?.map((mode) => mode.id)
+    const table: Array<[string, Partial<AgentCapabilities>]> = [
+      ["codebuddy", { usage: "context", efforts: true, images: true }],
+      ["deepseek-harness", { usage: "context", efforts: true }],
+      ["minimax-code", { usage: "tokens", efforts: false, images: true }],
+      ["mimo-code", { usage: "both", efforts: false, images: true }],
+      ["kimi", { usage: "context", efforts: false, images: true }],
+      ["gemini", { usage: "none", images: true }],
+      ["antigravity", { usage: "context", efforts: true, images: true }],
+      ["goose", { usage: "both", efforts: true, images: true }],
+      ["qwen", { usage: "both", efforts: false, images: true }],
+    ]
+    for (const [id, expected] of table) expect(registry.get(id)?.spec.capabilities).toMatchObject(expected)
+    expect(registry.get("deepseek-harness")?.spec.capabilities.images).toBeFalsy()
+    expect(ids("qwen")).toEqual(["ask", "plan", "acceptEdits"])
+    expect(ids("antigravity")).toEqual(["ask", "acceptEdits", "plan"])
+    expect(ids("mimo-code")).toEqual(["native"]) // plan hidden: plan_exit hangs over ACP (2026-11-28)
+    expect(ids("minimax-code")).toEqual(["native", "plan"])
+    expect(ids("kimi")).toEqual(["ask", "plan"])
+    expect(ACP_EDIT.id).toBe("acceptEdits")
+  })
+
   test("live mode lists all agents", () => {
     const registry = createAdapterRegistry("live")
     expect(registry.list().map((adapter) => adapter.spec.id)).toEqual([
@@ -1376,18 +2009,76 @@ describe("adapter registry", () => {
       "opencode",
       "kimi",
       "gemini",
+      "antigravity",
       "goose",
       "qwen",
+      "codebuddy",
+      "deepseek-harness",
+      "minimax-code",
+      "mimo-code",
+      "zcode",
       "pi",
     ])
     const experimental = registry.list().filter((adapter) => adapter.spec.experimental).map((adapter) => adapter.spec.id)
-    expect(experimental).toEqual(["cursor", "opencode", "kimi", "gemini", "goose", "qwen", "pi"])
+    expect(experimental).toEqual(["cursor", "gemini", "qwen", "deepseek-harness", "minimax-code", "pi"])
     expect(registry.get("grok")?.spec.transport).toBe("acp")
-    // npx runs pi-acp at an exact version, never whatever is latest on the registry at launch.
-    expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === "pi")?.command.at(-1)).toMatch(/^pi-acp@\d+\.\d+\.\d+$/)
+    expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === "antigravity")?.command).toEqual(["agy", "acp", "--stdio"])
+    expect(registry.get("antigravity")?.spec).toMatchObject({
+      label: "Antigravity",
+      transport: "acp",
+      capabilities: { models: "dynamic", efforts: true, images: true, interrupt: true },
+    })
+    expect(registry.get("antigravity")?.spec.capabilities.autoApproval).toBeUndefined()
+    // 2026-11-28: opencode and pi run on their own protocols; the pi-acp / `opencode acp` lines are gone.
+    expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === "pi")?.command).toEqual(["pi"])
+    expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === "opencode")?.command).toEqual(["opencode"])
+    expect(registry.get("opencode")?.spec).toMatchObject({
+      transport: "opencode", experimental: false, minimumVersion: "1.14.19",
+      capabilities: { steer: true, question: true, plan: true, usage: "both", efforts: true, images: true, models: "dynamic" },
+    })
+    expect(registry.get("pi")?.spec).toMatchObject({
+      transport: "pi", experimental: true, minimumVersion: "0.80.5",
+      capabilities: { steer: true, question: true, plan: false, usage: "both", efforts: true, images: true, models: "dynamic" },
+    })
+    expect(registry.get("opencode")?.spec.capabilities.permissionModes).toEqual(OPENCODE_MODES.map((mode) => mode.id))
+    expect(registry.get("pi")?.spec.capabilities.permissionModes).toEqual(PI_MODES.map((mode) => mode.id))
     // Every agent gets a detect. Calling it here would spawn whichever CLIs this machine has installed
     // (claude initialize, copilot's probe session: seconds each); the adapter tests cover detect offline.
     expect(registry.list().every((adapter) => typeof adapter.detect === "function")).toBe(true)
+  })
+
+  test("an uncached negative probe still shares its in-flight result", async () => {
+    let resolve!: (availability: { available: boolean }) => void
+    const pending = new Promise<{ available: boolean }>((done) => { resolve = done })
+    const detect = cachedDetect(() => pending, { ttlMs: 0 })
+    const first = detect()
+    expect(detect()).toBe(first)
+    resolve({ available: false })
+    await first
+    expect(detect()).not.toBe(first)
+  })
+
+  test("a slow availability check publishes a fresh result for its full TTL", async () => {
+    let now = 0
+    let calls = 0
+    const realNow = Date.now
+    Date.now = () => now
+    try {
+      const cached = cachedDetect(async () => {
+        calls++
+        now += 120_000
+        return { available: true }
+      }, { availableTtlMs: 60_000 })
+      await cached()
+      now += 59_999
+      await cached()
+      expect(calls).toBe(1)
+      now++
+      await cached()
+      expect(calls).toBe(2)
+    } finally {
+      Date.now = realNow
+    }
   })
 
   test("detect results are cached for the TTL", async () => {
@@ -1445,6 +2136,37 @@ describe("adapter registry", () => {
     // Claude, whose probe is a cold CLI start, is the agent on the long TTL.
     const claude = BUILTIN_AGENTS.find((entry) => entry.spec.id === "claude")
     expect(claude?.detectCache?.availableTtlMs).toBe(CLAUDE_DETECT_TTL_MS)
+    // A signed-out answer from a file-credential agent still holds for a minute: every hello must not cold-start
+    // codex app-server, opencode, pi or an ACP CLI again (their credential files already drop the cache on change).
+    for (const id of ["codex", "opencode", "pi", "grok", "gemini"]) {
+      expect(BUILTIN_AGENTS.find((entry) => entry.spec.id === id)?.detectCache?.ttlMs).toBe(DETECT_TTL_MS)
+    }
+  })
+
+  test("non-Claude built-in agents cache positive detect() for 30m and reset on forget()", async () => {
+    for (const id of ["codex", "opencode", "pi", "zcode", "kimi", "gemini", "antigravity"]) {
+      const entry = BUILTIN_AGENTS.find((item) => item.spec.id === id)
+      expect(entry).toBeDefined()
+      let calls = 0
+      let now = 5_000_000
+      const realNow = Date.now
+      Date.now = () => now
+      try {
+        const cached = cachedDetect(async () => {
+          calls += 1
+          return { available: true }
+        }, entry!.detectCache)
+        await cached()
+        now += 10 * 60_000
+        await cached()
+        expect(calls).toBe(1)
+        cached.forget()
+        await cached()
+        expect(calls).toBe(2)
+      } finally {
+        Date.now = realNow
+      }
+    }
   })
 })
 
@@ -1621,11 +2343,12 @@ describe("agent images", () => {
       expect(images.map((image) => [image?.name, image?.fileName, image?.sourcePath])).toEqual([
         ["home-se.png", "home-se.png", join("shots", "home-se.png")],
         ["home-pro-max.png", "home-pro-max.png", join("shots", "home-pro-max.png")],
+        ["outside.png", "outside.png", undefined],
       ])
       // After the reply, before the turn's idle.
       const lastText = rows.findLastIndex((row) => row.kind === "text")
       expect(rows.findIndex((row) => row.kind === "image")).toBeGreaterThan(lastText)
-      expect(readdirSync(attachmentDir(dir, id))).toHaveLength(2)
+      expect(readdirSync(attachmentDir(dir, id))).toHaveLength(3)
       const stored = await h.service.readAttachment(id, images[0]!.id)
       expect(Buffer.from(stored!.data)).toEqual(png)
     } finally {
@@ -1665,4 +2388,461 @@ describe("agent images", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+describe("unified replyCard lifecycle", () => {
+  test("extracts and persists replyCard once on normal turn done, never while streaming or after tool", async () => {
+    let releaseTail: () => void = () => {}
+    const text = "`fix/chat-settings-settle` 已完成全部提交并验证…建议**合并进 `main` 并删分支**。请决定如何处理这条分支：\n- **合并进 `main` 并删分支**\n- **保留分支**\n- **丢弃**"
+    const h = harness(scripted("s", async (prompt, ctx) => {
+      if (prompt === "photo1") {
+        ctx.emit({ type: "text", id: "r1", text })
+        await new Promise<void>((resolve) => { releaseTail = resolve })
+      } else {
+        ctx.emit({ type: "text", id: "r2", text })
+        ctx.emit({ type: "tool", id: "t2", tool: "Bash", title: "Run", kind: "execute", status: "completed", detail: "echo ok" })
+      }
+    }))
+    const session = await h.create()
+    await h.turn(session, "photo1")
+    await waitFor(() => !!h.store.getMessage("r1"))
+    expect(messagePublic(h.store.getMessage("r1")!).replyCard).toBeUndefined()
+    releaseTail()
+    await h.waitIdle(session, 1)
+
+    const card = messagePublic(h.store.getMessage("r1")!).replyCard
+    expect(card).toMatchObject({
+      version: 1,
+      id: "r1",
+      origin: "inferred",
+      kind: "choice",
+      status: "pending",
+    })
+    expect(card!.items[0]!.options.map((o) => ({ label: o.label, recommended: o.recommended }))).toEqual([
+      { label: "合并进 main 并删分支", recommended: true },
+      { label: "保留分支", recommended: undefined },
+      { label: "丢弃", recommended: undefined },
+    ])
+
+    await h.turn(session, "after-tool")
+    await h.waitIdle(session, 2)
+    expect(messagePublic(h.store.getMessage("r2")!).replyCard).toBeUndefined()
+  })
+
+  test("rejects stale cross-device replyCardAnswer with conflict and replays same clientMessageId idempotently", async () => {
+    const sent: string[] = []
+    const h = harness(scripted("s", async (prompt, ctx) => {
+      sent.push(prompt)
+      if (prompt === "ask") {
+        ctx.emit({
+          type: "text",
+          id: "c1",
+          text: "请决定如何处理这条分支：\n- **合并进 `main`**\n- **保留分支**\n- **丢弃**",
+        })
+      }
+    }))
+    const session = await h.create()
+    await h.turn(session, "ask")
+    await h.waitIdle(session, 1)
+
+    h.store.putDevice({ id: "phone-1", session_key: "phone-key", name: "iPhone", created_at: Date.now(), push_token: null, kind: "phone" })
+    h.store.putDevice({ id: "watch-1", session_key: "watch-key", name: "Watch", created_at: Date.now(), push_token: null, kind: "watch" })
+    const phoneKey = "phone-key"
+    const watchKey = "watch-key"
+    const phoneMsgId = crypto.randomUUID()
+    const watchMsgId = crypto.randomUUID()
+
+    const first = await h.service.invoke("message.send", {
+      sessionId: session,
+      text: "丢弃",
+      clientMessageId: phoneMsgId,
+      replyCardAnswer: { cardId: "c1", itemId: "1", optionId: "3" },
+    }, "send-1", { deviceKey: phoneKey })
+    expect(first.type).toBe("result")
+    await h.waitIdle(session, 2)
+
+    const settled = messagePublic(h.store.getMessage("c1")!).replyCard!
+    expect(settled.status).toBe("answered")
+    expect(settled.selectedOptionIds).toEqual({ "1": ["3"] })
+    expect(settled.answeredBy?.kind).toBe("phone")
+
+    const stale = await h.service.invoke("message.send", {
+      sessionId: session,
+      text: "合并进 main",
+      clientMessageId: watchMsgId,
+      replyCardAnswer: { cardId: "c1", itemId: "1", optionId: "1" },
+    }, "send-2", { deviceKey: watchKey })
+    expect(stale.type).toBe("error")
+    expect(stale.error?.code).toBe("conflict")
+    expect(sent).toEqual(["ask", "丢弃"])
+    expect(messagePublic(h.store.getMessage("c1")!).replyCard?.answeredBy?.kind).toBe("phone")
+
+    const replaySame = await h.service.invoke("message.send", {
+      sessionId: session,
+      text: "丢弃",
+      clientMessageId: phoneMsgId,
+      replyCardAnswer: { cardId: "c1", itemId: "1", optionId: "3" },
+    }, "send-3", { deviceKey: phoneKey })
+    expect(replaySame.type).toBe("result")
+    expect(sent).toEqual(["ask", "丢弃"])
+  })
+
+  test("locks pending replyCard as answered with answerTexts when user sends manual text replyCardAnswer", async () => {
+    const h = harness(scripted("s", async (prompt, ctx) => {
+      if (prompt === "ask") {
+        ctx.emit({ type: "text", id: "c-own", text: "旧的 session 表没人用了，删掉吗？" })
+      }
+    }))
+    const session = await h.create()
+    await h.turn(session, "ask")
+    await h.waitIdle(session, 1)
+    expect(messagePublic(h.store.getMessage("c-own")!).replyCard?.kind).toBe("confirm")
+
+    h.store.putDevice({ id: "watch-1", session_key: "watch-key", name: "Watch", created_at: Date.now(), push_token: null, kind: "watch" })
+    const watchKey = "watch-key"
+    const res = await h.service.invoke("message.send", {
+      sessionId: session,
+      text: "先迁移数据再删",
+      clientMessageId: crypto.randomUUID(),
+      replyCardAnswer: { cardId: "c-own", itemId: "1", text: "先迁移数据再删" },
+    }, "own-1", { deviceKey: watchKey })
+    expect(res.type).toBe("result")
+    await h.waitIdle(session, 2)
+
+    const card = messagePublic(h.store.getMessage("c-own")!).replyCard!
+    expect(card.status).toBe("answered")
+    expect(card.answerTexts).toEqual({ "1": "先迁移数据再删" })
+    expect(card.answeredBy?.kind).toBe("watch")
+  })
+
+  test("answers multi-question Codex async replyCard via question.respond by item ID and expires on next turn", async () => {
+    let release: () => void = () => {}
+    const steered: string[] = []
+    const h = harness(scripted("codex", async (prompt, ctx) => {
+      if (prompt === "multi") {
+        ctx.emit({
+          type: "text",
+          id: "mq1",
+          text: "Answer both:",
+          replyQuestions: [
+            { question: "Scope?", options: [{ label: "Unit" }, { label: "Full" }], multiSelect: false, allowsOther: true },
+            { question: "Mode?", options: [{ label: "Debug" }, { label: "Perf" }], multiSelect: false, allowsOther: true },
+          ],
+        })
+        await new Promise<void>((resolve) => { release = resolve })
+      } else if (prompt === "unanswered") {
+        ctx.emit({
+          type: "text",
+          id: "mq2",
+          text: "Answer later:",
+          replyQuestions: [
+            { question: "One?", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowsOther: false },
+            { question: "Two?", options: [{ label: "C" }, { label: "D" }], multiSelect: false, allowsOther: false },
+          ],
+        })
+      }
+    }, { capabilities: { steer: true }, steer: async (_id, text) => { steered.push(text); return true } }))
+    const session = await h.create({ agent: "codex" })
+    await h.turn(session, "multi")
+    await waitFor(() => !!h.store.getMessage("mq1"))
+
+    h.store.putDevice({ id: "watch-1", session_key: "watch-key", name: "Watch", created_at: Date.now(), push_token: null, kind: "watch" })
+    const watchKey = "watch-key"
+    const initialCard = messagePublic(h.store.getMessage("mq1")!).replyCard!
+    expect(initialCard).toMatchObject({ origin: "protocol", kind: "question", status: "pending" })
+    expect(initialCard.items).toHaveLength(2)
+
+    const ans = await h.service.invoke("question.respond", {
+      id: "mq1",
+      sessionId: session,
+      selections: { "1": { optionIds: ["2"] }, "2": { text: "Release later" } },
+    }, "q1", { deviceKey: watchKey })
+    expect(ans.type).toBe("result")
+    expect(steered).toEqual(["Scope?\n→ Full\n\nMode?\n→ Release later"])
+    const settled = messagePublic(h.store.getMessage("mq1")!).replyCard!
+    expect(settled.status).toBe("answered")
+    expect(settled.selectedOptionIds).toEqual({ "1": ["2"], "2": [] })
+    expect(settled.answerTexts).toEqual({ "2": "Release later" })
+
+    const retryWatch = await h.service.invoke("question.respond", {
+      id: "mq1",
+      sessionId: session,
+      selections: { "1": { optionIds: ["2"] }, "2": { text: "Release later" } },
+    }, "q2", { deviceKey: watchKey })
+    expect(retryWatch.type).toBe("result")
+    expect(steered).toHaveLength(1)
+
+    release()
+    await h.waitIdle(session, 1)
+
+    await h.turn(session, "unanswered")
+    await h.waitIdle(session, 2)
+    expect(messagePublic(h.store.getMessage("mq2")!).replyCard?.status).toBe("pending")
+
+    await h.turn(session, "unrelated")
+    await h.waitIdle(session, 3)
+    expect(messagePublic(h.store.getMessage("mq2")!).replyCard?.status).toBe("expired")
+  })
+
+  test("marks pending replyCard as expired on interrupt, error, or agent switch", async () => {
+    const h = harness(registryOf(
+      scripted("claude", async (prompt, ctx) => {
+        if (prompt === "int") {
+          ctx.emit({ type: "text", id: "int-q", text: "Hold?", replyQuestions: [{ question: "Hold?", options: [{ label: "Yes" }, { label: "No" }], multiSelect: false, allowsOther: false }] })
+          await new Promise<void>((_, reject) => ctx.signal.addEventListener("abort", () => reject(new Error("aborted"))))
+        } else if (prompt === "ok") {
+          ctx.emit({ type: "text", id: "ok-c", text: "改好了，要不要现在跑测试？" })
+        }
+      }),
+      scripted("codex", async () => {}),
+    ))
+    const s1 = await h.create({ agent: "claude" })
+    await h.turn(s1, "int")
+    await waitFor(() => !!h.store.getMessage("int-q"))
+    await h.service.invoke("message.steer", { sessionId: s1, action: "cancel" }, "cancel")
+    await h.waitIdle(s1, 1)
+    expect(messagePublic(h.store.getMessage("int-q")!).replyCard?.status).toBe("expired")
+
+    const s2 = await h.create({ agent: "claude" })
+    await h.turn(s2, "ok")
+    await h.waitIdle(s2, 1)
+    expect(messagePublic(h.store.getMessage("ok-c")!).replyCard?.status).toBe("pending")
+    await h.service.invoke("session.switchAgent", { id: s2, agent: "codex" }, "switch")
+    expect(messagePublic(h.store.getMessage("ok-c")!).replyCard?.status).toBe("expired")
+  })
+})
+
+describe("process card invariants & subagent / silent-turn isolation", () => {
+  const FIXTURES = join(import.meta.dir, "adapter", "fixtures")
+  const specOf = (id: string): AgentSpec => BUILTIN_AGENTS.find((entry) => entry.spec.id === id)!.spec
+
+  function withEventCapture(adapter: AgentAdapter) {
+    const events: AgentEvent[] = []
+    const wrapped: AgentAdapter = {
+      ...adapter,
+      reply: (text, ctx) =>
+        adapter.reply(text, {
+          ...ctx,
+          emit: (event) => {
+            events.push(event)
+            return ctx.emit(event)
+          },
+        }),
+    }
+    return { events, wrapped }
+  }
+
+  function autoResponder(h: ReturnType<typeof harness>) {
+    const answered = new Set<string>()
+    return () => {
+      for (const frame of h.named("permission.asked")) {
+        const perm = (payload(frame) as { permission?: { id: string; options?: { id: string; kind: string }[] } }).permission
+        if (!perm || answered.has(perm.id)) continue
+        answered.add(perm.id)
+        const optionId = perm.options?.find((o) => o.kind === "allow_once")?.id ?? perm.options?.[0]?.id
+        if (optionId) void h.service.invoke("permission.respond", { id: perm.id, optionId }, crypto.randomUUID())
+      }
+    }
+  }
+
+  test("normalizes placeholder tool_call names, empty titles, and invalid plan entries entering SessionService", async () => {
+    const events: AgentEvent[] = []
+    const h = harness(
+      scripted("s", async (_prompt, ctx) => {
+        const emit = (ev: AgentEvent) => {
+          events.push(ev)
+          return ctx.emit(ev)
+        }
+        emit({ type: "tool", id: "t1", tool: "tool_call", title: "ToolCall", kind: "search", status: "running", detail: "src/" })
+        emit({ type: "tool", id: "t1", tool: "ripgrep", title: "", kind: "search", status: "completed", detail: "src/" })
+        emit({
+          type: "plan",
+          id: "p1",
+          entries: [
+            { content: "  ", status: "completed" },
+            { content: "Keep", status: "unknown" as "pending" },
+          ],
+        })
+        emit({ type: "text", id: "m1", text: "Done." })
+      }),
+    )
+    const id = await h.create()
+    await h.turn(id, "go")
+    await h.waitIdle(id, 1)
+
+    const publicMessages = h.rows(id).map(messagePublic)
+    assertProcessCardInvariants([], publicMessages)
+    expect(publicMessages.find((m) => m.kind === "tool")?.tool).toMatchObject({
+      tool: "ripgrep",
+      title: "Search files",
+      kind: "search",
+    })
+    expect(publicMessages.find((m) => m.kind === "plan")?.plan?.entries).toEqual([
+      { content: "Keep", status: "pending" },
+    ])
+  })
+
+  test("isolates subagent numbered lists and questions from parent replies and replyCard across Qwen, Copilot, Claude, and Goose", async () => {
+    const leakText = "1. Reset local database\n2. Drop production index\nWhich option should I pick?"
+    const forbidden = ["Reset local database", "Drop production index", "Which option should I pick?"]
+
+    const runAcpWithPatchedRecording = async (
+      agentId: "qwen" | "copilot" | "goose",
+      patchLine: (parsed: Record<string, unknown>, index: number) => void,
+    ) => {
+      const dir = mkdtempSync(join(tmpdir(), `rudder-subagent-iso-${agentId}-`))
+      try {
+        const src = join(FIXTURES, agentId, "recorded", "subagent.jsonl")
+        const patched = readFileSync(src, "utf8")
+          .trim()
+          .split("\n")
+          .map((line, index) => {
+            const parsed = JSON.parse(line) as Record<string, unknown>
+            patchLine(parsed, index)
+            return JSON.stringify(parsed)
+          })
+          .join("\n")
+        const patchedPath = join(dir, "subagent.jsonl")
+        writeFileSync(patchedPath, `${patched}\n`)
+        const turnOk = join(FIXTURES, agentId, "recorded", "turn-ok.jsonl")
+        const bank = readdirSync(join(FIXTURES, agentId, "recorded")).map((name) => join(FIXTURES, agentId, "recorded", name))
+        const adapter = createAcpAdapter({
+          spec: specOf(agentId),
+          command: [process.execPath, join(FIXTURES, "replay-rpc.ts"), `${patchedPath}+${turnOk}`, join(dir, "launches"), ...bank],
+          cancelGraceMs: 300,
+        })
+        const { events, wrapped } = withEventCapture(adapter)
+        const h = harness(wrapped)
+        const timer = setInterval(autoResponder(h), 10)
+        try {
+          const sid = await h.create({ agent: agentId })
+          await h.turn(sid, "subagent")
+          await waitFor(() => h.idleCount(sid) >= 1, 15_000)
+          const publicMessages = h.rows(sid).map(messagePublic)
+          assertProcessCardInvariants(events, publicMessages, {
+            forbidReplyCard: true,
+            forbiddenSubagentPhrases: forbidden,
+          })
+        } finally {
+          clearInterval(timer)
+          await adapter.dispose?.()
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    // Qwen: subagent text carries _meta.parentToolCallId
+    await runAcpWithPatchedRecording("qwen", (parsed, index) => {
+      if (index === 58) {
+        const frame = parsed.frame as { params?: { update?: { content?: { text?: string } } } }
+        if (frame.params?.update?.content) frame.params.update.content.text = leakText
+      }
+    })
+
+    // Copilot: subagent text carries _meta["github.com/copilot"].agentId
+    await runAcpWithPatchedRecording("copilot", (parsed, index) => {
+      if (index === 313) {
+        const frame = parsed.frame as { params?: { update?: { content?: { text?: string } } } }
+        if (frame.params?.update?.content) frame.params.update.content.text = leakText
+      }
+    })
+
+    // Goose: subagent output arrives on delegate permission request summary, never as parent reply text
+    await runAcpWithPatchedRecording("goose", (parsed) => {
+      const frame = parsed.frame as { method?: string; params?: { toolCall?: { title?: string; rawInput?: { summary?: string } } } }
+      if (frame?.method === "session/request_permission" && frame.params?.toolCall?.title === "recipe: final output") {
+        frame.params.toolCall.rawInput = { summary: leakText }
+      }
+    })
+
+    // Claude: subagent text carries parent_tool_use_id
+    {
+      const dir = mkdtempSync(join(tmpdir(), "rudder-subagent-iso-claude-"))
+      try {
+        const src = join(FIXTURES, "claude", "recorded", "wake-agent.jsonl")
+        const patched = readFileSync(src, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => {
+            const parsed = JSON.parse(line) as { dir?: string; frame?: { parent_tool_use_id?: string | null; type?: string; message?: { content?: Array<{ type?: string; text?: string }> } } }
+            if (parsed.dir === "out" && parsed.frame?.parent_tool_use_id && parsed.frame.type === "assistant") {
+              for (const block of parsed.frame.message?.content ?? []) {
+                if (block.type === "text") block.text = leakText
+              }
+            }
+            return JSON.stringify(parsed)
+          })
+          .join("\n")
+        const recordedDir = join(dir, "recorded")
+        mkdirSync(recordedDir)
+        const patchedPath = join(recordedDir, "wake-agent.jsonl")
+        writeFileSync(patchedPath, `${patched}\n`)
+        const adapter = createClaudeAdapter({
+          spec: specOf("claude"),
+          command: process.execPath,
+          args: (base) => [join(FIXTURES, "claude", "fake-claude.ts"), patchedPath, join(dir, "stdin.jsonl"), ...base],
+        })
+        const { events, wrapped } = withEventCapture(adapter)
+        const h = harness(wrapped)
+        try {
+          const sid = await h.create({ agent: "claude" })
+          await h.turn(sid, "wake-agent")
+          await h.waitIdle(sid, 1)
+          const publicMessages = h.rows(sid).map(messagePublic)
+          assertProcessCardInvariants(events, publicMessages, {
+            forbidReplyCard: true,
+            forbiddenSubagentPhrases: forbidden,
+          })
+        } finally {
+          await adapter.dispose?.()
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  }, 60_000)
+
+  test("pi silent end_turn triggers agent_silent_turn and blank-text suppression leaves zero blank bubbles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-pi-silent-"))
+    try {
+      const authError = join(FIXTURES, "pi", "recorded", "auth-error.jsonl")
+      const turnOk = join(FIXTURES, "pi", "recorded", "turn-ok.jsonl")
+      const bank = readdirSync(join(FIXTURES, "pi", "recorded")).map((name) => join(FIXTURES, "pi", "recorded", name))
+      const adapter = createAcpAdapter({
+        spec: specOf("pi"),
+        command: [process.execPath, join(FIXTURES, "replay-rpc.ts"), `${authError}+${turnOk}`, join(dir, "launches"), ...bank],
+        cancelGraceMs: 300,
+        dialect: piAcpLegacyDialect,
+      })
+      const { events, wrapped } = withEventCapture(adapter)
+      const h = harness(wrapped)
+      try {
+        const sid = await h.create({ agent: "pi" })
+        await h.turn(sid, "auth-error")
+        await h.waitIdle(sid, 1)
+        const publicMessages = h.rows(sid).map(messagePublic)
+        assertProcessCardInvariants(events, publicMessages, { expectSilentTurn: true })
+      } finally {
+        await adapter.dispose?.()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // Blank whitespace text chunk before agent_silent_turn also leaves zero blank bubbles.
+    const events: AgentEvent[] = []
+    const h2 = harness(
+      scripted("pi", async (_prompt, ctx) => {
+        const blank: AgentEvent = { type: "text", id: "blank-1", text: "   \n\t " }
+        events.push(blank)
+        ctx.emit(blank)
+        throw copyError(phoneCopy.agentSilentTurn("pi"))
+      }),
+    )
+    const sid2 = await h2.create({ agent: "pi" })
+    await h2.turn(sid2, "silent")
+    await h2.waitIdle(sid2, 1)
+    assertProcessCardInvariants(events, h2.rows(sid2).map(messagePublic), { expectSilentTurn: true })
+  }, 30_000)
 })

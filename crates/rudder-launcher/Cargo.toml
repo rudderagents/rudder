@@ -1,0 +1,12 @@
+[package]
+name = "rudder-launcher"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0"
+description = "Tiny launcher that picks the newest healthy rudder runtime and rolls back crash loops"
+
+[[bin]]
+name = "rudder-launcher"
+path = "src/main.rs"
+
+[dependencies]

@@ -3,9 +3,11 @@
 const REDACTED = "[redacted]"
 
 const PATTERNS: RegExp[] = [
-  // Authorization headers and bearer tokens.
-  /\b(authorization\s*[:=]\s*)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi,
+  // Authorization headers and bearer/basic/token/apikey schemes, quoted or unquoted.
+  /\b(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token|apikey)\s+)?[^\s"',;]+/gi,
   /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  // RFC 3986 URL userinfo passwords (scheme://user:pass@host).
+  /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^:\s/?#@"'<>]*:)[^\s/?#"'<>]+(?=@)/g,
   // key=value / key: value for secret-looking names (api_key, token, secret, password, access_key …).
   /\b((?:[a-z_]*?(?:api[_-]?key|apikey|token|secret|password|passwd|access[_-]?key|private[_-]?key|session[_-]?key))["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi,
   // Query strings: ?key=… &token=…

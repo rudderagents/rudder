@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "bun:test"
 import { createAcpAdapter } from "./acp"
+import { createAdapterRegistry } from "./index"
 import { ACP_ASK, ACP_PLAN, capabilityModes } from "./modes"
 import type { AdapterContext, AgentEvent, AgentSpec } from "./types"
 
@@ -198,3 +199,21 @@ for (const agent of NEW_AGENTS) {
     300_000,
   )
 }
+
+
+test.skipIf(process.env.RUDDER_SMOKE_AGY !== "1")(
+  "antigravity: the real registry detects agy and reads native controls without a prompt",
+  async () => {
+    const adapter = createAdapterRegistry("live").get("antigravity")!
+    try {
+      expect(await adapter.detect!()).toEqual({ available: true })
+      const models = await adapter.listModels!()
+      expect(models.length).toBeGreaterThan(0)
+      expect(models.some((model) => model.efforts?.length)).toBe(true)
+      expect(adapter.listPermissionModes!()?.map(({ id }) => id)).toContain("ask")
+    } finally {
+      await adapter.dispose!()
+    }
+  },
+  90_000,
+)

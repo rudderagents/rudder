@@ -273,10 +273,8 @@ describe("sampler (fixtures, darwin)", () => {
   test("first sample takes its own baseline; numbers come from the deltas over it", async () => {
     const { instance, runner } = sampler()
     const sample = await instance.sample()
-    // One baseline and one reading: four commands each.
+    // Only the rate counters need a baseline.
     expect(runner.calls.map((argv) => argv[0])).toEqual([
-      "/usr/bin/vm_stat",
-      "/usr/sbin/sysctl",
       "/usr/sbin/netstat",
       "/bin/ps",
       "/usr/bin/vm_stat",
@@ -342,10 +340,22 @@ describe("sampler (fixtures, darwin)", () => {
     const { instance, runner, advance } = sampler()
     const [a, b] = await Promise.all([instance.sample(), instance.sample()])
     expect(a).toBe(b)
-    expect(runner.calls).toHaveLength(8)
+    expect(runner.calls).toHaveLength(6)
     advance(2000)
     await instance.sample()
-    expect(runner.calls).toHaveLength(12)
+    expect(runner.calls).toHaveLength(9)
+  })
+
+  test("refreshes pressure and swap separately while keeping the summary complete", async () => {
+    const { instance, runner, advance } = sampler()
+    const first = await instance.sample()
+    for (const elapsed of [2000, 2000, 2000]) {
+      advance(elapsed)
+      const next = await instance.sample()
+      expect(next.memory).toEqual(first.memory)
+    }
+    expect(runner.calls.filter(([path]) => path === "/usr/sbin/sysctl")).toHaveLength(2)
+    expect(runner.calls.filter(([path]) => path === "/usr/bin/vm_stat")).toHaveLength(4)
   })
 
   test("reports its own cost", async () => {

@@ -1,11 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { FAKE_SPEC } from "./adapter/fake"
 import type { AdapterImage, AgentAdapter } from "./adapter/types"
 import { exifJpeg } from "./fixtures/exif-jpeg"
-import { ATTACHMENT_LIMIT_BYTES, attachmentDir, findAttachment, readPlainFile, safeName, saveAttachment, withAttachments } from "./attachments"
+import { ATTACHMENT_LIMIT_BYTES, attachmentDir, findAttachment, readPlainFile, safeName, saveAttachment, withAttachmentPaths, withAttachments } from "./attachments"
 import { invokeFrame } from "./protocol"
 import { startServer } from "./server"
 import { Store } from "./store"
@@ -21,15 +21,44 @@ describe("attachment names", () => {
     expect(safeName(`${"长".repeat(200)}.md`).endsWith(".md")).toBe(true)
   })
 
-  test("the agent gets the paths after the text", () => {
+  test("the agent gets the paths after the text without duplicating the header", () => {
     const one = { id: "i", name: "a.png", path: "/w/.rudder/attachments/s/i-a.png", bytes: 1 }
     expect(withAttachments("look", [one])).toBe("look\n\nAttached files (on this computer):\n- /w/.rudder/attachments/s/i-a.png")
     expect(withAttachments("", [one])).toBe("Attached files (on this computer):\n- /w/.rudder/attachments/s/i-a.png")
     expect(withAttachments("plain", [])).toBe("plain")
+    expect(withAttachmentPaths("look\n\nAttached files (on this computer):\n- /w/a.txt", ["/w/b.png"]))
+      .toBe("look\n\nAttached files (on this computer):\n- /w/a.txt\n- /w/b.png")
+    expect(withAttachmentPaths("Attached files (on this computer):\n- /w/a.txt", ["/w/b.png"]))
+      .toBe("Attached files (on this computer):\n- /w/a.txt\n- /w/b.png")
   })
 })
 
 describe("reading an attachment back", () => {
+  test("findAttachmentWithoutSizeSkipsTheHead", async () => {
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-nosize-")))
+    try {
+      const saved = await saveAttachment(dir, "s1", "a.png", png)
+      expect((await findAttachment(dir, "s1", saved.id))?.width).toBe(1)
+      const bare = await findAttachment(dir, "s1", saved.id, { withSize: false })
+      expect(bare?.width).toBeUndefined()
+      expect(bare?.bytes).toBe(png.byteLength)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("attachment I/O errors remain retryable through lookup", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-io-")))
+    try {
+      const file = await saveAttachment(dir, "s1", "sample", new Uint8Array([1]))
+      chmodSync(file.path, 0)
+      await expect(findAttachment(dir, "s1", file.id)).rejects.toMatchObject({ code: "EACCES" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("refuses symlinks, files outside the roots, and files over the cap", async () => {
     const dir = mkdtempSync(join(tmpdir(), "rudder-read-"))
     const outside = mkdtempSync(join(tmpdir(), "rudder-outside-"))
@@ -158,7 +187,7 @@ describe("upload, send, delete", () => {
     return frame
   }
 
-  test("an upload lands in the session's working directory, git-ignored, and the agent is told its path", async () => {
+  test("an image upload omits the path from the prompt text while non-image files keep their paths", async () => {
     const response = await upload("截图 1.png", new Uint8Array([1, 2, 3]))
     expect(response.status).toBe(201)
     const { attachment } = (await response.json()) as { attachment: { id: string; name: string; bytes: number } }
@@ -170,7 +199,17 @@ describe("upload, send, delete", () => {
     const sent = await call("message.send", { sessionId, text: "what is this?", attachments: [attachment.id] })
     expect(sent.type).toBe("result")
     await Bun.sleep(50)
-    expect(heard.at(-1)).toBe(`what is this?\n\nAttached files (on this computer):\n- ${path}`)
+    expect(heard.at(-1)).toBe("what is this?")
+    expect(seen.at(-1)).toEqual([{ path, mediaType: "image/png", bytes: 3 }])
+
+    const noteRes = await upload("notes.txt", "hello")
+    expect(noteRes.status).toBe(201)
+    const { attachment: note } = (await noteRes.json()) as { attachment: { id: string } }
+    const notePath = join(attachmentDir(cwd, sessionId), `${note.id}-notes.txt`)
+    const sentMixed = await call("message.send", { sessionId, text: "check both", attachments: [attachment.id, note.id] })
+    expect(sentMixed.type).toBe("result")
+    await Bun.sleep(50)
+    expect(heard.at(-1)).toBe(`check both\n\nAttached files (on this computer):\n- ${notePath}`)
     expect(seen.at(-1)).toEqual([{ path, mediaType: "image/png", bytes: 3 }])
 
     // The user's message keeps its own text; the attachment rides along by name and size, never by path.

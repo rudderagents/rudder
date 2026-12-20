@@ -38,14 +38,21 @@ if (account) steps.splice(steps.findIndex((step) => "account" in step), 1)
 // {"initialize": {...}}: the rest of the answer to initialize (session_state, capabilities), as a 2.1.312 CLI gives it.
 const initialize = steps.find((step) => "initialize" in step)?.initialize
 if (initialize) steps.splice(steps.findIndex((step) => "initialize" in step), 1)
+// {"get_settings": {...}}: get_settings answers with it (Claude Code 2.1.346), its `applied` following --model / --effort and
+// later set_model / apply_flag_settings the way the real CLI does. Without one, get_settings is unsupported (2.1.312).
+const settings = steps.find((step) => "get_settings" in step)?.get_settings
+if (settings) steps.splice(steps.findIndex((step) => "get_settings" in step), 1)
+const RESOLVED: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5" }
+let appliedModel = flag("--model")
+let appliedEffort = flag("--effort")
 // {"refuse": "<subtype>"}: that control request is answered as unsupported, like an older CLI.
 const refused = new Set(steps.filter((step) => "refuse" in step).map((step) => String(step.refuse)))
 for (let index = steps.length - 1; index >= 0; index--) if ("refuse" in steps[index]!) steps.splice(index, 1)
 
 const MODELS = [
   { value: "default", displayName: "Default (recommended)", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
-  { value: "haiku", displayName: "Haiku 5.5", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
-  { value: "opus", displayName: "Opus 5.5", supportsEffort: true, supportedEffortLevels: ["low", "high"], supportsFastMode: true },
+  { value: "haiku", displayName: "Haiku 5.5", resolvedModel: "claude-haiku-5-5", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
+  { value: "opus", displayName: "Opus 5.5", resolvedModel: "claude-opus-5-5", supportsEffort: true, supportedEffortLevels: ["low", "high"], supportsFastMode: true },
   { value: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", supportsThinkingOff: true },
 ]
 
@@ -70,16 +77,27 @@ function receive(frame: Frame) {
     const request = frame.request ?? {}
     if (request.subtype === "get_context_usage") return success(frame.request_id, { totalTokens: 17582, maxTokens: 1000000, percentage: 2 })
     if (request.subtype === "list_models") return success(frame.request_id, { models: MODELS })
+    // {"get_settings": "hang"}: never answered, like a busy CLI.
+    if (request.subtype === "get_settings" && settings === "hang") return
+    if (request.subtype === "get_settings" && settings) {
+      const applied = { ...settings.applied, ...(appliedModel ? { model: RESOLVED[appliedModel] ?? appliedModel } : {}), ...(appliedEffort ? { effort: appliedEffort } : {}) }
+      return success(frame.request_id, { ...settings, applied })
+    }
     // A recording awaits set_model: what the CLI writes in answer (its local-command echo) follows the request.
     if (request.subtype === "set_model") {
+      appliedModel = request.model === "default" ? undefined : request.model
       success(frame.request_id)
       inbox.push(frame)
       wake?.()
       return
     }
+    if (request.subtype === "get_usage" && usage === "hang") return
     if (request.subtype === "get_usage" && usage) return success(frame.request_id, usage)
     if (request.subtype === "initialize" && (account || initialize)) return success(frame.request_id, { ...initialize, ...(account ? { account } : {}) })
-    if (request.subtype === "apply_flag_settings" && !refused.has("apply_flag_settings")) return success(frame.request_id)
+    if (request.subtype === "apply_flag_settings" && !refused.has("apply_flag_settings")) {
+      if ("effortLevel" in (request.settings ?? {})) appliedEffort = request.settings.effortLevel ?? undefined
+      return success(frame.request_id)
+    }
     if (request.subtype === "set_permission_mode") {
       mode = request.mode
       success(frame.request_id, { mode: request.mode })

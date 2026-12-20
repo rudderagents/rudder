@@ -1,0 +1,7 @@
+{"recorded":{"cli":"mimo 0.1.17","at":"2026-11-27T17:36:01.438Z","scenario":"handshake"}}
+{"dir":"spawn","argv":["mimo","acp"]}
+{"dir":"in","frame":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"elicitation":{"form":{}}},"clientInfo":{"name":"rudderd","version":"0.1.0"}}}}
+{"dir":"err","text":"Performing one time database migration, may take a few minutes..."}
+{"dir":"err","text":"sqlite-migration:done"}
+{"dir":"err","text":"Database migration complete."}
+{"dir":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true},"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"fork":{},"list":{},"resume":{}}},"authMethods":[{"description":"Run `opencode auth login` in the terminal","name":"Login with opencode","id":"opencode-login"}],"agentInfo":{"name":"OpenCode","version":"0.1.17"}}}}

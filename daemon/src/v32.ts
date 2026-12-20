@@ -1,5 +1,7 @@
 /** v32 decisions the session service and the adapters share. Pure: no process, no socket. */
 
+import type { AllowScope } from "./allow-scope"
+
 export type SteerProbeResult = "ok" | "missing" | "unavailable"
 
 export type SteerControl = "steer" | "stop-and-send" | "queue"
@@ -46,6 +48,11 @@ export type SessionRule = {
   createdAt: number
   /** The allowed call's `PermissionRequest.match`; absent on rules from before it. Never sent to the phone. */
   match?: string
+  /**
+   * A wider rule (`allow-scope.ts`): `prefix` covers commands starting with `command` minus ` *`,
+   * `directory` every edit inside `command` minus `/**`. Absent: the exact call. Never sent to the phone.
+   */
+  scope?: AllowScope
 }
 
 /**

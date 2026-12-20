@@ -49,6 +49,33 @@ export function base64UrlDecode(value: string): Uint8Array | null {
   }
 }
 
+/** Parses UTF-8 JSON bytes and requires a non-null plain object (rejects null, arrays, and primitives). */
+export function parseJsonObjectBytes(bytes: Uint8Array): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(fromUtf8.decode(bytes))
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** Strict canonical base64url of exact `byteLength` (rejects non-zero unused trailing padding bits). */
+export function canonicalBase64UrlBytes(value: unknown, byteLength: number): Uint8Array | null {
+  if (typeof value !== "string") return null
+  const decoded = base64UrlDecode(value)
+  if (!decoded || decoded.byteLength !== byteLength || base64UrlEncode(decoded) !== value) return null
+  return decoded
+}
+
+const CONTROL_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+
+/** Valid display name within `maxLength` code units and free of control, format/BiDi, or line-separator characters. */
+export function isCleanName(value: unknown, maxLength: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= maxLength && !CONTROL_CHARS.test(value)
+}
+
 export async function sha256(data: Uint8Array | string): Promise<Uint8Array> {
   const bytes = typeof data === "string" ? utf8.encode(data) : data
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))

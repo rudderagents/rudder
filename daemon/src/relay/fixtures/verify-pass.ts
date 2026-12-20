@@ -14,6 +14,28 @@ export const PASS_HEADER = "x-rudder-pass"
 /** A pass that claims to live longer than this is ignored (device passes are signed for 7 days). */
 export const PASS_MAX_SECONDS = 8 * 24 * 60 * 60
 
+const MAX_CACHED_PASS_KEYS = 256
+const cachedPassKeys = new Map<string, Promise<CryptoKey>>()
+
+function importPassKey(encodedKey: string, rawKey: Uint8Array): Promise<CryptoKey> {
+  const hit = cachedPassKeys.get(encodedKey)
+  if (hit) {
+    cachedPassKeys.delete(encodedKey)
+    cachedPassKeys.set(encodedKey, hit)
+    return hit
+  }
+  if (cachedPassKeys.size >= MAX_CACHED_PASS_KEYS) {
+    const oldest = cachedPassKeys.keys().next().value
+    if (oldest !== undefined) cachedPassKeys.delete(oldest)
+  }
+  const pending = crypto.subtle.importKey("raw", new Uint8Array(rawKey), { name: "Ed25519" }, false, ["verify"]).catch((err) => {
+    if (cachedPassKeys.get(encodedKey) === pending) cachedPassKeys.delete(encodedKey)
+    throw err
+  })
+  cachedPassKeys.set(encodedKey, pending)
+  return pending
+}
+
 /**
  * Whether `header` is a pass for `slot` and `device` (`""` = a pairing pass, for a connect without `device`) that has
  * not expired. Anything malformed is just "no pass": the connection is then treated as before.
@@ -38,7 +60,7 @@ export async function verifyPass(header: string | null, slot: string, device: st
   if (typeof exp !== "number" || !Number.isSafeInteger(exp) || exp <= nowSec || exp - nowSec > PASS_MAX_SECONDS) return false
   if ((await slotIdFor(key)) !== slot) return false
   try {
-    const publicKey = await crypto.subtle.importKey("raw", key, { name: "Ed25519" }, false, ["verify"])
+    const publicKey = await importPassKey(parts[1]!, key)
     return await crypto.subtle.verify({ name: "Ed25519" }, publicKey, signature, concat(utf8.encode(PASS_SIGNATURE_TAG), payload))
   } catch {
     return false

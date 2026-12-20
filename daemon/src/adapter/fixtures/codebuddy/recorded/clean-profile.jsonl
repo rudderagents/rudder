@@ -1,0 +1,6 @@
+{"recorded":{"cli":"codebuddy 2.185.0","at":"2026-11-21T14:56:54.467Z","scenario":"clean-profile"}}
+{"dir":"spawn","argv":["codebuddy","--acp"]}
+{"dir":"in","frame":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":false},"clientInfo":{"name":"rudder","version":"1.1.0"}}}}
+{"dir":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true},"loadSession":true,"delegateToolsSupport":true,"mainAgentSupport":false,"multitaskSupport":true,"toolModeSupport":false,"codeModeSupport":false,"metaPromptSupport":true},"authMethods":[{"id":"iOA","name":"Login with iOA","description":null},{"id":"external","name":"Login with Google/Github","description":null},{"id":"internal","name":"Login with WeChat","description":null},{"id":"selfhosted","name":"Login with Enterprise Domain","description":null}]}}}
+{"dir":"in","frame":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"$CWD","mcpServers":[]}}}
+{"dir":"out","frame":{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required","data":{"category":"auth"}}}}

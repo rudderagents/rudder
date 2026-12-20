@@ -1,0 +1,21 @@
+{"recorded":{"cli":"gemini 0.71.1","at":"2026-11-27T17:56:05.846Z","scenario":"models","error":"session/new: {\"code\":-32000,\"message\":\"Gemini API key is missing or not configured.\"}"}}
+{"dir":"spawn","argv":["gemini","--acp"]}
+{"dir":"in","frame":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"elicitation":{"form":{}}},"clientInfo":{"name":"rudderd","version":"0.1.0"}}}}
+{"dir":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal","name":"Log in with Google","description":"Log in with your Google account"},{"id":"gemini-api-key","name":"Gemini API key","description":"Use an API key with Gemini Developer API","_meta":{"api-key":{"provider":"google"}}},{"id":"vertex-ai","name":"Vertex AI","description":"Use an API key with Vertex AI GenAI API"},{"id":"gateway","name":"AI API Gateway","description":"Use a custom AI API Gateway","_meta":{"gateway":{"protocol":"google","restartRequired":"false"}}}],"agentInfo":{"name":"gemini-cli","title":"Gemini CLI","version":"0.71.1"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true}}}}}
+{"dir":"in","frame":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"$CWD","mcpServers":[]}}}
+{"dir":"out","frame":{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Gemini API key is missing or not configured."}}}
+{"dir":"err","text":"Skipping project agents due to untrusted folder. To enable, ensure that the project root is trusted."}
+{"dir":"err","text":"Project hooks disabled because the folder is not trusted."}
+{"dir":"err","text":"Error handling request {"}
+{"dir":"err","text":"  jsonrpc: '2.0',"}
+{"dir":"err","text":"  id: 2,"}
+{"dir":"err","text":"  method: 'session/new',"}
+{"dir":"err","text":"  params: {"}
+{"dir":"err","text":"    cwd: '$CWD',"}
+{"dir":"err","text":"    mcpServers: []"}
+{"dir":"err","text":"  }"}
+{"dir":"err","text":"} {"}
+{"dir":"err","text":"  code: -32000,"}
+{"dir":"err","text":"  message: 'Gemini API key is missing or not configured.',"}
+{"dir":"err","text":"  data: undefined"}
+{"dir":"err","text":"}"}

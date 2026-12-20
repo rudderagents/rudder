@@ -1,3 +1,5 @@
+import { type AppLocale, appLocale } from "./app-locale"
+
 /**
  * Session titles and the card's step line for two cases the plain text reads badly in (11-19, seen on device):
  * a session opened with a slash command (`/superpowers:requesting-code-review`), and a turn waiting on a sub-agent,
@@ -82,18 +84,108 @@ export function cleanPrompt(text: string): string {
   return hasCJK(ask) ? ask : ask.charAt(0).toUpperCase() + ask.slice(1)
 }
 
-/** v112 ③: the slash commands with a name of their own; `[Simplified, Traditional, English]`. */
-export const COMMAND_TITLES: Record<string, [string, string, string]> = {
-  "requesting-code-review": ["请求代码审查", "請求程式碼審查", "Code review request"],
-  "receiving-code-review": ["处理审查意见", "處理審查意見", "Handle review notes"],
-  brainstorming: ["头脑风暴", "腦力激盪", "Brainstorm"],
-  "writing-plans": ["写实施计划", "寫實施計畫", "Write a plan"],
-  "executing-plans": ["按计划实施", "按計畫實施", "Carry out the plan"],
-  "systematic-debugging": ["系统排查问题", "系統排查問題", "Debug step by step"],
-  "test-driven-development": ["测试驱动开发", "測試驅動開發", "Test-driven work"],
-  review: ["代码审查", "程式碼審查", "Code review"],
-  init: ["初始化项目", "初始化專案", "Set up the project"],
-  compact: ["压缩上下文", "壓縮上下文", "Compact context"],
+/** v112 ③: known slash commands mapped across all 8 app locales. */
+export const COMMAND_TITLES: Record<string, Record<AppLocale, string>> = {
+  "requesting-code-review": {
+    "zh-Hans": "请求代码审查",
+    "zh-Hant": "請求程式碼審查",
+    en: "Code review request",
+    de: "Code-Review anfragen",
+    fr: "Demande de revue de code",
+    ja: "コードレビュー依頼",
+    ko: "코드 리뷰 요청",
+    "es-419": "Pedir revisión de código",
+  },
+  "receiving-code-review": {
+    "zh-Hans": "处理审查意见",
+    "zh-Hant": "處理審查意見",
+    en: "Address review comments",
+    de: "Review-Notizen umsetzen",
+    fr: "Traiter les retours de revue",
+    ja: "レビュー指摘の対応",
+    ko: "리뷰 의견 처리",
+    "es-419": "Atender notas de revisión",
+  },
+  brainstorming: {
+    "zh-Hans": "头脑风暴",
+    "zh-Hant": "腦力激盪",
+    en: "Brainstorm",
+    de: "Brainstorming",
+    fr: "Brainstorming",
+    ja: "ブレインストーミング",
+    ko: "브레인스토밍",
+    "es-419": "Lluvia de ideas",
+  },
+  "writing-plans": {
+    "zh-Hans": "写实施计划",
+    "zh-Hant": "寫實施計畫",
+    en: "Write a plan",
+    de: "Plan schreiben",
+    fr: "Rédiger un plan",
+    ja: "実装計画を書く",
+    ko: "실행 계획 작성",
+    "es-419": "Escribir un plan",
+  },
+  "executing-plans": {
+    "zh-Hans": "按计划实施",
+    "zh-Hant": "按計畫實施",
+    en: "Carry out the plan",
+    de: "Plan umsetzen",
+    fr: "Exécuter le plan",
+    ja: "計画どおり実装",
+    ko: "계획대로 구현",
+    "es-419": "Ejecutar el plan",
+  },
+  "systematic-debugging": {
+    "zh-Hans": "系统排查问题",
+    "zh-Hant": "系統排查問題",
+    en: "Debug step by step",
+    de: "Schrittweise debuggen",
+    fr: "Déboguer pas à pas",
+    ja: "段階的にデバッグ",
+    ko: "단계별 디버깅",
+    "es-419": "Depurar paso a paso",
+  },
+  "test-driven-development": {
+    "zh-Hans": "测试驱动开发",
+    "zh-Hant": "測試驅動開發",
+    en: "Test-driven development",
+    de: "Testgetrieben arbeiten",
+    fr: "Travail piloté par les tests",
+    ja: "テスト駆動開発",
+    ko: "테스트 주도 개발",
+    "es-419": "Trabajo guiado por pruebas",
+  },
+  review: {
+    "zh-Hans": "代码审查",
+    "zh-Hant": "程式碼審查",
+    en: "Code review",
+    de: "Code-Review",
+    fr: "Revue de code",
+    ja: "コードレビュー",
+    ko: "코드 리뷰",
+    "es-419": "Revisión de código",
+  },
+  init: {
+    "zh-Hans": "初始化项目",
+    "zh-Hant": "初始化專案",
+    en: "Set up the project",
+    de: "Projekt einrichten",
+    fr: "Configurer le projet",
+    ja: "プロジェクト初期化",
+    ko: "프로젝트 초기화",
+    "es-419": "Configurar el proyecto",
+  },
+  compact: {
+    "zh-Hans": "压缩上下文",
+    "zh-Hant": "壓縮上下文",
+    en: "Compact context",
+    de: "Kontext verdichten",
+    fr: "Compacter le contexte",
+    ja: "コンテキスト圧縮",
+    ko: "컨텍스트 압축",
+    "es-419": "Compactar contexto",
+  },
 }
 
 /** `/superpowers:requesting-code-review focus` -> `requesting-code-review` (the namespace dropped, lower case). */
@@ -109,34 +201,66 @@ export function commandName(text: string): string | undefined {
  * (`deploy-preview` -> 「Deploy preview」). Chinese never carries the plugin's or anyone's brand.
  */
 export function commandTitle(name: string, locale = "zh-Hans"): string {
+  const resolved = appLocale(locale)
   const known = COMMAND_TITLES[name]
-  const traditional = locale === "zh-Hant"
-  const chinese = locale.startsWith("zh")
-  if (known) return chinese ? known[traditional ? 1 : 0] : known[2]
-  if (chinese) return traditional ? "執行命令" : "运行命令"
+  if (known) return known[resolved]
+  if (resolved === "zh-Hans") return "运行命令"
+  if (resolved === "zh-Hant") return "執行命令"
   const words = name.split(/[-_.]+/).filter(Boolean).join(" ")
   return shortTitle(words.charAt(0).toUpperCase() + words.slice(1))
 }
 
-/** The title a first ordinary message gives (v112 ②). */
+/** What rudderd sends to carry on a stopped turn. Nobody typed it, so it names nothing. */
+export const RESUME_PROMPT = "Continue where you left off. Your previous turn stopped before it was finished; carry on from that point without redoing work that is already done."
+
+// An answered question card sends the agent's question, then 「→ answer」.
+const CARD_ANSWER = /^[^\n]+\n→ /
+
+/** What was typed: a send with photos or files starts with one `📎 name` line each. Empty when nothing was. */
+export function typedText(text: string): string {
+  if (CARD_ANSWER.test(text)) return ""
+  const lines = text.split("\n")
+  const start = lines.findIndex((line) => !line.trim().startsWith("📎 "))
+  return start < 0 ? "" : lines.slice(start).join("\n").trim()
+}
+
+/** The title a first ordinary message gives (v112 ②), read off what was typed. */
 export function titleFromMessage(text: string): string {
-  return shortTitle(cleanPrompt(text))
+  return shortTitle(cleanPrompt(typedText(text)))
+}
+
+/**
+ * The words a command was sent with, when they say more than one bare argument (`/brainstorming 侧栏分不清会话`, not
+ * `/review 123`): they tell two sessions apart where the command's name cannot.
+ */
+export function commandWords(text: string): string | undefined {
+  const words = COMMAND.exec(text.trim())?.[2]?.trim()
+  return words && (hasCJK(words) || /\s/.test(words)) ? words : undefined
+}
+
+/** The title a session's user messages give, oldest first; undefined when none of them has words. */
+export function titleFromMessages(texts: string[]): string | undefined {
+  const typed = texts.map(typedText).filter((text) => text !== "")
+  const first = typed[0]
+  const prompt = (first && commandWords(first)) ?? typed.find((text) => !isSlashCommand(text))
+  return prompt === undefined ? undefined : titleFromMessage(prompt)
 }
 
 /**
  * `sessions.auto_title`: who named the session, so a better source may still replace it. 1: the phone's placeholder;
  * 2: a slash command (`title_command` keeps its name, each phone words it); 3: the first ordinary message; 4: the
- * agent's own title (Claude's ai-title, an ACP `session_info_update`, a Codex thread name). 0: the user named it,
- * and nothing replaces that.
+ * agent's own title (Claude's ai-title, an ACP `session_info_update`, a Codex thread name); 5: the agent's reply to a
+ * first message of only photos or files, until one with words comes. 0: the user named it, and nothing replaces that.
  */
 export const AUTO_TITLE_PLACEHOLDER = 1
 export const AUTO_TITLE_COMMAND = 2
 export const AUTO_TITLE_MESSAGE = 3
 export const AUTO_TITLE_AGENT = 4
+export const AUTO_TITLE_REPLY = 5
 
 /** An agent's own title replaces any automatic one, never the user's (v112 ①). */
 export function agentMayRetitle(autoTitle: number | undefined): boolean {
-  return autoTitle === AUTO_TITLE_PLACEHOLDER || autoTitle === AUTO_TITLE_COMMAND || autoTitle === AUTO_TITLE_MESSAGE || autoTitle === AUTO_TITLE_AGENT
+  return autoTitle === AUTO_TITLE_PLACEHOLDER || autoTitle === AUTO_TITLE_COMMAND || autoTitle === AUTO_TITLE_MESSAGE || autoTitle === AUTO_TITLE_AGENT || autoTitle === AUTO_TITLE_REPLY
 }
 
 /** The phone copy a command-named session's title travels as, so each phone words it in its own language. */
@@ -166,4 +290,18 @@ export function subagentStep(title: string, tool: string): string {
   const text = head || line
   const chars = [...text]
   return chars.length <= SUBAGENT_STEP_CHARS ? text : `${chars.slice(0, SUBAGENT_STEP_CHARS - 1).join("").trimEnd()}…`
+}
+
+/** Collapses shell backslash line continuations (`\` + newline) into a single space. */
+export function unfoldShellContinuations(text: string): string {
+  return text.replace(/[ \t]*\\[ \t]*\r?\n[ \t]*/g, " ")
+}
+
+/** First non-empty shell line after unfolding line continuations, stripping any dangling trailing lone `\`. */
+export function firstCommandLine(text: string): string {
+  const line = unfoldShellContinuations(text)
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part !== "") ?? ""
+  return line.replace(/(?:^|\s)\\$/, "").trim()
 }

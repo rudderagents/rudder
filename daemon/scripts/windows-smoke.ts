@@ -1,4 +1,4 @@
-// Run on a real Windows 10/11 machine from a source checkout: `cd daemon && bun run scripts/windows-smoke.ts`.
+// Run on a real Windows 10/11 machine from a source checkout: `cd rudderd && bun run scripts/windows-smoke.ts`.
 // Exercises the Windows branches that the macOS unit tests only cover with recorded output (the Windows notes
 // §10): .cmd quoting through cmd.exe, taskkill of a process tree, the owner-only ACL, the token channel, the perf
 // worker and identity, the built-in TLS certificate, the path checks, and which agents PATH resolves. Changes nothing

@@ -245,5 +245,5 @@ test("an empty detail uses the fallback text", async () => {
   await firstTurn(h)
   h.offer({ key: "t1", detail: "", delivery: "buffered" })
   await until(() => h.contexts.length === 2)
-  expect(userRows(h)[1]!.text).toBe("后台任务完成")
+  expect(userRows(h)[1]!.text).toBe("后台任务已完成")
 })

@@ -12,6 +12,8 @@ import type { PushPayload } from "../push"
 import { SessionService } from "../session-service"
 import { Store } from "../store"
 import type { ProcessProbe } from "./claude-registry"
+import type { HandoffOptions } from "./index"
+import { scaled } from "../test-support/wait"
 
 export type FakeProc = { alive: boolean; start: string; quitsOnTerm: boolean }
 
@@ -76,13 +78,38 @@ export class TranscriptWriter {
     })
   }
 
+  /** An `Agent` call with `run_in_background`: Claude answers at once and the subagent keeps going. Returns its id. */
+  backgroundAgent(description: string): string {
+    const id = `toolu-${crypto.randomUUID()}`
+    const agentId = `a${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`
+    this.record("assistant", [{ type: "tool_use", id, name: "Agent", input: { description, prompt: description, run_in_background: true } }])
+    this.record("user", [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "Async agent launched successfully." }] }], {
+      toolUseResult: { isAsync: true, status: "async_launched", agentId, description },
+    })
+    return agentId
+  }
+
+  /** A background task reporting back: Claude writes it as a user record from the task system. */
+  notify(taskId: string, status = "completed") {
+    this.record("user", `<task-notification>\n<task-id>${taskId}</task-id>\n<status>${status}</status>\n</task-notification>`, {
+      origin: { kind: "task-notification", producer: "session-task" },
+    })
+  }
+
+  /** The record Claude writes when a turn ends; `pending` is its own count of background subagents. */
+  turnEnd(pending = 0) {
+    const record = { parentUuid: this.leaf, isSidechain: false, type: "system", subtype: "turn_duration", durationMs: 1000, ...(pending > 0 ? { pendingBackgroundAgentCount: pending } : {}), uuid: crypto.randomUUID(), timestamp: new Date().toISOString(), entrypoint: this.entrypoint, cwd: this.cwd, sessionId: this.nativeId, version: "2.1.312" }
+    appendFileSync(this.path, `${JSON.stringify(record)}\n`)
+    this.leaf = record.uuid
+  }
+
   title(text: string) {
     appendFileSync(this.path, `${JSON.stringify({ type: "ai-title", aiTitle: text, sessionId: this.nativeId })}\n`)
   }
 }
 
 /** `agents`: more adapters beside the fake Claude (session handoff P2a / P3 tests); absent, the fake answers for every id. */
-export function harness(options: { root?: string; probe?: ProcessProbe; claudeCommand?: string; agents?: AgentAdapter[]; followChunkBytes?: number } = {}) {
+export function harness(options: { root?: string; probe?: ProcessProbe; claudeCommand?: string; agents?: AgentAdapter[]; followChunkBytes?: number; handoffExtra?: Partial<HandoffOptions> } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), "rudder-handoff-"))
   const registryDir = join(root, "claude", "sessions")
   const projectsDir = join(root, "claude", "projects")
@@ -115,10 +142,11 @@ export function harness(options: { root?: string; probe?: ProcessProbe; claudeCo
     const start = `Sat Oct 31 0${pid % 9}:00:00 2026`
     procs.set(pid, { alive: true, start, quitsOnTerm: options.quitsOnTerm ?? true })
     const file = join(registryDir, `${pid}.json`)
+    const startedAt = Date.now()
     const write = (status: string) =>
       writeFileSync(
         file,
-        JSON.stringify({ pid, sessionId: nativeId, cwd, startedAt: Date.now(), procStart: start, version: "2.1.312", kind: "interactive", entrypoint: options.entrypoint ?? "cli", status, updatedAt: Date.now(), statusUpdatedAt: Date.now() }),
+        JSON.stringify({ pid, sessionId: nativeId, cwd, startedAt, procStart: start, version: "2.1.312", kind: "interactive", entrypoint: options.entrypoint ?? "cli", status, updatedAt: Date.now(), statusUpdatedAt: Date.now() }),
       )
     write(options.status ?? "idle")
     const writer = new TranscriptWriter(transcriptPath(nativeId), nativeId, options.entrypoint ?? "cli", cwd)
@@ -182,7 +210,7 @@ export function harness(options: { root?: string; probe?: ProcessProbe; claudeCo
   }, {
     workspaceRoot: root,
     push: (payload) => pushes.push(payload),
-    handoff: { registryDir, projectsDir, probe, kill, pollMs: 60_000, exitWaitMs: 300, claudeCommand: options.claudeCommand ?? "claude", followChunkBytes: options.followChunkBytes },
+    handoff: { registryDir, projectsDir, probe, kill, pollMs: 60_000, exitWaitMs: 300, claudeCommand: options.claudeCommand ?? "claude", followChunkBytes: options.followChunkBytes, ...options.handoffExtra },
   })
   const call = async (method: string, params: Record<string, unknown> = {}) => {
     const frame = await service.invoke(method, params, crypto.randomUUID())
@@ -232,7 +260,7 @@ export function harness(options: { root?: string; probe?: ProcessProbe; claudeCo
 export async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(10)
   }
 }

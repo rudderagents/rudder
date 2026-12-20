@@ -21,6 +21,56 @@
   }
  },
  "turns": {
+  "prior-background": [
+   {
+    "notify": {
+     "method": "_x.ai/queue/changed",
+     "params": {
+      "sessionId": "sess-1",
+      "entries": [],
+      "runningPromptId": "p-latest"
+     }
+    }
+   },
+   {
+    "notify": {
+     "method": "_x.ai/session_notification",
+     "params": {
+      "sessionId": "sess-1",
+      "update": {
+       "sessionUpdate": "background_tasks",
+       "tasks": [
+        {
+         "task_id": "prior-log-watch",
+         "command": "tail -F /tmp/test.log",
+         "status": "running"
+        }
+       ]
+      }
+     }
+    }
+   },
+   {
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "Current reply is done."
+     }
+    }
+   },
+   {
+    "update": {
+     "sessionUpdate": "turn_completed",
+     "prompt_id": "p-latest"
+    }
+   },
+   {
+    "result": {
+     "stopReason": "end_turn"
+    }
+   }
+  ],
   "queue-settles": [
    {
     "notify": {

@@ -1,3 +1,5 @@
+import { windowsPowerShellEnv } from "./run"
+
 type BrowserLaunch = { argv: string[]; environment?: Record<string, string> }
 
 export function validateExternalUrl(url: string): void {
@@ -20,9 +22,10 @@ export function browserLaunch(url: string, platform: NodeJS.Platform = process.p
 
 export async function openExternalUrl(url: string): Promise<void> {
   const launch = browserLaunch(url)
+  const baseEnv = launch.argv[0] === "powershell.exe" ? windowsPowerShellEnv(process.env) : process.env
   const child = Bun.spawn(launch.argv, {
     stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true,
-    timeout: 15_000, ...(launch.environment ? { env: { ...process.env, ...launch.environment } } : {}),
+    timeout: 15_000, ...(launch.environment ? { env: { ...baseEnv, ...launch.environment } } : launch.argv[0] === "powershell.exe" ? { env: baseEnv } : {}),
   })
   const code = await child.exited
   if (code !== 0) throw new Error(`System browser launcher exited with code ${code}; open the authorization from the computer`)

@@ -1,6 +1,7 @@
 // A child process that speaks newline-delimited text over stdio: the transport under every adapter.
 import { redactSecrets } from "./redact"
-import { killTree, planSpawn } from "../platform/spawn"
+import { planSpawn } from "../platform/spawn"
+import { signalProcessGroup } from "./core/process-utils"
 
 export type LineProcessOptions = {
   cwd?: string
@@ -43,7 +44,7 @@ export function spawnLines(argv: string[], options: LineProcessOptions): LinePro
   const plan = planSpawn(argv, options.env ?? process.env)
   const child = Bun.spawn(plan.argv, {
     cwd: options.cwd,
-    env: options.env,
+    env: plan.env ?? options.env,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -52,6 +53,7 @@ export function spawnLines(argv: string[], options: LineProcessOptions): LinePro
   })
   let stderr = ""
   let stdinOpen = true
+  let reaped = false
   let stopping: Promise<void> | undefined
   let failure: string | undefined
 
@@ -105,6 +107,8 @@ export function spawnLines(argv: string[], options: LineProcessOptions): LinePro
   const stderrDone = (async () => {
     const decoder = new TextDecoder()
     for await (const chunk of child.stderr) stderr = (stderr + decoder.decode(chunk, { stream: true })).slice(-stderrMax)
+    const tail = decoder.decode()
+    if (tail) stderr = (stderr + tail).slice(-stderrMax)
   })().catch(() => {})
 
   const exited = child.exited.then(async (code) => {
@@ -129,46 +133,35 @@ export function spawnLines(argv: string[], options: LineProcessOptions): LinePro
   }
 
   const signal = (sig: NodeJS.Signals) => {
-    // Windows: the whole tree, or a shim's node.exe outlives its cmd.exe. Elsewhere this is false and nothing changes.
-    if (killTree(child.pid)) return
-    try {
-      process.kill(-child.pid, sig)
-    } catch {
-      try {
-        child.kill(sig)
-      } catch {
-        // already exited
-      }
-    }
+    signalProcessGroup(child.pid, sig, () => child.kill(sig))
   }
 
   // Off Windows only: there the tree is found through the parent, which is gone by now.
   const reapGroup = () => {
+    if (reaped) return
+    reaped = true
     if (process.platform === "win32") return
-    const group = (sig: NodeJS.Signals) => {
-      try {
-        process.kill(-child.pid, sig)
-        return true
-      } catch {
-        return false
-      }
+    if (signalProcessGroup(child.pid, "SIGTERM")) {
+      const killer = setTimeout(() => signalProcessGroup(child.pid, "SIGKILL"), TERM_GRACE_MS)
+      killer.unref?.()
     }
-    if (group("SIGTERM")) setTimeout(() => group("SIGKILL"), TERM_GRACE_MS).unref?.()
   }
 
   const stop = ({ closeStdinFirst = false, graceMs = TERM_GRACE_MS } = {}) => {
     stopping ??= (async () => {
       if (child.exitCode !== null || child.signalCode !== null) {
-        // The agent left on its own; anything it started in its group goes too.
-        signal("SIGTERM")
+        // The child already exited; avoid signaling a potentially recycled PID/PGID and wait for the exit reap.
+        if (!reaped) reapGroup()
         return void (await exited)
       }
       if (closeStdinFirst) {
         closeStdin()
         if (await gone(graceMs)) return
       }
+      if (child.exitCode !== null || child.signalCode !== null) return void (await exited)
       signal("SIGTERM")
       if (await gone(closeStdinFirst ? TERM_GRACE_MS : graceMs)) return
+      if (child.exitCode !== null || child.signalCode !== null) return void (await exited)
       signal("SIGKILL")
       await gone(KILL_WAIT_MS)
     })()

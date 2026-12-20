@@ -1,10 +1,24 @@
 import type { Frame } from "./protocol"
+import { serializeFrame } from "./rpc-response"
 import type { Store } from "./store"
-import { sendGuarded } from "./ws-send"
+import {
+  REPLAY_DRAIN_MAX_MS,
+  closeForResync,
+  compressibleEvent,
+  markClosed,
+  replayNeedsDrain,
+  sendGuarded,
+  sendReplaying,
+  trySend,
+  type ReplaySendOptions,
+} from "./ws-send"
 
 /** Features a client may ask for in `hello {features}`. */
-export const HUB_FEATURES = ["delta", "markUnread", "agentImages", "outline", "sendIdentity", "turnState", "chain", "sync", "bodyPages", "queueResume"] as const
+export const HUB_FEATURES = ["delta", "markUnread", "ackCursor", "agentImages", "outline", "sendIdentity", "turnState", "chain", "sync", "bodyPages", "queueResume", "open", "tailPush", "liveOutline", "deflate", "turnScopedStop", "createReceipt", "watch", "directorySync", "directoryDeltaRebase", "turnLimitHandoff", "modelDraft", "gitWorktree", "interest", "steerImages", "binaryFrames", "relayBlob", "turn.activity.v1", "turn.continue.v1", "localPreview", "gitActions", "guideTour"] as const
 export type HubFeature = (typeof HUB_FEATURES)[number]
+
+/** Sessions one socket may watch for `session.tail` (`session.watch`). */
+export const WATCH_LIMIT = 5
 
 /** How long a broadcast event stays replayable by default (`HubOptions.maxAgeMs`). */
 export const REPLAY_MAX_AGE_MS = 30 * 60 * 1000
@@ -22,6 +36,9 @@ export type HubOptions = {
   /** A socket that sends no invoke by then goes live with what it missed since it opened. */
   holdMs?: number
   now?: () => number
+  /** Replay drain wait; tests shorten it or drain the fake buffer inside. */
+  replaySleep?: (ms: number) => Promise<void>
+  replayMaxWaitMs?: number
 }
 
 /** What a hub needs from a transport socket. */
@@ -40,29 +57,64 @@ type Entry = {
 }
 
 type SocketState = {
-  // held: opened, waiting for its first invoke; hello: a hello is being answered; live: gets events as they happen.
-  phase: "held" | "hello" | "live"
+  phase: "held" | "hello" | "replaying" | "live"
+  replay?: Promise<void>
+  directorySync: boolean
+  features?: HubFeature[]
   delta: boolean
+  deflate: boolean
   openSession: string | null
   // Last event id when the socket opened: a socket that never says hello still gets what happened since.
   openedAt: number
   holdTimer: ReturnType<typeof setTimeout> | null
   // Event names this socket may receive; null is every event. A free relay phone gets the approval line only.
   only: ReadonlySet<string> | null
+  // Largest replay this socket takes; null is any. Relay sockets only, so a long gap resyncs instead of flooding the link.
+  replayCap: ReplayCap | null
+  // May take `session.tail` (attach): false on the free relay line.
+  tails: boolean
+  // Negotiated `tailPush` in its hello: an old app or Android never gets a tail.
+  tailPush: boolean
+  // Sessions this socket shows outside its open chat (`session.watch`); tails of them reach it at a turn end.
+  watching: ReadonlySet<string>
+  // Highest `interest.set` seq applied; -1 before any. A lower or equal seq is stale and ignored.
+  interestSeq: number
+  // Last (generation:lastRev) session.tail payload pushed per watched session on this socket, pruned with `watching`.
+  lastPushedTail: Map<string, string>
+  // From hello `profile`. A glance client (watch widget) never takes a focus.
+  profile: ClientProfile
 }
+
+export type ClientProfile = "full" | "companion" | "glance"
+
+/** What a relay phone may be replayed on reconnect; past it the phone resyncs. Deltas flush up to 10 per second per stream, so 2000 events is a few minutes of one stream. Keeps a replay bounded for the relay link buffer. */
+export const RELAY_REPLAY_CAP = { events: 2000, bytes: 1024 * 1024 }
+/** Deflated UTF-16 replay ceiling for relay sockets that negotiated `deflate` (~2 MB JSON, ~400-600 KB on wire). */
+export const RELAY_DEFLATE_REPLAY_BYTES = 4 * 1024 * 1024
+/** Maximum synchronous replay burst pushed onto a backpressured relay socket before yielding for RPCs. */
+export const RELAY_SYNC_REPLAY_BURST_BYTES = 128 * 1024
+export type ReplayCap = { events: number; bytes: number }
 
 export type AttachOptions = {
+  directorySync?: boolean
+  /** A replay past this many events or UTF-16 bytes is refused (resume answers `resync`). Relay sockets only. */
+  replayCap?: ReplayCap
   /** Only these event names reach the socket (live and replayed); the rest are skipped. */
   only?: ReadonlySet<string>
+  /** May watch sessions for `session.tail`. Direct sockets and the Pro relay; never the free relay line. */
+  tails?: boolean
 }
 
-export type ResumeRequest = { lastEventId?: unknown; features?: unknown; sessionId?: unknown }
+export type ResumeRequest = { lastEventId?: unknown; features?: unknown; sessionId?: unknown; profile?: unknown }
 export type ResumeResult = { eventId: number; resync: boolean; features: HubFeature[] }
 export type ReplayResult = { replayed: boolean; count: number }
 
 // Ids are reserved in blocks so the counter survives restarts with one meta write per block.
 const RESERVE_KEY = "event_id_reserved"
 const RESERVE_BLOCK = 10_000
+const MAX_TIMER_MS = 2_147_000_000
+const FULL_ONLY_FEATURES: ReadonlySet<string> = new Set(["chain", "sync", "bodyPages", "queueResume", "open", "tailPush", "directorySync", "directoryDeltaRebase"])
+const defaultReplaySleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /**
  * Numbers every broadcast event, keeps the recent ones for replay, and fans them out per socket: message.* only to
@@ -70,18 +122,23 @@ const RESERVE_BLOCK = 10_000
  */
 export class EventHub<S extends HubSocket = HubSocket> {
   private readonly ring: Entry[] = []
+  private ringHead = 0
   private readonly sockets = new Map<S, SocketState>()
   private readonly capacity: number
   private readonly maxAgeMs: number
   private readonly maxBytes: number
   private readonly holdMs: number
   private readonly now: () => number
+  private readonly replaySleep?: (ms: number) => Promise<void>
+  private readonly replayMaxWaitMs?: number
   private last: number
   // Events with ids above floor are all still in the ring.
   private floor: number
   private reserved: number
   /** Sum of `bytes` for entries still in the ring. */
   private retained = 0
+  /** Bumped whenever the whole ring is dropped, so a replay paused across it knows its place is gone. */
+  private ringEpoch = 0
   private ageTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
   /**
@@ -97,6 +154,8 @@ export class EventHub<S extends HubSocket = HubSocket> {
     this.maxBytes = options.maxBytes ?? 16 * 1024 * 1024
     this.holdMs = options.holdMs ?? 5000
     this.now = options.now ?? Date.now
+    this.replaySleep = options.replaySleep
+    this.replayMaxWaitMs = options.replayMaxWaitMs
     const base = Number(store?.getMeta(RESERVE_KEY) ?? 0) || 0
     // One id is burned at boot: anything a client saw before the restart is then below floor, so it resyncs
     // (the restart itself reset statuses without events).
@@ -111,13 +170,24 @@ export class EventHub<S extends HubSocket = HubSocket> {
   }
 
   attach(socket: S, options: AttachOptions = {}) {
+    const existing = this.sockets.get(socket)
+    if (existing?.holdTimer) clearTimeout(existing.holdTimer)
     const state: SocketState = {
       phase: "held",
+      directorySync: options.directorySync ?? false,
       delta: false,
+      deflate: false,
       openSession: null,
       openedAt: this.last,
       holdTimer: null,
       only: options.only ?? null,
+      replayCap: options.replayCap ?? null,
+      tails: options.tails ?? false,
+      tailPush: false,
+      watching: new Set(),
+      interestSeq: -1,
+      lastPushedTail: new Map(),
+      profile: "full",
     }
     state.holdTimer = setTimeout(() => {
       state.holdTimer = null
@@ -131,6 +201,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
     const state = this.sockets.get(socket)
     if (state?.holdTimer) clearTimeout(state.holdTimer)
     this.sockets.delete(socket)
+    markClosed(socket)
   }
 
   /** Drops the age timer and every socket hold timer. Shutdown calls this so the process can exit. */
@@ -147,7 +218,110 @@ export class EventHub<S extends HubSocket = HubSocket> {
   /** The socket is about to read `sessionId` (session.get): its message.* events start now. */
   focus(socket: S, sessionId: string) {
     const state = this.sockets.get(socket)
-    if (state) state.openSession = sessionId
+    if (!state) return
+    state.openSession = sessionId
+    state.lastPushedTail.delete(sessionId)
+  }
+
+  /** True while this socket's initial/resume event replay is still draining before `live`. */
+  isReplaying(socket: S): boolean {
+    return this.sockets.get(socket)?.phase === "replaying"
+  }
+
+  /** The socket hears only some event names (a free relay phone), so `fullOnly` features are withheld from it. */
+  filtered(socket: S): boolean {
+    return this.sockets.get(socket)?.only != null
+  }
+
+  negotiated(socket: S, feature: HubFeature): boolean {
+    return this.sockets.get(socket)?.features?.includes(feature) ?? false
+  }
+
+  /**
+   * `session.watch`: replaces the sessions this socket watches with the first `WATCH_LIMIT` distinct ids and returns
+   * them. A socket that may not take tails (free relay line) or did not negotiate `tailPush` watches nothing.
+   */
+  watch(socket: S, ids: string[]): string[] {
+    const state = this.sockets.get(socket)
+    if (!state) return []
+    const accepted = state.tails && state.tailPush ? [...new Set(ids)].slice(0, WATCH_LIMIT) : []
+    state.watching = new Set(accepted)
+    this.pruneLastPushedTail(state)
+    return accepted
+  }
+
+  /**
+   * `interest.set`: declares the one chat this socket has in front of the user (`focus`, null for none) and the
+   * sessions it shows elsewhere (`visible`). Replaces the implicit focus of session.open and the list of
+   * `session.watch`. A `seq` not above the last applied one changes nothing. A glance profile never takes a focus.
+   */
+  setInterest(socket: S, seq: number, focus: string | null, visible: string[]): { applied: boolean; focus: string | null; visible: string[] } {
+    const state = this.sockets.get(socket)
+    if (!state) return { applied: false, focus: null, visible: [] }
+    if (seq <= state.interestSeq) return { applied: false, focus: state.openSession, visible: [...state.watching] }
+    state.interestSeq = seq
+    state.openSession = state.profile === "glance" ? null : focus
+    const accepted = state.tails && state.tailPush ? [...new Set(visible)].filter((id) => id !== state.openSession).slice(0, WATCH_LIMIT) : []
+    state.watching = new Set(accepted)
+    this.pruneLastPushedTail(state)
+    return { applied: true, focus: state.openSession, visible: accepted }
+  }
+
+  /** True when some live socket would be sent a tail of `sessionId`, so building one is worth it. */
+  watched(sessionId: string): boolean {
+    for (const state of this.sockets.values()) if (this.takesTail(state, sessionId)) return true
+    return false
+  }
+
+  /**
+   * Sends `frame` (a `session.tail`) to every live socket watching `sessionId` that does not have it open: the open
+   * chat already gets its message.* events. Not numbered or kept for replay; a missed tail is caught up on open.
+   */
+  sendTail(sessionId: string, frame: Frame): number {
+    const versionKey = this.tailVersionKey(frame)
+    let raw: string | undefined
+    let count = 0
+    for (const [socket, state] of this.sockets) {
+      if (!this.takesTail(state, sessionId)) continue
+      if (versionKey !== null && state.lastPushedTail.get(sessionId) === versionKey) continue
+      raw ??= serializeFrame(frame)
+      if (!sendGuarded(socket, raw, { compress: compressibleEvent(frame.name ?? "") })) continue
+      if (versionKey !== null) state.lastPushedTail.set(sessionId, versionKey)
+      count += 1
+    }
+    return count
+  }
+
+  /**
+   * Sends `frame` (a `session.tail`) directly to `socket` if it is live, allowed tails, watching `sessionId`, and
+   * does not currently focus `sessionId`. Explicit `wantTail` pulls always reply and update `lastPushedTail` so
+   * subsequent unsolicited `sendTail` pushes do not resend the same version.
+   */
+  sendTailTo(socket: S, sessionId: string, frame: Frame): boolean {
+    const state = this.sockets.get(socket)
+    if (!state || !this.takesTail(state, sessionId)) return false
+    const versionKey = this.tailVersionKey(frame)
+    if (!sendGuarded(socket, serializeFrame(frame), { compress: compressibleEvent(frame.name ?? "") })) return false
+    if (versionKey !== null) state.lastPushedTail.set(sessionId, versionKey)
+    return true
+  }
+
+  private tailVersionKey(frame: Frame): string | null {
+    const payload = frame.payload
+    if (!payload || typeof payload !== "object") return null
+    const record = payload as { generation?: unknown; lastRev?: unknown }
+    if (!Number.isInteger(record.generation) || !Number.isInteger(record.lastRev)) return null
+    return `${record.generation}:${record.lastRev}`
+  }
+
+  private pruneLastPushedTail(state: SocketState) {
+    for (const id of state.lastPushedTail.keys()) {
+      if (!state.watching.has(id) || id === state.openSession) state.lastPushedTail.delete(id)
+    }
+  }
+
+  private takesTail(state: SocketState, sessionId: string): boolean {
+    return state.phase === "live" && state.tails && state.tailPush && state.watching.has(sessionId) && state.openSession !== sessionId
   }
 
   /** Any invoke but hello: a socket still held goes live with what it missed since it opened. */
@@ -160,6 +334,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
   helloStarted(socket: S) {
     const state = this.sockets.get(socket)
     if (state?.phase === "held") state.phase = "hello"
+    return state?.replay
   }
 
   /**
@@ -167,15 +342,24 @@ export class EventHub<S extends HubSocket = HubSocket> {
    * hello result and a `flush` that must run right after that result is sent, with no await in between: it sends
    * the replay and makes the socket live.
    */
-  resume(socket: S, request: ResumeRequest): { result: ResumeResult; flush: () => void } {
+  resume(socket: S, request: ResumeRequest): { result: ResumeResult; flush: () => void | Promise<void> } {
     const state = this.sockets.get(socket)
     // A socket that hears only some event names cannot tell a filtered frame from a lost one; nor can it page
     // message.changes (r64 sync) or resume a queue (queue.resume), which the free relay line does not serve.
-    const fullOnly = new Set<string>(["chain", "sync", "bodyPages", "queueResume"])
-    const features = readFeatures(request.features).filter((feature) => !fullOnly.has(feature) || !state?.only)
+    const features = readFeatures(request.features).filter((feature) =>
+      (!FULL_ONLY_FEATURES.has(feature) || !state?.only)
+      && ((feature !== "directorySync" && feature !== "directoryDeltaRebase") || state?.directorySync))
     if (!state) return { result: { eventId: this.last, resync: false, features }, flush: () => {} }
+    if (state.phase === "replaying") {
+      return { result: { eventId: this.last, resync: true, features: state.features ?? [] }, flush: () => state.replay }
+    }
+    state.features = features
     state.delta = features.includes("delta")
-    if (typeof request.sessionId === "string" && request.sessionId) state.openSession = request.sessionId
+    state.deflate = features.includes("deflate")
+    state.tailPush = features.includes("tailPush")
+    if (!state.tailPush) state.watching = new Set()
+    state.profile = request.profile === "companion" || request.profile === "glance" ? request.profile : "full"
+    if (typeof request.sessionId === "string" && request.sessionId && state.profile !== "glance") state.openSession = request.sessionId
     const asked = typeof request.lastEventId === "number" && Number.isInteger(request.lastEventId) ? request.lastEventId : null
     // A cursor that is there but unreadable (a fraction, a string) names no point to replay from: resync, rather than
     // treat the phone as a fresh one that has nothing to catch up on.
@@ -194,7 +378,8 @@ export class EventHub<S extends HubSocket = HubSocket> {
     const replayable = start >= this.floor && start <= this.last
     // A frame this socket would not be given (another session, a filtered name) is not a hole.
     // One it should see, with no text it can read, is: replaying part of the gap would skip ids.
-    const gap = replayable && this.hasGap(state, start)
+    // A capped socket (relay) resyncs rather than take a replay that would fill its link buffer.
+    const gap = replayable && (this.hasGap(state, start) || this.overCap(state, start))
     const from = replayable && !gap ? start : this.last
     return {
       result: { eventId: this.last, resync: garbled || !replayable || gap, features },
@@ -218,7 +403,13 @@ export class EventHub<S extends HubSocket = HubSocket> {
     // Only live sockets count. One still opening (held, or its hello being answered) has not negotiated delta yet;
     // counting it as a plain socket made every streamed delta keep its full text too while any phone connected. If it
     // turns out plain, its resume finds the frame it cannot read (hasGap) and tells it to resync.
-    const everyoneDelta = [...this.sockets.values()].every((socket) => socket.delta || socket.phase !== "live")
+    let everyoneDelta = true
+    for (const socket of this.sockets.values()) {
+      if (!socket.delta && socket.phase === "live") {
+        everyoneDelta = false
+        break
+      }
+    }
     // While every live socket takes deltas the ring keeps only the delta text (2026-11-12, perf-1112 R4): an
     // occasional full copy let a 1 MB reply fill the 16 MB budget in about 20 s, and a plain socket that resumes
     // across a delta-only frame resyncs anyway (hasGap).
@@ -273,10 +464,15 @@ export class EventHub<S extends HubSocket = HubSocket> {
       return { replayed: false, count: 0 }
     }
     const matched: Entry[] = []
-    for (const entry of this.ring) {
-      if (entry.eventId <= after || entry.scope !== sessionId) continue
+    let bytes = 0
+    const byteCap = state.replayCap ? (state.deflate ? Math.max(state.replayCap.bytes, RELAY_DEFLATE_REPLAY_BYTES) : state.replayCap.bytes) : 0
+    for (let i = this.indexAfter(after); i < this.ring.length; i += 1) {
+      const entry = this.ring[i]!
+      if (entry.scope !== sessionId) continue
       if (!this.canServe(state, entry)) return { replayed: false, count: 0 }
       matched.push(entry)
+      bytes += (this.rawFor(state, entry)?.length ?? 0) * 2
+      if (state.replayCap && (matched.length > state.replayCap.events || bytes > byteCap)) return { replayed: false, count: 0 }
     }
     for (const entry of matched) this.deliver(socket, state, entry)
     return { replayed: true, count: matched.length }
@@ -295,20 +491,163 @@ export class EventHub<S extends HubSocket = HubSocket> {
 
   /** Forgets every retained id at or below `throughId`. */
   private discardRing(throughId: number) {
-    while (this.ring.length > 0) this.dropFront()
+    this.ring.length = 0
+    this.ringHead = 0
+    this.retained = 0
     this.floor = throughId
+    this.ringEpoch += 1
     this.armAgeTimer()
   }
 
-  private goLive(socket: S, state: SocketState, after: number) {
+  private goLive(socket: S, state: SocketState, after: number): void | Promise<void> {
+    if (state.phase === "replaying" || state.phase === "live") return state.replay
     if (state.holdTimer) {
       clearTimeout(state.holdTimer)
       state.holdTimer = null
     }
-    state.phase = "live"
-    for (const entry of this.ring) {
-      if (entry.eventId > after) this.deliver(socket, state, entry)
+    // Stay off `live` until the replay has finished, so a mid-replay drain cannot interleave new events.
+    state.phase = "replaying"
+    const replay = this.finishReplay(socket, state, after)
+    if (replay) state.replay = replay.finally(() => { delete state.replay })
+    return state.replay
+  }
+
+  private replayOptions(): ReplaySendOptions {
+    return { sleep: this.replaySleep, now: this.now, maxWaitMs: this.replayMaxWaitMs }
+  }
+
+  private finishReplay(socket: S, state: SocketState, after: number): void | Promise<void> {
+    let syncBytes = 0
+    for (let i = this.indexAfter(after); i < this.ring.length; i += 1) {
+      const entry = this.ring[i]!
+      const pause = this.deliverReplay(socket, state, entry)
+      if (pause === "closed") return
+      // `queued` already sent that frame; `retry` has not (buffer was full, or the send was dropped).
+      if (pause === "queued") return this.continueReplay(socket, state, entry.eventId)
+      if (pause === "retry") return this.continueReplay(socket, state, entry.eventId - 1)
+      if (state.replayCap !== null && this.concerns(state, entry)) {
+        syncBytes += this.rawFor(state, entry)?.length ?? 0
+        if (syncBytes >= RELAY_SYNC_REPLAY_BURST_BYTES) {
+          const buffered = socket as unknown as { getBufferedAmount?: () => number }
+          const already = typeof buffered.getBufferedAmount === "function" ? buffered.getBufferedAmount() : 0
+          if (already > 0) return this.continueReplay(socket, state, entry.eventId, true)
+        }
+      }
     }
+    state.phase = "live"
+  }
+
+  /**
+   * Replays from `after` with awaits between sends. Publishes may shift or drop the ring meanwhile, so each step looks
+   * up the next entry by id; if what was not yet sent got evicted, or kept no text this socket reads, the socket is
+   * closed so it resyncs.
+   */
+  private async continueReplay(socket: S, state: SocketState, after: number, yieldFirst = false): Promise<void> {
+    const epoch = this.ringEpoch
+    let cursor = after
+    const options = this.replayOptions()
+    const sleep = options.sleep ?? defaultReplaySleep
+    const now = options.now ?? Date.now
+    const maxWaitMs = options.maxWaitMs ?? REPLAY_DRAIN_MAX_MS
+    const buffered = socket as unknown as { getBufferedAmount?: () => number }
+    let chunkBytes = 0
+    if (yieldFirst) {
+      await sleep(20)
+      if (!this.sockets.has(socket)) return
+      if (this.ringEpoch !== epoch || this.floor > cursor) {
+        closeForResync(socket, "replay fell behind the ring")
+        return
+      }
+    }
+    for (let entry = this.nextAfter(cursor); entry; entry = this.nextAfter(cursor)) {
+      if (!this.concerns(state, entry)) {
+        cursor = entry.eventId
+        continue
+      }
+      const raw = this.rawFor(state, entry)
+      // Resume checked the gap up front (hasGap); a frame without readable text now was published during a wait,
+      // while this socket was not live and so did not keep the full text alive (publish's everyoneDelta).
+      if (raw === undefined) {
+        closeForResync(socket, "replay frame has no readable text")
+        return
+      }
+      if (state.replayCap !== null) {
+        let drainStarted: number | null = null
+        while (true) {
+          const already = typeof buffered.getBufferedAmount === "function" ? buffered.getBufferedAmount() : 0
+          if (already < RELAY_SYNC_REPLAY_BURST_BYTES) {
+            if (chunkBytes >= RELAY_SYNC_REPLAY_BURST_BYTES && already > 0) {
+              chunkBytes = 0
+              await sleep(20)
+              if (!this.sockets.has(socket)) return
+              if (this.ringEpoch !== epoch || this.floor > cursor) {
+                closeForResync(socket, "replay fell behind the ring")
+                return
+              }
+            }
+            break
+          }
+          chunkBytes = 0
+          drainStarted ??= now()
+          if (now() - drainStarted >= maxWaitMs) {
+            closeForResync(socket, `replay waited ${maxWaitMs} ms for the send buffer to drain`)
+            return
+          }
+          await sleep(20)
+          if (!this.sockets.has(socket)) return
+          if (this.ringEpoch !== epoch || this.floor > cursor) {
+            closeForResync(socket, "replay fell behind the ring")
+            return
+          }
+        }
+      }
+      if (!(await sendReplaying(socket, raw, { ...options, compress: compressibleEvent(entry.name) }))) return
+      chunkBytes += raw.length
+      cursor = entry.eventId
+      if (!this.sockets.has(socket)) return
+      if (this.ringEpoch !== epoch || this.floor > cursor) {
+        closeForResync(socket, "replay fell behind the ring")
+        return
+      }
+    }
+    // Frames published while we waited stayed in the ring (this socket was not live yet).
+    const more = this.finishReplay(socket, state, cursor)
+    if (more) await more
+  }
+
+  /** Index of the first retained entry with `eventId > cursor`; ids in the ring increase strictly. */
+  private indexAfter(cursor: number): number {
+    let low = this.ringHead
+    let high = this.ring.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if ((this.ring[mid]?.eventId ?? Number.POSITIVE_INFINITY) <= cursor) low = mid + 1
+      else high = mid
+    }
+    return low
+  }
+
+  /** The first retained entry after `cursor`; ids in the ring increase strictly. */
+  private nextAfter(cursor: number): Entry | undefined {
+    return this.ring[this.indexAfter(cursor)]
+  }
+
+  /** `ok` sent or skipped; `queued` already in the buffer; `retry` not sent; `closed` the socket is gone. */
+  private deliverReplay(socket: S, state: SocketState, entry: Entry): "ok" | "queued" | "retry" | "closed" {
+    if (!this.concerns(state, entry)) return "ok"
+    const raw = this.rawFor(state, entry)
+    if (raw === undefined) {
+      console.warn(`rudderd: event ${entry.eventId} (${entry.name}) has no ${state.delta ? "delta or full" : "full"} text for a socket; skipped`)
+      return "ok"
+    }
+    const buffered = socket as unknown as { getBufferedAmount?: () => number }
+    const already = typeof buffered.getBufferedAmount === "function" ? buffered.getBufferedAmount() : 0
+    if (replayNeedsDrain(socket, raw, already)) return "retry"
+    const attempt = trySend(socket, raw, compressibleEvent(entry.name))
+    if (attempt.status === "ok") return "ok"
+    if (attempt.status === "closed") return "closed"
+    if (attempt.status === "buffered") return "queued"
+    return "retry"
   }
 
   /** True when `entry` is not for this socket, or the text it would be sent is still in the ring. */
@@ -328,11 +667,27 @@ export class EventHub<S extends HubSocket = HubSocket> {
     return state.delta ? (entry.deltaRaw ?? entry.fullRaw) : entry.fullRaw
   }
 
+  /** True when what this socket would be replayed after `after` exceeds its cap (events, or UTF-16 bytes as the ring counts them). */
+  private overCap(state: SocketState, after: number): boolean {
+    const cap = state.replayCap
+    if (!cap) return false
+    const byteCap = state.deflate ? Math.max(cap.bytes, RELAY_DEFLATE_REPLAY_BYTES) : cap.bytes
+    let events = 0
+    let bytes = 0
+    for (let i = this.indexAfter(after); i < this.ring.length; i += 1) {
+      const entry = this.ring[i]!
+      if (!this.concerns(state, entry)) continue
+      events += 1
+      bytes += (this.rawFor(state, entry)?.length ?? 0) * 2
+      if (events > cap.events || bytes > byteCap) return true
+    }
+    return false
+  }
+
   /** Any frame after `after` that this socket should see and cannot. */
   private hasGap(state: SocketState, after: number): boolean {
-    for (const entry of this.ring) {
-      if (entry.eventId <= after) continue
-      if (!this.canServe(state, entry)) return true
+    for (let i = this.indexAfter(after); i < this.ring.length; i += 1) {
+      if (!this.canServe(state, this.ring[i]!)) return true
     }
     return false
   }
@@ -341,7 +696,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
     if (!this.concerns(state, entry)) return
     const raw = this.rawFor(state, entry)
     if (raw !== undefined) {
-      sendGuarded(socket, raw)
+      sendGuarded(socket, raw, { compress: compressibleEvent(entry.name) })
       return
     }
     // canServe / hasGap keep replays away from entries without text this socket can read, and a live frame keeps
@@ -350,19 +705,28 @@ export class EventHub<S extends HubSocket = HubSocket> {
   }
 
   private dropFront() {
-    const dropped = this.ring.shift()
+    const dropped = this.ring[this.ringHead]
     if (!dropped) return
+    this.ring[this.ringHead] = undefined as unknown as Entry
+    this.ringHead += 1
     this.retained -= dropped.bytes
     if (this.retained < 0) this.retained = 0
     this.floor = dropped.eventId
+    if (this.ringHead === this.ring.length) {
+      this.ring.length = 0
+      this.ringHead = 0
+    } else if (this.ringHead >= 1024 && this.ringHead * 2 >= this.ring.length) {
+      this.ring.splice(0, this.ringHead)
+      this.ringHead = 0
+    }
   }
 
   private evict() {
     const oldest = this.now() - this.maxAgeMs
-    while (this.ring.length > 0) {
-      const head = this.ring[0]
+    while (this.ringHead < this.ring.length) {
+      const head = this.ring[this.ringHead]
       if (!head) break
-      const tooMany = this.ring.length > this.capacity
+      const tooMany = this.ring.length - this.ringHead > this.capacity
       const tooOld = head.at < oldest
       const tooBig = this.retained > this.maxBytes
       if (!tooMany && !tooOld && !tooBig) break
@@ -379,9 +743,9 @@ export class EventHub<S extends HubSocket = HubSocket> {
     if (this.ageTimer) clearTimeout(this.ageTimer)
     this.ageTimer = null
     if (this.closed) return
-    const head = this.ring[0]
+    const head = this.ring[this.ringHead]
     if (!head) return
-    const delay = head.at + this.maxAgeMs - this.now()
+    const delay = Math.min(head.at + this.maxAgeMs - this.now(), MAX_TIMER_MS)
     if (!(delay > 0)) return
     this.ageTimer = setTimeout(() => {
       this.ageTimer = null
@@ -407,6 +771,7 @@ function sessionNamed(frame: Frame): string | null {
 }
 
 function readFeatures(value: unknown): HubFeature[] {
-  if (!Array.isArray(value)) return []
-  return HUB_FEATURES.filter((feature) => value.includes(feature))
+  if (!Array.isArray(value) || value.length === 0) return []
+  const requested = new Set(value)
+  return HUB_FEATURES.filter((feature) => requested.has(feature))
 }

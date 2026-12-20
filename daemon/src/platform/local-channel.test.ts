@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { localSocketPath } from "../local"
+import { LocalChannelError as ReexportedLocalChannelError, localSocketPath } from "../local"
 import type { SyncResult, SyncRunner } from "./run"
-import { answerProof, ChannelProofError, readChannelFile, requestAuth, startTokenChannel, tokenRequest } from "./token-channel"
+import { answerProof, ChannelProofError, LocalChannelError, readChannelFile, requestAuth, startTokenChannel, tokenRequest } from "./token-channel"
 import { aclProblem, checkOwnerOnly, parseAcl, parseWhoamiSid, restrictArgv, restrictToUser } from "./win32-acl"
 
 const USER = "S-1-5-21-1004336348-1177238915-682003330-1001"
@@ -76,6 +76,118 @@ describe("token channel", () => {
     }
   })
 
+  test("concurrent duplicate nonces across async body read are refused after HMAC check", async () => {
+    const path = join(scratch(), "rudder-local.json")
+    let handled = 0
+    const channel = startTokenChannel({
+      path,
+      handle: async () => {
+        handled += 1
+        return Response.json({ ok: true })
+      },
+    })
+    try {
+      const { port, token } = readChannelFile(path)!
+      const nonce = "fa".repeat(16)
+      const time = String(Date.now())
+      const payload = JSON.stringify({ required: true })
+      const auth = requestAuth(token, nonce, time, "POST", "/local/approval", payload)
+      const headers = { "x-rudder-nonce": nonce, "x-rudder-time": time, "x-rudder-auth": auth, "content-type": "application/json" }
+      const url = `http://127.0.0.1:${port}/local/approval`
+
+      const secondDone = Promise.withResolvers<void>()
+      const bytes = new TextEncoder().encode(payload)
+      const bodyStream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(bytes.subarray(0, 4))
+          await secondDone.promise
+          controller.enqueue(bytes.subarray(4))
+          controller.close()
+        },
+      })
+
+      const firstPromise = fetch(url, { method: "POST", headers, body: bodyStream })
+      // Give the first request time to pass the pre-body check and suspend on readBodyBytesCapped.
+      await Bun.sleep(20)
+      const secondResponse = await fetch(url, { method: "POST", headers, body: payload })
+      expect(secondResponse.status).toBe(200)
+      secondDone.resolve()
+
+      const firstResponse = await firstPromise
+      expect(firstResponse.status).toBe(403)
+      expect(handled).toBe(1)
+    } finally {
+      channel.stop()
+    }
+  })
+
+  test("HMAC covers query string and request body hash", async () => {
+    const path = join(scratch(), "rudder-local.json")
+    const channel = startTokenChannel({
+      path,
+      handle: async (request) => {
+        const url = new URL(request.url)
+        const text = await request.text()
+        return Response.json({ query: url.search, body: text ? JSON.parse(text) : null })
+      },
+    })
+    try {
+      const { port, token } = readChannelFile(path)!
+      const nonce = "cd".repeat(16)
+      const time = String(Date.now())
+      const payload = JSON.stringify({ required: true })
+      const auth = requestAuth(token, nonce, time, "POST", "/local/approval?mode=fast", payload)
+      // Tampering with query string or body must be refused.
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${port}/local/approval?mode=slow`, {
+            method: "POST",
+            headers: { "x-rudder-nonce": nonce, "x-rudder-time": time, "x-rudder-auth": auth, "content-type": "application/json" },
+            body: payload,
+          })
+        ).status,
+      ).toBe(403)
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${port}/local/approval?mode=fast`, {
+            method: "POST",
+            headers: { "x-rudder-nonce": nonce, "x-rudder-time": time, "x-rudder-auth": auth, "content-type": "application/json" },
+            body: JSON.stringify({ required: false }),
+          })
+        ).status,
+      ).toBe(403)
+      // Matching query string and body via direct requestAuth + fetch must be accepted (200).
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${port}/local/approval?mode=fast`, {
+            method: "POST",
+            headers: { "x-rudder-nonce": nonce, "x-rudder-time": time, "x-rudder-auth": auth, "content-type": "application/json" },
+            body: payload,
+          })
+        ).status,
+      ).toBe(200)
+      // Matching query string and body succeeds through tokenRequest and passes both to handler.
+      expect(await tokenRequest(path, "POST", "/local/approval?mode=fast", { required: true })).toEqual({
+        status: 200,
+        body: { query: "?mode=fast", body: { required: true } },
+      })
+      // Oversized body (> 4096 bytes) is rejected before buffering unbounded payloads.
+      const huge = JSON.stringify({ pad: "x".repeat(5000) })
+      const hugeAuth = requestAuth(token, "ef".repeat(16), String(Date.now()), "POST", "/local/approval", huge)
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${port}/local/approval`, {
+            method: "POST",
+            headers: { "x-rudder-nonce": "ef".repeat(16), "x-rudder-time": String(Date.now()), "x-rudder-auth": hugeAuth, "content-type": "application/json" },
+            body: huge,
+          })
+        ).status,
+      ).toBe(413)
+    } finally {
+      channel.stop()
+    }
+  })
+
   test("a request signed outside the time window is refused, so forgetting old nonces cannot reopen a replay", async () => {
     const path = join(scratch(), "rudder-local.json")
     let now = 1_800_000_000_000
@@ -126,6 +238,48 @@ describe("token channel", () => {
     }
   })
 
+  test("tokenRequest throws LocalChannelError with timeout context when the server hangs", async () => {
+    const path = join(scratch(), "rudder-local.json")
+    const channel = startTokenChannel({
+      path,
+      handle: () => new Promise(() => {}),
+    })
+    try {
+      let caught: unknown
+      try {
+        await tokenRequest(path, "POST", "/local/login", undefined, 40)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(LocalChannelError)
+      expect(caught).toBeInstanceOf(ReexportedLocalChannelError)
+      expect((caught as Error).message).toMatch(/timed out/i)
+    } finally {
+      channel.stop()
+    }
+  })
+
+  test("tokenRequest throws LocalChannelError on AbortError", async () => {
+    const path = join(scratch(), "rudder-local.json")
+    writeFileSync(path, JSON.stringify({ port: 12345, pid: 1, token: "ab".repeat(32) }))
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async () => {
+      throw new DOMException("aborted", "AbortError")
+    }) as unknown as typeof fetch
+    try {
+      let caught: unknown
+      try {
+        await tokenRequest(path, "GET", "/local/pair", undefined, 40)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(LocalChannelError)
+      expect((caught as Error).message).toMatch(/timed out/i)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
   test("a malformed file reads as no daemon", () => {
     const path = join(scratch(), "rudder-local.json")
     writeFileSync(path, JSON.stringify({ port: 1, pid: 1, token: "short" }))
@@ -157,8 +311,10 @@ describe("token channel", () => {
 })
 
 describe("Windows ACL", () => {
-  test("whoami's CSV gives the SID", () => {
+  test("whoami's CSV gives the SID (including Entra ID S-1-12-1-...)", () => {
     expect(parseWhoamiSid(`"desktop-7k2\\tester","${USER}"\r\n`)).toBe(USER)
+    const entra = "S-1-12-1-123456789-987654321-111111111-222222222"
+    expect(parseWhoamiSid(`"AzureAD\\Alice","${entra}"\r\n`)).toBe(entra)
     expect(parseWhoamiSid("ERROR: Access denied")).toBeNull()
   })
 

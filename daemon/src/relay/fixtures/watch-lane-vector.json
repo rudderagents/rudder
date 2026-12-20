@@ -1,0 +1,7 @@
+{
+  "httpFrame": "{\"type\":\"watch.http\",\"reqId\":\"vector-http\",\"device\":\"0b4c7a52-9d3e-4f61-a2b5-6c7d8e9f0a1b\",\"n\":1,\"ct\":\"AAAAAQAAAAAAAAABSmjhs/vNhPJzUGnfw60/cOsuwpkde7hRmxsUrBLdxlgs4PI5mXxr3VI4NRZDIeAL5GyW\",\"tier\":\"pro\"}",
+  "httpResult": "{\"type\":\"watch.http.result\",\"reqId\":\"vector-http\",\"ct\":\"AAAAAgAAAAAAAAAByXKMq9lKPJbeyJdPiMX+Kwwx8RPsAmRTV6rYE9MyDMQmOehtNBXAAzY28nQnd9M6AJyt8Fn3PqHQAMDhjw==\"}",
+  "httpError": "{\"type\":\"watch.http.result\",\"reqId\":\"vector-error\",\"error\":\"relay_pro_only\"}",
+  "pairFrame": "{\"type\":\"watch.pair\",\"reqId\":\"vector-pair\",\"ct\":\"AAAAAQAAAAAAAAAAtWUVuSIS2xND5qeGoxYYfUWpmpaQAfTMn0NCx7VkpNFsA/2Lmwk=\",\"tier\":\"pro\"}",
+  "pairResult": "{\"type\":\"watch.pair.result\",\"reqId\":\"vector-pair\",\"ct\":\"AAAAAgAAAAAAAAAATW0YS7gJK0jh58ROZc1xjsQTPvUkz8EL/MfJOk69Rd2dHixJnA/fXZpvbezE+AlULlm+YXDje6x6QY4nk7+LoD0YIbjRyU4ER/RZ2dTyfLLWI3ILECHlAKov1mo37qd6SXVwsWJQaffNOUFzHyeTnin8K+NR9rGW6PcBnSR04+iuHI6rkgUKoPaYNlY9hDTTfkqsWSNrO71oU4imESOVJeQBD1gpjx/i7U5Ew+28ifD7QFkMwpIUXtWIlgW+VTKkLCWQx5XuGUwuwQ==\"}"
+}

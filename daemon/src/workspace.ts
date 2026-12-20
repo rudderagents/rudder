@@ -1,14 +1,16 @@
 import { constants, type Dirent, type Stats } from "node:fs"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { homedir } from "node:os"
-import { type FileHandle, open, readdir, realpath, stat } from "node:fs/promises"
-import { dirname, join, relative, resolve } from "node:path"
+import { type FileHandle, lstat, open, readdir, realpath, stat } from "node:fs/promises"
+import { basename, dirname, join, relative, resolve } from "node:path"
+import { openConfinedFile } from "./confined-file"
 import { copyError, phoneCopy } from "./phone-copy"
-import { defaultDataDir, isWindows, NATIVE_PATH_HOST, type PathHost, pathFor, windowsPathProblem } from "./platform"
+import { defaultDataDir, isWindows, isUncPath, NATIVE_PATH_HOST, type PathHost, pathFor, windowsPathProblem } from "./platform"
+import { sharedGitQueue } from "./worker-pool"
 
 export const WORKSPACE_ROOT = process.env.RUDDER_WORKSPACE ?? homedir()
 
-function outsideWorkspace(): Error {
+export function outsideWorkspace(): Error {
   return Object.assign(new Error("path outside workspace"), { code: "forbidden" })
 }
 
@@ -40,26 +42,56 @@ export function protectedRoots(env: NodeJS.ProcessEnv = process.env, home: strin
   return roots
 }
 
-const rootsCache = new WeakMap<PathHost, { key: string; roots: string[] }>()
+type ProtectedEntry = { exact: string; prefix: string }
+const rootsCache = new WeakMap<PathHost, { key: string; entries: ProtectedEntry[]; warmed: boolean }>()
 
-// Both spellings of every root: as configured and symlink-resolved. Recomputed when the inputs change (tests set
-// RUDDER_HOME per case); realpath only runs then, not on every check.
-function protectedSpellings(host: PathHost): string[] {
-  const key = [process.env.HOME, process.env.USERPROFILE, process.env.LOCALAPPDATA, process.env.RUDDER_HOME, process.env.RUDDER_DB].join("\0")
+function protectedRootsKey(host: PathHost): { key: string; caseFold: boolean; platform: NodeJS.Platform } {
+  const caseFold = host.windows || process.platform === "darwin"
+  const platform: NodeJS.Platform = host.windows ? "win32" : process.platform
+  const key = [process.env.HOME, process.env.USERPROFILE, process.env.LOCALAPPDATA, process.env.RUDDER_HOME, process.env.RUDDER_DB, caseFold ? "i" : "s"].join("\0")
+  return { key, caseFold, platform }
+}
+
+function buildProtectedEntries(roots: Set<string>, host: PathHost, caseFold: boolean): ProtectedEntry[] {
+  return [...roots].map((root) => {
+    const folded = caseFold ? root.toLowerCase() : root
+    const prefix = folded.endsWith(host.path.sep) ? folded : `${folded}${host.path.sep}`
+    return { exact: folded, prefix }
+  })
+}
+
+/** Asynchronously warms symlink-resolved spellings of `protectedRoots` without blocking the event loop. */
+export async function warmProtectedRoots(host: PathHost = NATIVE_PATH_HOST): Promise<ProtectedEntry[]> {
+  const { key, caseFold, platform } = protectedRootsKey(host)
   const cached = rootsCache.get(host)
-  if (cached?.key === key) return cached.roots
+  if (cached?.key === key && cached.warmed) return cached.entries
   const roots = new Set<string>()
-  for (const root of protectedRoots(process.env, homedir(), host.windows ? "win32" : process.platform)) {
-    roots.add(root)
-    try {
-      roots.add(realpathDeep(root, host))
-    } catch {
-      // A dangling link at a root: the spelled form still guards it.
-    }
-  }
-  const spelled = [...roots]
-  rootsCache.set(host, { key, roots: spelled })
-  return spelled
+  const baseRoots = protectedRoots(process.env, homedir(), platform)
+  await Promise.all(
+    baseRoots.map(async (root) => {
+      roots.add(root)
+      try {
+        roots.add(await realpathDeepAsync(root, host))
+      } catch {
+        // A dangling link at a root: the spelled form still guards it.
+      }
+    }),
+  )
+  const entries = buildProtectedEntries(roots, host, caseFold)
+  rootsCache.set(host, { key, entries, warmed: true })
+  return entries
+}
+
+// Fast cached lookup for per-entry directory checks; kicks off async warming on cache miss instead of blocking synchronously.
+function protectedSpellings(host: PathHost): ProtectedEntry[] {
+  const { key, caseFold, platform } = protectedRootsKey(host)
+  const cached = rootsCache.get(host)
+  if (cached?.key === key) return cached.entries
+  const roots = new Set<string>(protectedRoots(process.env, homedir(), platform))
+  const entries = buildProtectedEntries(roots, host, caseFold)
+  rootsCache.set(host, { key, entries, warmed: false })
+  void warmProtectedRoots(host).catch(() => {})
+  return entries
 }
 
 /**
@@ -67,12 +99,12 @@ function protectedSpellings(host: PathHost): string[] {
  * default file systems (APFS, NTFS) treat `~/library/application support/rudder` as the same folder.
  */
 export function isProtectedPath(path: string, host: PathHost = NATIVE_PATH_HOST): boolean {
-  const fold = host.windows || process.platform === "darwin" ? (value: string) => value.toLowerCase() : (value: string) => value
-  const target = fold(host.path.resolve(path))
-  return protectedSpellings(host).some((root) => {
-    const folded = fold(root)
-    return target === folded || target.startsWith(folded.endsWith(host.path.sep) ? folded : `${folded}${host.path.sep}`)
-  })
+  const resolved = host.path.resolve(path)
+  const target = host.windows || process.platform === "darwin" ? resolved.toLowerCase() : resolved
+  for (const entry of protectedSpellings(host)) {
+    if (target === entry.exact || target.startsWith(entry.prefix)) return true
+  }
+  return false
 }
 
 /** Throws `forbidden` when either spelling of a path lands in `protectedRoots`. */
@@ -87,7 +119,7 @@ export function hasHiddenSegment(rel: string, host: PathHost = NATIVE_PATH_HOST)
 
 // On Windows `relative` answers with an absolute path for another drive or UNC share; that is outside too.
 // (path.win32.relative already compares case-insensitively, as NTFS does.)
-function escapes(root: string, candidate: string, host: PathHost = NATIVE_PATH_HOST): boolean {
+export function escapes(root: string, candidate: string, host: PathHost = NATIVE_PATH_HOST): boolean {
   const rel = host.path.relative(root, candidate)
   return rel.startsWith(`..${host.path.sep}`) || rel === ".." || host.path.isAbsolute(rel)
 }
@@ -118,27 +150,134 @@ function realpathDeep(path: string, host: PathHost = NATIVE_PATH_HOST): string {
   }
 }
 
-// Returns the requested spelling; both it and its symlink-resolved target must stay under root, and neither may
-// pass through a hidden (dot) file or directory: those hold keys, tokens and repository internals.
-// On Windows, device paths, alternate data streams and reserved names are refused first (platform/index.ts).
-export function resolveSafe(input: string | undefined, root = WORKSPACE_ROOT, host: PathHost = NATIVE_PATH_HOST): string {
+export async function realpathDeepAsync(path: string, host: PathHost = NATIVE_PATH_HOST): Promise<string> {
+  const realpathOf = host.realpathAsync ?? (async (value: string) => host.realpath(value))
+  const linkOf = host.isSymbolicLinkAsync ?? (async (value: string) => host.isSymbolicLink(value))
+  const missing: string[] = []
+  let current = path
+  for (;;) {
+    try {
+      return host.path.join(await realpathOf(current), ...missing)
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error
+      let isLink = false
+      try {
+        isLink = await linkOf(current)
+      } catch {
+        isLink = false
+      }
+      if (isLink) throw outsideWorkspace()
+      const parent = host.path.dirname(current)
+      if (parent === current) return path
+      missing.unshift(host.path.basename(current))
+      current = parent
+    }
+  }
+}
+
+// The lexical part runs before any file system call, so Windows device / UNC paths are refused without touching them.
+function lexicalCandidate(input: string | undefined, root: string, host: PathHost): string {
   if (host.windows && input && windowsPathProblem(input)) throw outsideWorkspace()
   const candidate = host.path.resolve(root, input?.trim() ? input : ".")
   if (escapes(root, candidate, host)) throw outsideWorkspace()
-  const realRoot = realpathDeep(host.path.resolve(root), host)
-  const real = realpathDeep(candidate, host)
+  return candidate
+}
+
+function judgeResolved(root: string, candidate: string, realRoot: string, real: string, host: PathHost): void {
   if (escapes(realRoot, real, host)) throw outsideWorkspace()
   if (hasHiddenSegment(host.path.relative(root, candidate), host) || hasHiddenSegment(host.path.relative(realRoot, real), host)) {
     throw hiddenPath()
   }
   assertNotProtected([candidate, real], host)
+}
+
+// Returns the requested spelling; both it and its symlink-resolved target must stay under root, and neither may
+// pass through a hidden (dot) file or directory: those hold keys, tokens and repository internals.
+// On Windows, device paths, alternate data streams and reserved names are refused first (platform/index.ts).
+export function resolveSafe(input: string | undefined, root = WORKSPACE_ROOT, host: PathHost = NATIVE_PATH_HOST): string {
+  const candidate = lexicalCandidate(input, root, host)
+  const realRoot = realpathDeep(host.path.resolve(root), host)
+  const real = realpathDeep(candidate, host)
+  judgeResolved(root, candidate, realRoot, real, host)
   return candidate
+}
+
+
+/** The part of `resolveSafe` that needs no file system: escape, hidden segment and Rudder's own folders as spelled. */
+export function writableLexically(input: string, root = WORKSPACE_ROOT, host: PathHost = NATIVE_PATH_HOST): boolean {
+  try {
+    const candidate = lexicalCandidate(input, root, host)
+    if (hasHiddenSegment(host.path.relative(root, candidate), host)) return false
+    return !isProtectedPath(candidate, host)
+  } catch {
+    return false
+  }
+}
+
+/** `resolveSafe` with the realpath walk off the event loop: the same checks, the same errors. */
+export async function resolveSafeAsync(input: string | undefined, root = WORKSPACE_ROOT, host: PathHost = NATIVE_PATH_HOST): Promise<string> {
+  const candidate = lexicalCandidate(input, root, host)
+  const [realRoot, real] = await Promise.all([
+    realpathDeepAsync(host.path.resolve(root), host),
+    realpathDeepAsync(candidate, host),
+    warmProtectedRoots(host),
+  ])
+  judgeResolved(root, candidate, realRoot, real, host)
+  return candidate
+}
+
+const STALL_MEMORY_MS = 30_000
+const inFlight = new Map<string, Promise<boolean>>()
+const stalledAt = new Map<string, number>()
+
+/**
+ * Whether `path` can be stat-ed within `ms`; a stall on a hung mount counts as missing. One probe per path is in
+ * flight at a time, and a path that stalled stays "missing" for 30 s without a new probe, so repeated lists cannot
+ * park more and more stats in the fs worker pool. A Windows UNC path is false without being touched.
+ */
+export async function existsWithin(path: string, ms = 2000, probe: (path: string) => Promise<unknown> = stat, windows = isWindows()): Promise<boolean> {
+  if (windows && isUncPath(path)) return false
+  const now = Date.now()
+  const stalled = stalledAt.get(path)
+  if (stalled !== undefined) {
+    if (now - stalled < STALL_MEMORY_MS) return false
+    stalledAt.delete(path)
+  }
+  if (stalledAt.size > 256) {
+    for (const [entryPath, ts] of stalledAt) {
+      if (now - ts >= STALL_MEMORY_MS) stalledAt.delete(entryPath)
+    }
+  }
+  let running = inFlight.get(path)
+  if (!running) {
+    const operation = probe(path).then(() => true, () => false).finally(() => {
+      if (inFlight.get(path) === operation) inFlight.delete(path)
+    })
+    inFlight.set(path, operation)
+    running = operation
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<false>((done) => {
+    timer = setTimeout(() => {
+      stalledAt.set(path, Date.now())
+      done(false)
+    }, ms)
+    timer.unref?.()
+  })
+  return Promise.race([running, timeout]).finally(() => clearTimeout(timer))
+}
+
+/** Test hook: forget every stall and in-flight probe. */
+export function resetExistsWithin(): void {
+  inFlight.clear()
+  stalledAt.clear()
 }
 
 const LIST_LIMIT = 200
 
 export async function listDir(path: string, root = WORKSPACE_ROOT) {
-  const abs = resolveSafe(path, root)
+  const abs = await resolveSafeAsync(path, root)
   const entries = await readdir(abs, { withFileTypes: true })
   const visible = entries.filter((entry) => !entry.name.startsWith(".") && !isProtectedPath(join(abs, entry.name)))
   // Sort before the cut so the first page is the same folders-first order the phone shows, not readdir order.
@@ -173,13 +312,14 @@ export async function listDir(path: string, root = WORKSPACE_ROOT) {
 
 // Reads at most limit + 1 bytes; `bytes` is the size on disk. FIFOs and devices are refused before open.
 export async function readWorkspaceFile(path: string, limit = 32_000, root = WORKSPACE_ROOT) {
-  const abs = resolveSafe(path, root)
+  const abs = await resolveSafeAsync(path, root)
   // In-root symlinks stay readable: the real path is opened, and O_NOFOLLOW refuses it if it turns into a link.
-  const real = await realpath(abs)
-  const info = await stat(real)
+  const [real, realRoot] = await Promise.all([realpath(abs), realpath(root)])
+  const checked = await resolveSafeAsync(real, realRoot)
+  const info = await stat(checked)
   if (info.isDirectory()) throw Object.assign(new Error("is a directory"), { code: "invalid" })
   if (!info.isFile()) throw Object.assign(new Error("not a regular file"), { code: "invalid" })
-  const handle = await openRegular(real, info)
+  const handle = await openRegular(checked, info, realRoot)
   let buf: Buffer
   try {
     const chunk = Buffer.alloc(limit + 1)
@@ -198,9 +338,10 @@ export async function readWorkspaceFile(path: string, limit = 32_000, root = WOR
  * Opens `path` only if it is still the regular file `expected` described. O_NONBLOCK keeps a FIFO swapped in after the
  * stat from blocking the open forever; the fstat then rejects it, or anything else with a different dev/ino.
  */
-export async function openRegular(path: string, expected: Stats): Promise<FileHandle> {
+export async function openRegular(path: string, expected: Stats, root?: string): Promise<FileHandle> {
   const changed = () => Object.assign(new Error("file changed while opening"), { code: "invalid" })
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+  const opening = root ? openConfinedFile(root, path, expected) : open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  const handle = await opening.catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ELOOP") throw changed()
     throw error
   })
@@ -220,19 +361,24 @@ async function readUpTo(stream: ReadableStream<Uint8Array>, limit: number): Prom
   const chunks: Uint8Array[] = []
   let size = 0
   let over = false
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (size + value.byteLength > limit) {
-      chunks.push(value.subarray(0, limit - size))
-      over = true
-      await reader.cancel().catch(() => {})
-      break
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (size + value.byteLength > limit) {
+        chunks.push(value.subarray(0, limit - size))
+        size = limit
+        over = true
+        await reader.cancel().catch(() => {})
+        break
+      }
+      chunks.push(value)
+      size += value.byteLength
     }
-    chunks.push(value)
-    size += value.byteLength
+  } finally {
+    reader.releaseLock()
   }
-  let bytes = Buffer.concat(chunks)
+  let bytes = chunks.length === 1 ? Buffer.from(chunks[0]!.buffer, chunks[0]!.byteOffset, chunks[0]!.byteLength) : Buffer.concat(chunks, size)
   if (over) {
     // Drop a trailing partial character: back up over continuation bytes to the lead byte and drop it if incomplete.
     let start = bytes.length - 1
@@ -248,16 +394,24 @@ async function readUpTo(stream: ReadableStream<Uint8Array>, limit: number): Prom
  * Runs `argv` reading at most `limit` bytes of stdout: past that the process is killed rather than read to the end,
  * and `truncated` is set (its exit code is then whatever the kill left).
  */
-export async function spawnCapped(argv: string[], limit: number) {
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" })
-  const [out, err] = await Promise.all([readUpTo(proc.stdout, limit), readUpTo(proc.stderr, GIT_STDERR_LIMIT)])
-  if (out.over || err.over) proc.kill()
-  const code = await proc.exited
-  return { stdout: out.text, stderr: err.text, code, truncated: out.over }
+export async function spawnCapped(argv: string[], limit: number, signal?: AbortSignal) {
+  return sharedGitQueue().run(
+    async (queueSignal) => {
+      const combined = signal ? AbortSignal.any([signal, queueSignal]) : queueSignal
+      combined.throwIfAborted()
+      const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", signal: combined })
+      const [out, err] = await Promise.all([readUpTo(proc.stdout, limit), readUpTo(proc.stderr, GIT_STDERR_LIMIT)])
+      if (out.over || err.over) proc.kill()
+      const code = await proc.exited
+      combined.throwIfAborted()
+      return { stdout: out.text, stderr: err.text, code, truncated: out.over }
+    },
+    { signal },
+  )
 }
 
 /** Git output past this is not something the phone can use; the cap only guards against a runaway repository. */
-const GIT_OUTPUT_LIMIT = 16 * 1024 * 1024
+export const GIT_OUTPUT_LIMIT = 16 * 1024 * 1024
 const GIT_STDERR_LIMIT = 64 * 1024
 
 /**
@@ -270,21 +424,108 @@ const GIT_STDERR_LIMIT = 64 * 1024
  * submodules (`--ignore-submodules=all`): checking one runs git inside it under its own config, whose filter drivers
  * the overrides below don't cover. `args` starts `-C <dir> <subcommand>`.
  */
-export async function hardenedGit(args: string[]): Promise<string[]> {
+/** Git config env overrides neutralizing repo-local execution hooks for subprocesses such as `gh` that invoke `git`. */
+export function hardenedGitConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const pairs: Array<[string, string]> = [
+    ["core.fsmonitor", "false"],
+    ["core.hooksPath", "/dev/null"],
+    ["submodule.recurse", "false"],
+    ["core.gitProxy", ""],
+    ["protocol.ext.allow", "never"],
+    ["protocol.fd.allow", "never"],
+  ]
+  const rawCount = Number(baseEnv.GIT_CONFIG_COUNT ?? "0")
+  const offset = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 0
+  const env: Record<string, string> = {
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_CONFIG_COUNT: String(offset + pairs.length),
+  }
+  pairs.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${offset + index}`] = key
+    env[`GIT_CONFIG_VALUE_${offset + index}`] = value
+  })
+  return env
+}
+
+const UNSAFE_LOCAL_CONFIG_REGEX =
+  "^(core\\.sshcommand|core\\.gitproxy|credential\\.|protocol\\.|ssh\\.variant$|remote\\..*\\.(uploadpack|receivepack)$|url\\..*\\.(insteadof|pushinsteadof)$|gpg\\.)"
+const SAFE_GIT_URL_SCHEMES = new Set(["https", "http", "ssh", "git", "file"])
+
+function isSafeGitRemoteUrl(url: string): boolean {
+  const trimmed = url.trim()
+  if (!trimmed || trimmed.startsWith("-") || /[\0\r\n]/.test(trimmed)) return false
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed)
+  if (schemeMatch) return SAFE_GIT_URL_SCHEMES.has(schemeMatch[1]!.toLowerCase())
+  // Block git remote-helper transports such as `ext::...` and `fd::...`.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*::/.test(trimmed)) return false
+  return true
+}
+
+/** Rejects repo-local/worktree config keys and remote URL schemes capable of arbitrary command execution. */
+export async function assertSafeRepoConfig(top: string, options: { remote?: string; signal?: AbortSignal } = {}): Promise<void> {
+  const cfg = await gitCapped(
+    ["-C", top, "config", "--show-scope", "-z", "--name-only", "--get-regexp", UNSAFE_LOCAL_CONFIG_REGEX],
+    [0, 1],
+    64 * 1024,
+    options.signal,
+  )
+  const fields = cfg.stdout.split("\0")
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const scope = fields[i]
+    const key = fields[i + 1] ?? ""
+    if (scope === "local" || scope === "worktree") {
+      throw Object.assign(new Error(`refusing operation because repository local config overrides ${key}`), { code: "unsafe_git_config" })
+    }
+  }
+  if (options.remote) {
+    const [fetchOut, pushOut] = await Promise.all([
+      gitCapped(["-C", top, "remote", "get-url", "--all", "--", options.remote], [0, 2], 16 * 1024, options.signal),
+      gitCapped(["-C", top, "remote", "get-url", "--push", "--all", "--", options.remote], [0, 2], 16 * 1024, options.signal),
+    ])
+    for (const url of [...fetchOut.stdout.split("\n"), ...pushOut.stdout.split("\n")]) {
+      const trimmed = url.trim()
+      if (!trimmed) continue
+      if (!isSafeGitRemoteUrl(trimmed)) {
+        throw Object.assign(new Error(`refusing push to unsafe remote URL on ${options.remote}: ${trimmed.slice(0, 64)}`), { code: "unsafe_git_config" })
+      }
+    }
+  }
+}
+
+export async function hardenedGit(args: string[], signal?: AbortSignal): Promise<string[]> {
+  signal?.throwIfAborted()
   const [flag, dir, subcommand, ...rest] = args
   const submodules = subcommand === "diff" || subcommand === "status" ? ["--ignore-submodules=all"] : []
   const diffFlags = subcommand === "diff" ? ["--no-ext-diff", "--no-textconv"] : []
   const command = flag === "-C" && subcommand !== undefined ? [flag, dir!, subcommand, ...diffFlags, ...submodules, ...rest] : args
-  const filters = flag === "-C" && dir !== undefined ? await scopedFilterOverrides(dir, subcommand) : []
-  return ["git", "--no-optional-locks", "--no-lazy-fetch", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...filters, ...command]
+  const filters = flag === "-C" && dir !== undefined ? await scopedFilterOverrides(dir, subcommand, rest, signal) : []
+  return [
+    "git",
+    "--no-optional-locks",
+    "--no-lazy-fetch",
+    "--literal-pathspecs",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "submodule.recurse=false",
+    "-c", "core.gitProxy=",
+    "-c", "protocol.ext.allow=never",
+    "-c", "protocol.fd.allow=never",
+    ...filters,
+    ...command,
+  ]
 }
 
 /**
- * Subcommands that never run a filter driver: they read refs, the index or objects, or (`clean`) only delete. Every
- * other one may: add and restore run clean / smudge, and status and a working-tree diff hash a stat-dirty file through
- * its clean filter (review3-1117).
+ * Subcommands that never run a filter driver: they read refs, the index or objects, or (`clean`) only delete. Only
+ * `worktree list` is filter-free (`worktree add` checks out files and can invoke smudge/process filters).
  */
-const FILTER_FREE_SUBCOMMANDS = new Set(["rev-parse", "write-tree", "ls-files", "cat-file", "clean"])
+const FILTER_FREE_SUBCOMMANDS = new Set(["rev-parse", "write-tree", "ls-files", "ls-tree", "pack-objects", "cat-file", "clean"])
+
+function isFilterFreeSubcommand(subcommand: string | undefined, rest: readonly string[]): boolean {
+  if (subcommand === undefined) return false
+  if (subcommand === "worktree") return rest[0] === "list"
+  return FILTER_FREE_SUBCOMMANDS.has(subcommand)
+}
 
 /** Per operation and directory: the latest read of the filter overrides, and the read still running, if any. */
 type OperationReads = Map<string, { latest: Promise<string[]>; pending: Promise<string[]> | undefined }>
@@ -306,15 +547,15 @@ export function asGitOperation<A extends unknown[], R>(fn: (...args: A) => Promi
   return (...args) => gitOperation(() => fn(...args))
 }
 
-function scopedFilterOverrides(dir: string, subcommand: string | undefined): Promise<string[]> {
+function scopedFilterOverrides(dir: string, subcommand: string | undefined, rest: readonly string[], signal?: AbortSignal): Promise<string[]> {
   const reads = gitOperationScope.getStore()
-  if (!reads) return repoFilterOverrides(dir)
+  if (!reads) return repoFilterOverrides(dir, signal)
   const entry = reads.get(dir)
-  if (entry && subcommand !== undefined && FILTER_FREE_SUBCOMMANDS.has(subcommand)) return entry.latest
+  if (entry && isFilterFreeSubcommand(subcommand, rest)) return entry.latest
   // Join a read that is still running: it started no earlier than this command was asked for, give or take its own
   // few milliseconds, which is the window every hardened command has had.
   if (entry?.pending) return entry.pending
-  const read = repoFilterOverrides(dir)
+  const read = repoFilterOverrides(dir, signal)
   const next: { latest: Promise<string[]>; pending: Promise<string[]> | undefined } = { latest: read, pending: read }
   reads.set(dir, next)
   const settle = () => {
@@ -329,41 +570,50 @@ function scopedFilterOverrides(dir: string, subcommand: string | undefined): Pro
  * worktree config) into a pass-through. The owner's global and system drivers (git-lfs) are theirs and stay. Reading
  * config runs nothing. A driver name git's `-c` can't spell (it holds `=`) is refused rather than left to run.
  */
-async function repoFilterOverrides(dir: string): Promise<string[]> {
-  const proc = Bun.spawn(["git", "-C", dir, "config", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\."], {
-    stdout: "pipe",
-    stderr: "ignore",
-    stdin: "ignore",
-  })
-  const fields = (await new Response(proc.stdout).text()).split("\0")
-  await proc.exited
-  const names = new Set<string>()
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    const scope = fields[i]
-    const key = fields[i + 1] ?? ""
-    if (scope === "global" || scope === "system") continue
-    // An empty name (`filter..clean`) is a driver too: `filter=` in an attributes file selects it.
-    names.add(key.slice("filter.".length, key.lastIndexOf(".")))
-  }
-  const overrides: string[] = []
-  for (const name of names) {
-    if (name.includes("=")) throw Object.assign(new Error(`git refused: filter driver "${name}" in ${dir}`), { code: "git" })
-    for (const [key, value] of [["clean", "cat"], ["smudge", "cat"], ["process", ""], ["required", "false"]]) {
-      overrides.push("-c", `filter.${name}.${key}=${value}`)
-    }
-  }
-  return overrides
+async function repoFilterOverrides(dir: string, signal?: AbortSignal): Promise<string[]> {
+  return sharedGitQueue().run(
+    async (queueSignal) => {
+      const combined = signal ? AbortSignal.any([signal, queueSignal]) : queueSignal
+      combined.throwIfAborted()
+      const proc = Bun.spawn(["git", "-C", dir, "config", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\."], {
+        stdout: "pipe",
+        stderr: "ignore",
+        stdin: "ignore",
+        signal: combined,
+      })
+      const fields = (await new Response(proc.stdout).text()).split("\0")
+      await proc.exited
+      combined.throwIfAborted()
+      const names = new Set<string>()
+      for (let i = 0; i + 1 < fields.length; i += 2) {
+        const scope = fields[i]
+        const key = fields[i + 1] ?? ""
+        if (scope === "global" || scope === "system") continue
+        // An empty name (`filter..clean`) is a driver too: `filter=` in an attributes file selects it.
+        names.add(key.slice("filter.".length, key.lastIndexOf(".")))
+      }
+      const overrides: string[] = []
+      for (const name of names) {
+        if (name.includes("=")) throw Object.assign(new Error(`git refused: filter driver "${name}" in ${dir}`), { code: "git" })
+        for (const [key, value] of [["clean", "cat"], ["smudge", "cat"], ["process", ""], ["required", "false"]]) {
+          overrides.push("-c", `filter.${name}.${key}=${value}`)
+        }
+      }
+      return overrides
+    },
+    { signal },
+  )
 }
 
 /** Git's stdout, at most `limit` bytes; `truncated` output counts as success, since the kill decided the exit code. */
-async function gitCapped(args: string[], okCodes: number[], limit: number) {
-  const { stdout, stderr, code, truncated } = await spawnCapped(await hardenedGit(args), limit)
+export async function gitCapped(args: string[], okCodes: number[], limit: number, signal?: AbortSignal) {
+  const { stdout, stderr, code, truncated } = await spawnCapped(await hardenedGit(args, signal), limit, signal)
   if (!truncated && !okCodes.includes(code)) throw Object.assign(new Error(stderr.trim() || `git ${args[2] ?? ""} failed`), { code: "git" })
   return { stdout, truncated }
 }
 
-async function git(args: string[], okCodes = [0]) {
-  return (await gitCapped(args, okCodes, GIT_OUTPUT_LIMIT)).stdout
+export async function git(args: string[], okCodes = [0], signal?: AbortSignal) {
+  return (await gitCapped(args, okCodes, GIT_OUTPUT_LIMIT, signal)).stdout
 }
 
 /** `git hash-object -t tree /dev/null`: diff base for a repository with no commits yet. */
@@ -381,6 +631,9 @@ export interface GitFile {
   /** Porcelain v2 XY: index and worktree codes, `.` for unchanged. */
   index: string
   worktree: string
+  /** Derived convenience flags for staging checkboxes (v263, additive). */
+  staged?: boolean
+  unstaged?: boolean
   /** `git diff --numstat HEAD`; absent for untracked files, both absent for binary files. */
   added?: number
   removed?: number
@@ -455,16 +708,34 @@ export function parseNumstat(out: string) {
   return counts
 }
 
-async function repoRoot(abs: string) {
-  return (await git(["-C", abs, "rev-parse", "--show-toplevel"])).trim()
+async function repoRoot(abs: string, signal?: AbortSignal) {
+  return (await git(["-C", abs, "rev-parse", "--show-toplevel"], [0], signal)).trim()
+}
+
+/** Registered worktrees next to the checkout containing `cwd`. */
+export async function siblingWorktrees(cwd: string, signal: AbortSignal): Promise<Map<string, string>> {
+  return gitOperation(async () => {
+    const top = await repoRoot(cwd, signal)
+    const { stdout, truncated } = await gitCapped(["-C", cwd, "worktree", "list", "--porcelain", "-z"], [0], GIT_OUTPUT_LIMIT, signal)
+    const siblings = new Map<string, string>()
+    if (truncated) return siblings
+    for (const record of stdout.split("\0\0")) {
+      const [line, ...fields] = record.split("\0")
+      if (!line?.startsWith("worktree ") || fields.some((field) => field === "bare" || field.startsWith("prunable"))) continue
+      const path = line.slice("worktree ".length)
+      if (path !== top && dirname(path) === dirname(top)) siblings.set(basename(path), path)
+    }
+    return siblings
+  })
 }
 
 /**
  * `dir` spelled under `root`. Git reports a repository's real path, while `root` may reach it through a symlink;
  * `resolveSafe` judges a path as spelled under `root`, so a file in `dir` is named this way before it is checked.
  */
-export function spelledUnder(dir: string, root: string): string {
-  return resolve(root, relative(realpathDeep(resolve(root)), realpathDeep(dir)))
+export async function spelledUnder(dir: string, root: string): Promise<string> {
+  const [realRoot, realDir] = await Promise.all([realpathDeepAsync(resolve(root)), realpathDeepAsync(dir)])
+  return resolve(root, relative(realRoot, realDir))
 }
 
 /**
@@ -473,9 +744,8 @@ export function spelledUnder(dir: string, root: string): string {
  * is the pathspec that keeps every listing inside it, so no name or path outside the workspace is sent.
  * Paths sent to the phone are relative to `root`.
  */
-export async function repoView(abs: string, workspace: string) {
-  const top = await repoRoot(abs)
-  const real = realpathDeep(resolve(workspace))
+export async function repoView(abs: string, workspace: string, signal?: AbortSignal) {
+  const [top, real] = await Promise.all([repoRoot(abs, signal), realpathDeepAsync(resolve(workspace))])
   if (!escapes(real, top)) return { top, root: top, scope: "" }
   if (escapes(top, real)) throw outsideWorkspace()
   return { top, root: resolve(workspace), scope: relative(top, real) }
@@ -495,31 +765,156 @@ function rebaseFiles(files: GitFile[], scope: string): GitFile[] {
   })
 }
 
+/** Wall-clock budget for listing the files inside untracked folders; past it the folders stay one row each. */
+const UNTRACKED_LIST_BUDGET_MS = 3000
+
+/**
+ * Replaces each untracked folder row (`? lib/`, git's default spelling) with a row per file inside it, as
+ * `git status --untracked-files=all` would, but bounded: `git ls-files --others --exclude-standard` (filter-free, so no
+ * extra config read) names at most `limit + 1` files in total, its output is capped so git is stopped there, and it gets
+ * `budgetMs`. A folder it could not list in full stays a folder row, and `truncated` says the list is incomplete.
+ * A nested repository is listed by git as the folder itself, so it stays a folder row. `top`-relative paths in and out.
+ */
+export async function expandUntrackedDirs(top: string, files: GitFile[], limit: number, budgetMs = UNTRACKED_LIST_BUDGET_MS) {
+  const dirs = files.filter((file) => file.status === "?" && file.path.endsWith("/")).map((file) => file.path)
+  if (dirs.length === 0) return { files, truncated: false }
+  // Enough bytes for `limit + 1` paths of any length git allows: the record past the limit proves there are more.
+  const cap = (limit + 1) * 4097
+  let listed: string[]
+  let cut: boolean
+  try {
+    const signal = AbortSignal.timeout(budgetMs)
+    const { stdout, truncated } = await gitCapped(["-C", top, "ls-files", "--others", "--exclude-standard", "-z", "--", ...dirs], [0], cap, signal)
+    const records = stdout.split("\0")
+    // The last record is either empty (output ended on its NUL) or cut short by the cap.
+    records.pop()
+    listed = records
+    cut = truncated
+  } catch (error) {
+    if ((error as Error)?.name !== "TimeoutError" && (error as Error)?.name !== "AbortError") throw error
+    return { files, truncated: true }
+  }
+  const inside = new Map<string, GitFile[]>(dirs.map((dir) => [dir, []]))
+  for (const path of listed) {
+    let slash = path.indexOf("/")
+    while (slash !== -1) {
+      const candidate = path.slice(0, slash + 1)
+      const bucket = inside.get(candidate)
+      if (bucket) {
+        bucket.push({ path, status: "?", index: "?", worktree: "?" })
+        break
+      }
+      slash = path.indexOf("/", slash + 1)
+    }
+  }
+  // A cut listing still holds more than `limit` files (see `cap`), so whatever it left out is past the limit anyway.
+  const out = files.flatMap((file) => {
+    const rows = file.status === "?" ? inside.get(file.path) : undefined
+    return rows && rows.length > 0 ? rows : [file]
+  })
+  return { files: out, truncated: cut || out.length > limit }
+}
+
 async function diffBase(abs: string) {
   const head = await git(["-C", abs, "rev-parse", "--verify", "--quiet", "HEAD"], [0, 1])
   return head.trim() ? "HEAD" : EMPTY_TREE
 }
 
+function formatPorcelainV1(parsed: ReturnType<typeof parseStatusV2>): string {
+  const lines: string[] = []
+  if (parsed.branch === null) {
+    lines.push("## HEAD (no branch)")
+  } else {
+    let head = parsed.oid === null ? `## No commits yet on ${parsed.branch}` : `## ${parsed.branch}`
+    if (parsed.upstream) {
+      head += `...${parsed.upstream}`
+      if (parsed.ahead > 0 || parsed.behind > 0) {
+        const parts: string[] = []
+        if (parsed.ahead > 0) parts.push(`ahead ${parsed.ahead}`)
+        if (parsed.behind > 0) parts.push(`behind ${parsed.behind}`)
+        head += ` [${parts.join(", ")}]`
+      }
+    }
+    lines.push(head)
+  }
+  for (const file of parsed.files) {
+    if (file.status === "?") {
+      lines.push(`?? ${file.path}`)
+      continue
+    }
+    const xy = `${file.index === "." ? " " : file.index}${file.worktree === "." ? " " : file.worktree}`
+    if (file.origPath !== undefined && (file.status === "R" || file.status === "C")) {
+      lines.push(`${xy} ${file.origPath} -> ${file.path}`)
+    } else {
+      lines.push(`${xy} ${file.path}`)
+    }
+  }
+  return `${lines.join("\n")}\n`
+}
+
 /**
- * `text` is the original `git status --porcelain -b` output; the structured fields (`root`, `branch`, `upstream`,
- * `ahead` / `behind`, `files[]` with per-file counts against HEAD) are additive. Everything is limited to the
- * workspace (`repoView`); `text` keeps git's repository-relative spelling.
+ * `text` is the original `git status --porcelain -b` output (synthesized from the single `--porcelain=v2` scan);
+ * the structured fields (`root`, `branch`, `upstream`, `ahead` / `behind`, `files[]` with per-file counts against HEAD)
+ * are additive. Everything is limited to the workspace (`repoView`); `text` keeps git's repository-relative spelling.
  */
+async function detectDefaultBranch(top: string): Promise<string | null> {
+  const sym = (await git(["-C", top, "symbolic-ref", "--short", "--quiet", "refs/remotes/origin/HEAD"], [0, 1])).trim()
+  if (sym.startsWith("origin/")) return sym.slice("origin/".length)
+  for (const name of ["main", "master"]) {
+    const exists = (await git(["-C", top, "rev-parse", "--verify", "--quiet", `refs/heads/${name}`], [0, 1])).trim()
+    if (exists) return name
+  }
+  return null
+}
+
 async function gitStatusOnce(cwd: string, root = WORKSPACE_ROOT) {
-  const abs = resolveSafe(cwd, root)
+  const abs = await resolveSafeAsync(cwd, root)
   const view = await repoView(abs, root)
   const scope = view.scope ? ["--", view.scope] : []
-  const [text, v2, base] = await Promise.all([
-    git(["-C", view.top, "status", "--porcelain", "-b", ...scope]),
+  const [v2, base, defaultBranch] = await Promise.all([
     git(["-C", view.top, "status", "--porcelain=v2", "--branch", "-z", ...scope]),
     diffBase(abs),
+    detectDefaultBranch(view.top),
   ])
   const parsed = parseStatusV2(v2)
-  const all = rebaseFiles(parsed.files, view.scope)
+  const text = formatPorcelainV1(parsed)
+  const expanded = await expandUntrackedDirs(view.top, parsed.files, GIT_FILE_LIMIT)
+  const all = rebaseFiles(expanded.files, view.scope)
   // `--relative` from `root`: paths relative to it, nothing outside it.
   const counts = parseNumstat(await git(["-C", view.root, "diff", "--numstat", "-z", "--no-renames", "--relative", base]))
-  const files = all.slice(0, GIT_FILE_LIMIT).map((file) => ({ ...file, ...(counts.get(file.path) ?? {}) }))
-  return { cwd: abs, text, root: view.root, ...parsed, files, filesTruncated: all.length > GIT_FILE_LIMIT }
+  const files = all.slice(0, GIT_FILE_LIMIT).map((file) => ({
+    ...file,
+    staged: file.index !== "." && file.index !== "?" && file.index !== "!",
+    unstaged: file.worktree !== ".",
+    ...(counts.get(file.path) ?? {}),
+  }))
+  let stagedCount = 0
+  let unstagedCount = 0
+  let untrackedCount = 0
+  let conflictedCount = 0
+  for (const file of all) {
+    if (file.status === "U") conflictedCount += 1
+    else if (file.status === "?") untrackedCount += 1
+    else {
+      if (file.index !== "." && file.index !== "!") stagedCount += 1
+      if (file.worktree !== ".") unstagedCount += 1
+    }
+  }
+  const isDefaultBranch = parsed.branch !== null && (parsed.branch === defaultBranch || parsed.branch === "main" || parsed.branch === "master")
+  return {
+    cwd: abs,
+    text,
+    root: view.root,
+    ...parsed,
+    files,
+    filesTruncated: expanded.truncated || all.length > GIT_FILE_LIMIT,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+    conflictedCount,
+    defaultBranch,
+    isDefaultBranch,
+  }
 }
 export const gitStatus = asGitOperation(gitStatusOnce)
 
@@ -530,22 +925,31 @@ export const gitStatus = asGitOperation(gitStatusOnce)
  * still name a changed `.gitignore`, since that is the repository's own change, but its content is not sent. A
  * directory is refused too, because its diff would carry the dot files inside it.
  */
+const GIT_DIFF_TIMEOUT_MS = 15_000
+
 async function gitDiffOnce(cwd: string, path?: string, root = WORKSPACE_ROOT) {
-  const abs = resolveSafe(cwd, root)
+  const abs = await resolveSafeAsync(cwd, root)
   const view = await repoView(abs, root)
+  const signal = AbortSignal.timeout(GIT_DIFF_TIMEOUT_MS)
   if (!path) {
-    const { stdout, truncated } = await gitCapped(["-C", view.root, "diff", "--stat", "--relative"], [0], GIT_PATCH_LIMIT)
+    const { stdout, truncated } = await gitCapped(["-C", view.root, "diff", "--stat", "--relative"], [0], GIT_PATCH_LIMIT, signal)
     return { cwd: abs, text: stdout || "(clean)", truncated }
   }
-  const base = spelledUnder(view.root, root)
-  const target = resolveSafe(resolve(base, path), root)
-  if ((await stat(target).catch(() => null))?.isDirectory()) throw Object.assign(new Error("is a directory"), { code: "invalid" })
+  const base = await spelledUnder(view.root, root)
+  const target = await resolveSafeAsync(resolve(base, path), root)
+  const linkInfo = await lstat(target).catch(() => null)
+  if (linkInfo && !linkInfo.isFile() && !linkInfo.isSymbolicLink()) {
+    throw Object.assign(new Error("not a regular file"), { code: "invalid" })
+  }
+  const info = await stat(target).catch(() => null)
+  if (info?.isDirectory()) throw Object.assign(new Error("is a directory"), { code: "invalid" })
+  if (info && !info.isFile()) throw Object.assign(new Error("not a regular file"), { code: "invalid" })
   const rel = relative(base, target)
-  const untracked = (await git(["-C", view.root, "status", "--porcelain=v1", "-z", "--", rel])).startsWith("?? ")
+  const untracked = (await git(["-C", view.root, "status", "--porcelain=v1", "-z", "--", rel], [0], signal)).startsWith("?? ")
   // Read only up to the limit: git is stopped there instead of producing a huge patch nobody reads.
   const { stdout: text, truncated } = untracked
-    ? await gitCapped(["-C", view.root, "diff", "--no-index", "--", "/dev/null", rel], [0, 1], GIT_PATCH_LIMIT)
-    : await gitCapped(["-C", view.root, "diff", "--relative", "--no-renames", await diffBase(abs), "--", rel], [0], GIT_PATCH_LIMIT)
+    ? await gitCapped(["-C", view.root, "diff", "--no-index", "--", "/dev/null", rel], [0, 1], GIT_PATCH_LIMIT, signal)
+    : await gitCapped(["-C", view.root, "diff", "--relative", "--no-renames", await diffBase(abs), "--", rel], [0], GIT_PATCH_LIMIT, signal)
   const binary = /^Binary files .* differ$/m.test(text) && !text.includes("\n@@")
   return { cwd: abs, path: rel, root: view.root, text, patch: text, truncated, binary, untracked }
 }
@@ -571,7 +975,7 @@ export async function searchFiles(
   now: () => number = Date.now,
 ) {
   const needle = query.trim().toLowerCase()
-  const start = resolveSafe(root, workspace)
+  const start = await resolveSafeAsync(root, workspace)
   if (!needle) return { query: needle, path: start, entries: [] as SearchEntry[], truncated: false }
   const entries: SearchEntry[] = []
   const deadline = now() + budgetMs

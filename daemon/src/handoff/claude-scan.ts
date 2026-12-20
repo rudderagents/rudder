@@ -7,6 +7,7 @@ import { isObject, isString, obj, str, type Json } from "../adapter/json"
 import { previewText } from "../store"
 import { isSlashCommand, readableCommand } from "../session-title"
 import { userText } from "./claude-transcript"
+import { sanitizeHandoffTitle, stripHandoffContextTags } from "./title"
 
 export type ScannedTranscript = {
   nativeId: string
@@ -89,14 +90,28 @@ export async function inspectTranscript(path: string): Promise<ScannedTranscript
   const tailStart = Math.max(0, info.size - TAIL_BYTES)
   const tail = tailStart === 0 ? head : records(await readSlice(path, tailStart, info.size - tailStart), true)
   const first = head.find((record) => isTurn(record) && record.isSidechain !== true)
-  const prompts = head.filter((record) => isTurn(record) && record.isSidechain !== true && isPrompt(record)).map((record) => userText(textOf(record))).filter((text) => text !== "")
+  const prompts = head
+    .filter((record) => isTurn(record) && record.isSidechain !== true && isPrompt(record))
+    .map((record) => userText(textOf(record)))
+    .filter((text) => sanitizeHandoffTitle(text) !== "")
+  const tailPromptRecord = [...tail]
+    .reverse()
+    .find((record) => record.type === "last-prompt" && sanitizeHandoffTitle(userText(str(record.lastPrompt))) !== "")
+  const tailTurnPrompt = tail
+    .filter((record) => isTurn(record) && record.isSidechain !== true && isPrompt(record))
+    .map((record) => userText(textOf(record)))
+    .find((text) => sanitizeHandoffTitle(text) !== "")
   // 11-19: a session opened with a slash command is named by its first ordinary prompt, else by the command read.
-  const prompt = prompts.find((text) => !isSlashCommand(text)) ?? (prompts[0] !== undefined ? readableCommand(prompts[0]) : undefined)
+  const prompt = prompts.find((text) => !isSlashCommand(text))
+    ?? (prompts[0] !== undefined ? readableCommand(prompts[0]) : undefined)
+    ?? (tailPromptRecord ? userText(str(tailPromptRecord.lastPrompt)) : undefined)
+    ?? tailTurnPrompt
   const titled = [...tail].reverse().find((record) => record.type === "ai-title" && str(record.aiTitle))
     ?? [...head].reverse().find((record) => record.type === "ai-title" && str(record.aiTitle))
   const lastText = [...tail]
     .reverse()
-    .find((record) => isTurn(record) && record.isSidechain !== true && (record.type === "assistant" || isPrompt(record)) && userText(textOf(record)))
+    .find((record) => isTurn(record) && record.isSidechain !== true && (record.type === "assistant" || isPrompt(record)) && stripHandoffContextTags(userText(textOf(record))) !== "")
+  const lastPreview = lastText ? previewText(stripHandoffContextTags(userText(textOf(lastText)))) : ""
   const nativeId = basename(path, ".jsonl")
   const base: ScannedTranscript = {
     nativeId,
@@ -104,8 +119,8 @@ export async function inspectTranscript(path: string): Promise<ScannedTranscript
     mtime: info.mtimeMs,
     size: info.size,
     cwd: first ? str(first.cwd) : "",
-    title: str(titled?.aiTitle) || previewText(prompt ?? "") || nativeId.slice(0, 8),
-    ...(lastText ? { preview: previewText(userText(textOf(lastText))) } : {}),
+    title: str(titled?.aiTitle) || sanitizeHandoffTitle(prompt ?? "") || nativeId.slice(0, 8),
+    ...(lastPreview ? { preview: lastPreview } : {}),
     version: first ? str(first.version) : str(head.find((record) => str(record.version))?.version),
     entrypoint: first ? str(first.entrypoint) : "",
     importable: true,
@@ -120,18 +135,21 @@ export async function inspectTranscript(path: string): Promise<ScannedTranscript
   return base
 }
 
+const SAFE_NATIVE_ID = /^[A-Za-z0-9._-]+$/
+
 // `<projects>/<any project folder>/<nativeId>.jsonl`, or null.
 export function findTranscript(projectsDir: string, nativeId: string): string | null {
+  if (!SAFE_NATIVE_ID.test(nativeId) || nativeId.includes("..")) return null
   let dirs: string[]
   try {
-    dirs = readdirSync(projectsDir)
+    dirs = readdirSync(projectsDir) // hotpath-lint: allow(no-sync-fs-hotpath) test-only sync helper; production uses async counterpart
   } catch {
     return null
   }
   for (const dir of dirs) {
     const path = join(projectsDir, dir, `${nativeId}.jsonl`)
     try {
-      if (statSync(path).isFile()) return path
+      if (statSync(path).isFile()) return path // hotpath-lint: allow(no-sync-fs-hotpath) test-only sync helper; production uses async counterpart
     } catch {
       // Not in this project folder.
     }
@@ -146,6 +164,83 @@ export function findTranscript(projectsDir: string, nativeId: string): string | 
  * shows within this long (a live one at once: `include`).
  */
 export const SCAN_FOLDER_REFRESH_MS = 10 * 60_000
+
+const TRANSCRIPT_CACHE_NEGATIVE_TTL_MS = 3_000
+const TRANSCRIPT_CACHE_MAX = 512
+const MAX_SCAN_CACHE = 2_048
+const transcriptPathCache = new Map<string, { path: string | null; at: number }>()
+
+function setTranscriptPathCache(key: string, value: { path: string | null; at: number }) {
+  if (transcriptPathCache.has(key)) transcriptPathCache.delete(key)
+  transcriptPathCache.set(key, value)
+  if (transcriptPathCache.size > TRANSCRIPT_CACHE_MAX) {
+    const oldest = transcriptPathCache.keys().next().value
+    if (oldest !== undefined) transcriptPathCache.delete(oldest)
+  }
+}
+
+export function invalidateTranscriptPathCache(projectsDir: string, nativeId?: string): void {
+  if (nativeId) {
+    transcriptPathCache.delete(`${projectsDir}\0${nativeId}`)
+    return
+  }
+  const prefix = `${projectsDir}\0`
+  for (const key of transcriptPathCache.keys()) if (key.startsWith(prefix)) transcriptPathCache.delete(key)
+}
+
+/**
+ * Async equivalent of `findTranscript`: verifies positive cache entries with a single `stat`, caches missing
+ * lookups briefly so repeated background ticks skip scanning every project subfolder, and never blocks the loop.
+ */
+export async function findTranscriptAsync(
+  projectsDir: string,
+  nativeId: string,
+  options: { fresh?: boolean } = {},
+): Promise<string | null> {
+  if (!SAFE_NATIVE_ID.test(nativeId) || nativeId.includes("..")) return null
+  const cacheKey = `${projectsDir}\0${nativeId}`
+  const cached = transcriptPathCache.get(cacheKey)
+  if (cached) {
+    if (cached.path) {
+      try {
+        if ((await stat(cached.path)).isFile()) return cached.path
+      } catch {
+        // File removed or moved; fall through to re-scan.
+      }
+      transcriptPathCache.delete(cacheKey)
+    } else if (!options.fresh && Date.now() - cached.at < TRANSCRIPT_CACHE_NEGATIVE_TTL_MS) {
+      return null
+    }
+  }
+  let dirs: string[]
+  try {
+    dirs = await readdir(projectsDir)
+  } catch {
+    setTranscriptPathCache(cacheKey, { path: null, at: Date.now() })
+    return null
+  }
+  const CONCURRENCY = 16
+  for (let i = 0; i < dirs.length; i += CONCURRENCY) {
+    const batch = dirs.slice(i, i + CONCURRENCY)
+    const hit = await Promise.all(
+      batch.map(async (dir) => {
+        const candidate = join(projectsDir, dir, `${nativeId}.jsonl`)
+        try {
+          return (await stat(candidate)).isFile() ? candidate : null
+        } catch {
+          return null
+        }
+      }),
+    )
+    const found = hit.find((entry) => entry !== null)
+    if (found) {
+      setTranscriptPathCache(cacheKey, { path: found, at: Date.now() })
+      return found
+    }
+  }
+  setTranscriptPathCache(cacheKey, { path: null, at: Date.now() })
+  return null
+}
 
 /** Recent terminal transcripts, newest first; results are cached by path, size and mtime. */
 export class TranscriptScanner {
@@ -177,7 +272,12 @@ export class TranscriptScanner {
     const pending = this.inflight.get(path)
     if (pending) return pending
     const reading = this.read(path).then((fresh) => {
+      if (this.cache.has(path)) this.cache.delete(path)
       this.cache.set(path, fresh)
+      if (this.cache.size > MAX_SCAN_CACHE) {
+        const oldest = this.cache.keys().next().value
+        if (oldest !== undefined) this.cache.delete(oldest)
+      }
       return fresh
     })
     this.inflight.set(path, reading)
@@ -200,7 +300,12 @@ export class TranscriptScanner {
       return []
     }
     const listed = new Set(dirs)
-    for (const dir of this.folders.keys()) if (!listed.has(dir)) this.folders.delete(dir)
+    for (const dir of this.folders.keys()) {
+      if (listed.has(dir)) continue
+      const prefix = `${join(this.projectsDir, dir)}/`
+      for (const path of this.cache.keys()) if (path.startsWith(prefix)) this.cache.delete(path)
+      this.folders.delete(dir)
+    }
     for (const dir of dirs) {
       const folder = join(this.projectsDir, dir)
       let mtime: number
@@ -215,10 +320,18 @@ export class TranscriptScanner {
         try {
           names = await readdir(folder)
         } catch {
+          const prefix = `${folder}/`
+          for (const path of this.cache.keys()) if (path.startsWith(prefix)) this.cache.delete(path)
           this.folders.delete(dir)
           continue
         }
-        known = { mtime, at: now, files: new Map(names.filter((name) => SESSION_FILE.test(name)).map((name) => [name, Number.NaN])) }
+        const nextFiles = new Map(names.filter((name) => SESSION_FILE.test(name)).map((name) => [name, Number.NaN]))
+        if (known) {
+          for (const prevName of known.files.keys()) {
+            if (!nextFiles.has(prevName)) this.cache.delete(join(folder, prevName))
+          }
+        }
+        known = { mtime, at: now, files: nextFiles }
         this.folders.set(dir, known)
       }
       for (const [name, seen] of known.files) {
@@ -233,6 +346,7 @@ export class TranscriptScanner {
         } catch {
           // Removed while listing.
           known.files.delete(name)
+          this.cache.delete(path)
         }
       }
     }

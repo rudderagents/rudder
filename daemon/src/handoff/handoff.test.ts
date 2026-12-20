@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { readFileSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import { FAKE_SPEC } from "../adapter/fake"
+import type { AgentAdapter } from "../adapter/types"
 import type { Frame } from "../protocol"
-import { readRegistry } from "./claude-registry"
+import type { HandoffHost } from "./index"
+import { readRegistry, systemProbe } from "./claude-registry"
 import { harness, linearChain, TranscriptWriter, waitFor } from "./test-kit"
 
 type Kit = ReturnType<typeof harness>
@@ -18,7 +22,7 @@ afterEach(async () => {
 })
 
 type Entry = { ref: string; title: string; live: { status: string } | null; sessionId?: string; importable: boolean; cwd: string }
-type Pub = { id: string; holder?: { kind: string; status?: string; pendingTakeover?: boolean; takeoverFailed?: boolean; conflict?: boolean; via?: string }; origin?: string; importedEarlier?: number; permissionMode: string }
+type Pub = { id: string; holder?: { kind: string; status?: string; pendingTakeover?: boolean; takeoverFailed?: boolean; conflict?: boolean; via?: string; backgroundAgents?: number }; origin?: string; importedEarlier?: number; permissionMode: string }
 
 /** A terminal session with `turns` turns already in its transcript; still running unless `exited`. */
 function terminalSession(k: Kit, turns = 2, options: { exited?: boolean; status?: string } = {}) {
@@ -63,8 +67,29 @@ describe("registry and holder (step 3)", () => {
       },
     })
     const { term } = terminalSession(k)
+    // The tick start() kicked may still be running and is shared; the second one sees the new file.
+    await k.handoff.tick()
     await k.handoff.tick()
     expect(prefetched.at(-1)).toEqual([term.pid])
+  })
+
+  test("start runs the first probe at once instead of waiting a poll interval", async () => {
+    const prefetched: number[][] = []
+    const k = kit({
+      probe: {
+        alive: (pid) => k.procs.get(pid)?.alive === true,
+        startTime: (pid) => k.procs.get(pid)?.start ?? null,
+        prefetch: async (pids) => void prefetched.push([...pids]),
+      },
+    })
+    terminalSession(k)
+    k.handoff.start()
+    try {
+      await waitFor(() => prefetched.length >= 1, 1000)
+      expect(prefetched.length).toBeGreaterThanOrEqual(1)
+    } finally {
+      await k.handoff.stop()
+    }
   })
 
   // Audit 2026-11-10 (P3): the 2 s poll read every registry file and the whole session table each time.
@@ -105,6 +130,7 @@ describe("registry and holder (step 3)", () => {
     // An SDK session of the same id (say claude-mem) is not a terminal.
     term.exit()
     const sdk = k.terminal(nativeId, { entrypoint: "sdk-ts" })
+    await k.handoff.tick()
     const free = await k.call("message.send", { sessionId: session.id, text: "now it goes" })
     expect(free.type).toBe("result")
     sdk.exit()
@@ -127,7 +153,7 @@ describe("a terminal opening the session between the send and the agent's start"
     expect((await k.call("message.send", { sessionId: session.id, text: "from the phone" })).type).toBe("result")
     await waitFor(() => k.store.listMessages(session.id).some((row) => row.kind === "error"))
     const error = k.store.listMessages(session.id).find((row) => row.kind === "error")!
-    expect(JSON.parse(error.payload!).copy).toEqual({ code: "terminal_took_over", text: "这个会话刚在电脑终端里打开，这一轮没有开始" })
+    expect(JSON.parse(error.payload!).copy).toEqual({ code: "terminal_took_over", text: "会话已在电脑终端中打开，本轮未启动。" })
     expect(k.daemonProcs.size).toBe(0)
   })
 })
@@ -152,6 +178,33 @@ describe("list and import (step 4)", () => {
     expect(again.entries.find((entry) => entry.sessionId === session.id)).toBeDefined()
     expect(k.store.findByNative("claude", exited.nativeId)?.id).toBe(session.id)
     void running
+  })
+
+  test.each([
+    { inheritSettings: true, model: "claude-sonnet-4-6", permission_mode: "acceptEdits" },
+    { inheritSettings: undefined, model: "", permission_mode: "ask" },
+  ])("Claude inherits settings only when requested (%o)", async ({ inheritSettings, model, permission_mode }) => {
+    const k = kit()
+    const nativeId = crypto.randomUUID()
+    const term = k.terminal(nativeId)
+    term.writer.turn("prompt", "reply")
+    const file = k.transcriptPath(nativeId)
+    const text = await Bun.file(file).text()
+    await Bun.write(file, text.split("\n").filter(Boolean).map((line) => {
+      const entry = JSON.parse(line)
+      if (entry.type === "user") entry.permissionMode = "acceptEdits"
+      if (entry.type === "assistant") entry.message.model = "claude-sonnet-4-6"
+      return JSON.stringify(entry)
+    }).join("\n") + "\n")
+    term.exit()
+
+    const { entries } = await k.ok<{ entries: Entry[] }>("handoff.list")
+    const { session } = await k.ok<{ session: Pub }>("handoff.import", { ref: entries[0]!.ref, inheritSettings })
+    expect(k.store.getSession(session.id)).toMatchObject({ model, permission_mode })
+    k.store.patchSession(session.id, { model: "phone-choice", permissionMode: "ask" })
+    const { session: reopened } = await k.ok<{ session: Pub }>("handoff.import", { ref: entries[0]!.ref, inheritSettings })
+    expect(reopened.id).toBe(session.id)
+    expect(k.store.getSession(session.id)).toMatchObject({ model: "phone-choice", permission_mode: "ask" })
   })
 
   test("a session in a hidden folder is listed and imported as view-only; takeover is refused (v57 C)", async () => {
@@ -269,7 +322,169 @@ describe("list and import (step 4)", () => {
   })
 })
 
+describe("pictures a terminal reply names", () => {
+  const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
+  type Row = { id: string; kind: string; role: string; text: string; payload: string | null }
+  const rows = (k: Kit, sessionId: string) =>
+    k.store.db.query<Row, [string]>("SELECT id, kind, role, text, payload FROM messages WHERE session_id = ? ORDER BY seq").all(sessionId)
+
+  test("a followed reply naming a picture outside the session folder gets its image row right after it", async () => {
+    const k = kit()
+    const { nativeId, term } = terminalSession(k, 1)
+    const session = await importOne(k, nativeId)
+    const outside = join(k.root, "elsewhere")
+    mkdirSync(outside, { recursive: true })
+    const picture = join(outside, "compare.png")
+    writeFileSync(picture, PNG)
+    term.writer.turn("show me", `Rendered: ${picture}`)
+    term.writer.turn("thanks", "done")
+    await k.handoff.follow(session.id)
+    const all = rows(k, session.id)
+    const reply = all.findIndex((row) => row.text === `Rendered: ${picture}`)
+    expect(reply).toBeGreaterThan(-1)
+    const image = all[reply + 1]!
+    expect(image.kind).toBe("image")
+    const payload = JSON.parse(image.payload!) as { imported: boolean; fileName: string; mediaType: string; mentions: { messageId: string }[] }
+    expect(payload).toMatchObject({ imported: true, fileName: "compare.png", mediaType: "image/png" })
+    expect(payload.mentions[0]!.messageId).toBe(all[reply]!.id)
+    if (process.platform === "darwin") expect((payload as { preview?: string }).preview).toBeString()
+    expect(all[reply + 2]!.text).toBe("thanks")
+    expect(k.store.pendingAgentImages()).toEqual([])
+    // Following again adds nothing twice.
+    await k.handoff.follow(session.id)
+    expect(rows(k, session.id).filter((row) => row.kind === "image")).toHaveLength(1)
+  })
+
+  test("two first imports keep both copies alive until only the winning session commits", async () => {
+    const k = kit()
+    const nativeId = crypto.randomUUID()
+    k.terminal(nativeId).writer.turn("draw it", "See shot.png")
+    writeFileSync(join(k.cwd, "shot.png"), PNG)
+    const { entries } = await k.ok<{ entries: Entry[] }>("handoff.list")
+    const ref = entries[0]!.ref
+    const host = (k.handoff as unknown as { host: Pick<HandoffHost, "replyImages"> }).host
+    const copy = host.replyImages.bind(host)
+    const copied: string[] = []
+    const gate = Promise.withResolvers<void>()
+    spyOn(host, "replyImages").mockImplementation(async (...args) => {
+      const images = await copy(...args)
+      copied.push(args[0])
+      if (copied.length === 2) {
+        try {
+          await k.service.pruneAgentImages(0)
+          expect(k.store.pendingAgentImages()).toHaveLength(2)
+        } finally {
+          gate.resolve()
+        }
+      } else await gate.promise
+      return images
+    })
+    const [first, other] = await Promise.all([k.ok<{ session: Pub }>("handoff.import", { ref }), k.ok<{ session: Pub }>("handoff.import", { ref })])
+    expect(other.session.id).toBe(first.session.id)
+    for (const id of copied) {
+      expect(readdirSync(join(k.cwd, ".rudder", "attachments", id))).toHaveLength(id === first.session.id ? 1 : 0)
+    }
+    expect(k.store.pendingAgentImages()).toEqual([])
+  })
+
+  test("a follow transaction that rolls back after settling removes its picture copy before retry", async () => {
+    const k = kit()
+    const { nativeId, term } = terminalSession(k, 1)
+    const session = await importOne(k, nativeId)
+    writeFileSync(join(k.cwd, "shot.png"), PNG)
+    term.writer.turn("draw it", "See shot.png")
+    spyOn(k.store, "setImportCursor").mockImplementationOnce(() => { throw new Error("cursor commit interrupted") })
+    await expect(k.handoff.follow(session.id)).rejects.toThrow("cursor commit interrupted")
+    const folder = join(k.cwd, ".rudder", "attachments", session.id)
+    expect(readdirSync(folder)).toEqual([])
+    expect(k.store.pendingAgentImages()).toEqual([])
+    expect(rows(k, session.id).some(row => row.kind === "image")).toBe(false)
+    await k.handoff.follow(session.id)
+    expect(readdirSync(folder)).toHaveLength(1)
+    expect(rows(k, session.id).filter(row => row.kind === "image")).toHaveLength(1)
+  })
+
+  test("importing a terminal session brings the pictures its recent replies name", async () => {
+    const k = kit()
+    const picture = join(k.cwd, "shot.png")
+    writeFileSync(picture, PNG)
+    const nativeId = crypto.randomUUID()
+    const term = k.terminal(nativeId)
+    term.writer.title("Screens")
+    term.writer.turn("draw it", "See shot.png")
+    term.writer.turn("missing", "Gone: /nowhere/lost.png")
+    const session = await importOne(k, nativeId)
+    const all = rows(k, session.id)
+    const reply = all.findIndex((row) => row.text === "See shot.png")
+    expect(all[reply + 1]!.kind).toBe("image")
+    expect(all.filter((row) => row.kind === "image")).toHaveLength(1)
+    expect(k.store.pendingAgentImages()).toEqual([])
+  })
+})
+
 describe("follow (step 5)", () => {
+  async function pendingNativeRewind(k: Kit) {
+    const { nativeId } = terminalSession(k, 2, { exited: true })
+    const session = await importOne(k, nativeId)
+    const retained = k.store.listMessages(session.id).find((row) => row.text === "reply 0")!
+    const updated = k.store.rewindSession(session.id, retained.seq)!
+    expect(k.store.bindRewoundNative(session.id, updated.generation!, nativeId, retained.id)).toBe(true)
+    expect(k.store.getSession(session.id)?.native_resume_at).toBe(retained.id)
+    return { nativeId, id: session.id, cut: retained.id }
+  }
+
+  test("an independent Claude terminal holds the session without refilling a pending native rewind", async () => {
+    const k = kit()
+    const { nativeId, id, cut } = await pendingNativeRewind(k)
+    const terminal = k.terminal(nativeId)
+    try {
+      await k.handoff.tick()
+      expect(k.handoff.heldElsewhere(id)).toBe(true)
+      expect(k.store.listMessages(id).map((row) => row.text)).not.toContain("reply 1")
+      expect(k.store.getSession(id)).toMatchObject({ native_id: nativeId, native_resume_at: cut, import_cursor: null })
+    } finally {
+      terminal.exit()
+    }
+    await k.handoff.tick()
+    expect(k.handoff.heldElsewhere(id)).toBe(false)
+    expect(k.store.listMessages(id).map((row) => row.text)).not.toContain("reply 1")
+    expect(k.store.getSession(id)?.native_resume_at).toBe(cut)
+
+    const path = terminal.writer.path
+    const offset = statSync(path).size
+    k.store.clearNativeResumeAt(id, nativeId, { cut, cursor: { path, offset } })
+    expect(k.store.getSession(id)).toMatchObject({ native_resume_at: null, import_cursor: JSON.stringify({ path, offset }) })
+    const continued = k.terminal(nativeId)
+    try {
+      continued.writer.turn("new prompt", "new independent reply")
+      await k.handoff.tick()
+      const texts = k.store.listMessages(id).map((row) => row.text)
+      expect(texts).toContain("new independent reply")
+      expect(texts).not.toContain("reply 1")
+    } finally {
+      continued.exit()
+    }
+  })
+
+  test("a managed attach follows only the bytes it appends after a pending native rewind", async () => {
+    const k = kit()
+    const { nativeId, id, cut } = await pendingNativeRewind(k)
+    const granted = await k.handoff.attach({ target: id.slice(0, 4) })
+    expect(granted.state).toBe("ready")
+    expect(granted.argv).toContain("--resume-session-at")
+    expect(granted.argv).toContain(cut)
+    const terminal = k.terminal(nativeId)
+    try {
+      terminal.writer.turn("continued in managed terminal", "new terminal reply")
+      expect(await k.handoff.follow(id)).toBe(2)
+      expect(k.store.listMessages(id).map((row) => row.text)).toContain("new terminal reply")
+      expect(k.store.listMessages(id).map((row) => row.text)).not.toContain("reply 1")
+    } finally {
+      terminal.exit()
+      await k.handoff.attachDone({ sessionId: id, leaseId: granted.leaseId })
+    }
+  })
+
   // Product decision (2026-11-19): a terminal turn moves the home list at its start and end, not with each row.
   test("a terminal turn moves activeAt when it starts and ends, not while it streams", async () => {
     const k = kit()
@@ -368,6 +583,20 @@ describe("follow (step 5)", () => {
     })
     await k.handoff.follow(session.id)
   }, 2000)
+
+  test("an oversized record is skipped and the next complete record is imported", async () => {
+    const k = kit()
+    const { nativeId, term } = terminalSession(k, 1)
+    const session = await importOne(k, nativeId)
+    appendFileSync(term.writer.path, "x".repeat(9 * 1024 * 1024))
+    await k.handoff.follow(session.id)
+    expect(JSON.parse(k.store.getSession(session.id)!.import_cursor!)).toMatchObject({ skippingOversize: true })
+    appendFileSync(term.writer.path, "\n")
+    term.writer.turn("after oversize", "still here")
+    await k.handoff.follow(session.id)
+    expect(k.store.listMessages(session.id).map((row) => row.text)).toContain("still here")
+    expect(JSON.parse(k.store.getSession(session.id)!.import_cursor!)).toMatchObject({ offset: statSync(term.writer.path).size })
+  })
 
   test("a single line longer than a chunk does not stall the cursor", async () => {
     const k = kit({ followChunkBytes: 1024 })
@@ -475,6 +704,21 @@ function holdTranscript(k: Kit) {
 }
 
 describe("importEarlier (A5)", () => {
+  test("an earlier page from the old native binding cannot repopulate a cleared session", async () => {
+    const k = kit()
+    const { nativeId } = terminalSession(k, 230, { exited: true })
+    const session = await importOne(k, nativeId)
+    const { release, started } = holdTranscript(k)
+    const page = k.ok<{ session: Pub }>("handoff.importEarlier", { id: session.id })
+    await started
+    expect(errorCode(await k.call("session.clear", { id: session.id }))).toBe("busy")
+    k.store.clearMessages(session.id)
+    release()
+    await page
+    expect(k.store.getSession(session.id)).toMatchObject({ generation: 1, import_cursor: null, native_id: null })
+    expect(k.store.listMessages(session.id)).toEqual([])
+  })
+
   test("importEarlier keeps a cursor a follow advanced meanwhile", async () => {
     const k = kit()
     const { nativeId, term } = terminalSession(k, 230)
@@ -555,6 +799,46 @@ describe("takeover and release (step 6)", () => {
     expect(k.handoff.holder(k.store.getSession(session.id)!).kind).toBe("none")
   })
 
+  test("idle terminal with a background subagent: the holder counts it, afterTurn waits for it and the turn that reads it", async () => {
+    const k = kit()
+    const { nativeId, term } = terminalSession(k, 1)
+    const agent = term.writer.backgroundAgent("Review the branch")
+    term.writer.turnEnd(1)
+    const session = await importOne(k, nativeId)
+    await k.handoff.tick()
+    expect(k.handoff.holder(k.store.getSession(session.id)!).backgroundAgents).toBe(1)
+    const waiting = await k.ok<{ session: Pub }>("handoff.takeover", { id: session.id, when: "afterTurn" })
+    expect(waiting.session.holder?.pendingTakeover).toBe(true)
+    expect(waiting.session.holder?.backgroundAgents).toBe(1)
+    await k.handoff.tick()
+    expect(k.kills).toHaveLength(0)
+    // The result is in the transcript but the turn reading it has not ended: still not now.
+    term.writer.notify(agent)
+    await Bun.sleep(5)
+    await k.handoff.tick()
+    expect(k.kills).toHaveLength(0)
+    expect(k.handoff.holder(k.store.getSession(session.id)!).backgroundAgents).toBeUndefined()
+    term.setStatus("busy")
+    await k.handoff.tick()
+    term.writer.turn("(notification)", "The review found nothing.")
+    term.writer.turnEnd(0)
+    term.setStatus("idle")
+    await k.handoff.tick()
+    expect(k.kills).toEqual([{ pid: term.pid, signal: "SIGTERM" }])
+  })
+
+  test("now still takes over an idle terminal whose subagents run: the phone asked first", async () => {
+    const k = kit()
+    const { nativeId, term } = terminalSession(k, 1)
+    term.writer.backgroundAgent("Long search")
+    term.writer.turnEnd(1)
+    const session = await importOne(k, nativeId)
+    await k.handoff.tick()
+    await k.ok("handoff.takeover", { id: session.id, when: "now" })
+    expect(k.kills).toEqual([{ pid: term.pid, signal: "SIGTERM" }])
+    expect(k.handoff.holder(k.store.getSession(session.id)!).backgroundAgents).toBeUndefined()
+  })
+
   test("takeover and release push no notice (v67 A3b: the person did it and sees it)", async () => {
     const k = kit()
     const { nativeId } = terminalSession(k, 1)
@@ -608,6 +892,72 @@ describe("takeover and release (step 6)", () => {
     expect(k.handoff.holder(k.store.getSession(session.id)!).kind).toBe("none")
   })
 
+  test("release keeps tilde outside quotes for $HOME paths with spaces/CJK and quotes native_id", async () => {
+    const k = kit()
+    const cwd = join(homedir(), "测试 workspace", "app's dir")
+    const nativeId = "sess; echo pwned"
+    const row = k.store.createSession({ agent: "claude", title: "Release quoting", cwd, nativeId })
+    const release = await k.ok<{ native: string }>("handoff.release", { id: row.id })
+    expect(release.native).toBe(`cd ~/'测试 workspace/app'\\''s dir' && claude --resume 'sess; echo pwned'`)
+  })
+
+  test("takeover refuses to SIGTERM a recycled PID whose fresh startTime changed and catches ESRCH on kill", async () => {
+    const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 30_000)"], { stdout: "ignore", stderr: "ignore" })
+    try {
+      let currentStart = "Wed Nov 19 09:00:00 2026"
+      const probe = systemProbe({
+        batch: async (pids) => (pids.includes(child.pid) ? `${child.pid} ${currentStart}\n` : ""),
+      })
+      const k = kit({ probe })
+      const nativeId = crypto.randomUUID()
+      const file = join(k.registryDir, `${child.pid}.json`)
+      writeFileSync(
+        file,
+        JSON.stringify({
+          pid: child.pid,
+          sessionId: nativeId,
+          cwd: k.cwd,
+          startedAt: Date.now(),
+          procStart: currentStart,
+          version: "2.1.312",
+          kind: "interactive",
+          entrypoint: "cli",
+          status: "idle",
+          updatedAt: Date.now(),
+          statusUpdatedAt: Date.now(),
+        }),
+      )
+      const writer = new TranscriptWriter(k.transcriptPath(nativeId), nativeId, "cli", k.cwd)
+      writer.turn("prompt", "reply")
+      await probe.prefetch!([child.pid])
+      const session = await importOne(k, nativeId)
+      // Simulate PID recycle after prefetch cached the old start time: freshStartTime catches it before kill.
+      currentStart = "Wed Nov 19 09:05:00 2026"
+      await k.ok("handoff.takeover", { id: session.id, when: "now" })
+      expect(k.kills).toEqual([])
+    } finally {
+      child.kill()
+      await child.exited
+    }
+
+    let killCalls = 0
+    const k2 = kit({
+      handoffExtra: {
+        kill: (pid) => {
+          killCalls += 1
+          // The process exited between freshStartTime verification and kill().
+          k2.procs.get(pid)!.alive = false
+          throw Object.assign(new Error("ESRCH"), { code: "ESRCH" })
+        },
+      },
+    })
+    const { nativeId: native2 } = terminalSession(k2, 1)
+    const session2 = await importOne(k2, native2)
+    await k2.ok("handoff.takeover", { id: session2.id, when: "now" })
+    expect(killCalls).toBe(1)
+    expect(k2.handoff.holder(k2.store.getSession(session2.id)!).kind).toBe("none")
+  })
+
   test("a terminal opening a session mid-turn is a conflict; the turn ends, the daemon lets go, the queue waits", async () => {
     const k = kit()
     const { nativeId } = terminalSession(k, 1, { exited: true })
@@ -615,6 +965,7 @@ describe("takeover and release (step 6)", () => {
     k.holdNextTurn()
     await k.ok("message.send", { sessionId: session.id, text: "long turn" })
     const term = k.terminal(nativeId)
+    await k.handoff.tick()
     expect(k.handoff.holder(k.store.getSession(session.id)!, true).conflict).toBe(true)
     await k.ok("message.send", { sessionId: session.id, text: "queued behind it" })
     k.releaseTurn()
@@ -630,6 +981,20 @@ describe("takeover and release (step 6)", () => {
 })
 
 describe("attachDone", () => {
+  test("concurrent attaches grant one writer and only its lease can release it", async () => {
+    const k = kit()
+    const session = k.store.createSession({ agent: "claude" })
+    const target = session.id.slice(0, 4)
+    const first = k.handoff.attach({ target, pid: 4242 })
+    await expect(k.handoff.attach({ target, pid: 4243 })).rejects.toMatchObject({ code: "held_elsewhere" })
+    const grant = await first
+    expect(grant.state).toBe("ready")
+    await k.handoff.attachDone({ sessionId: session.id, leaseId: "stale" })
+    expect(() => k.handoff.gate(session.id)).toThrow()
+    await k.handoff.attachDone({ sessionId: session.id, leaseId: grant.leaseId })
+    expect(() => k.handoff.gate(session.id)).not.toThrow()
+  })
+
   test("two overlapping calls release the lease once", async () => {
     const k = kit()
     const { nativeId, term } = terminalSession(k, 1)
@@ -641,7 +1006,8 @@ describe("attachDone", () => {
     attached.writer.turn("once", "only once")
     attached.exit()
     const released = spyOn(k.service as unknown as { flushOutbound: (id: string) => void }, "flushOutbound")
-    const [first, second] = await Promise.all([k.handoff.attachDone({ sessionId: session.id }), k.handoff.attachDone({ sessionId: session.id })])
+    const owner = { sessionId: session.id, leaseId: attach.leaseId }
+    const [first, second] = await Promise.all([k.handoff.attachDone(owner), k.handoff.attachDone(owner)])
     expect(first.added + second.added).toBe(2)
     expect(released.mock.calls.filter((call) => call[0] === session.id)).toHaveLength(1)
     await k.handoff.tick()
@@ -653,22 +1019,24 @@ describe("attachDone", () => {
     const { nativeId } = terminalSession(k, 1)
     const session = await importOne(k, nativeId)
     await k.ok("handoff.takeover", { id: session.id, when: "now" })
-    expect((await k.handoff.attach({ target: session.id.slice(0, 4), pid: 4242 })).state).toBe("ready")
+    const attach = await k.handoff.attach({ target: session.id.slice(0, 4), pid: 4242 })
+    expect(attach.state).toBe("ready")
+    const owner = { sessionId: session.id, leaseId: attach.leaseId }
     const attached = k.terminal(nativeId)
     attached.writer.turn("last", "words")
     attached.exit()
     const released = spyOn(k.service as unknown as { flushOutbound: (id: string) => void }, "flushOutbound")
-    return { k, session, released }
+    return { k, session, released, owner }
   }
 
   test("a tick running beside attachDone releases the session once", async () => {
-    const { k, session, released } = await closingSetup()
-    await Promise.all([k.handoff.attachDone({ sessionId: session.id }), k.handoff.tick()])
+    const { k, session, released, owner } = await closingSetup()
+    await Promise.all([k.handoff.attachDone(owner), k.handoff.tick()])
     expect(released.mock.calls.filter((call) => call[0] === session.id)).toHaveLength(1)
   })
 
   test("an earlier-page commit during attachDone's final read keeps the last lines", async () => {
-    const { k, session } = await closingSetup()
+    const { k, session, owner } = await closingSetup()
     const original = k.store.getSession.bind(k.store)
     const setCursor = k.store.setImportCursor.bind(k.store)
     let calls = 0
@@ -678,21 +1046,21 @@ describe("attachDone", () => {
       if (++calls === 3 && row) setCursor(id, JSON.stringify({ ...JSON.parse(row.import_cursor!), earlier: 5 }))
       return row
     })
-    const done = await k.handoff.attachDone({ sessionId: session.id })
+    const done = await k.handoff.attachDone(owner)
     expect(done.added).toBe(2)
     expect(k.store.listMessages(session.id).map((row) => row.text)).toContain("words")
   })
 
   test("releasing an attach drops a queued afterTurn takeover", async () => {
-    const { k, session } = await closingSetup()
+    const { k, session, owner } = await closingSetup()
     ;(k.handoff as unknown as { pending: Map<string, number> }).pending.set(session.id, Date.now())
-    await k.handoff.attachDone({ sessionId: session.id })
+    await k.handoff.attachDone(owner)
     expect((k.handoff as unknown as { pending: Map<string, number> }).pending.has(session.id)).toBe(false)
   })
 
   test("the phone stays gated while attachDone reads the terminal's last lines", async () => {
-    const { k, session } = await closingSetup()
-    const done = k.handoff.attachDone({ sessionId: session.id })
+    const { k, session, owner } = await closingSetup()
+    const done = k.handoff.attachDone(owner)
     expect(() => k.handoff.gate(session.id)).toThrow()
     await done
     expect(() => k.handoff.gate(session.id)).not.toThrow()
@@ -722,7 +1090,7 @@ describe("single writer (acceptance)", () => {
     const attached = k.terminal(nativeId)
     attached.writer.turn("terminal again", "reply again")
     attached.exit()
-    const done = await k.handoff.attachDone({ sessionId: session.id })
+    const done = await k.handoff.attachDone({ sessionId: session.id, leaseId: attach.leaseId })
     expect(done.added).toBe(2)
     // 4. Back on the phone.
     await k.ok("message.send", { sessionId: session.id, text: "phone 2" })
@@ -861,5 +1229,257 @@ describe("poll skips idle work (review2-1117)", () => {
     const looked = spyHolders(k)
     await k.handoff.tick()
     expect(looked).not.toContain(session.id)
+  })
+})
+
+describe("transcript cap and shared reads (review-1126 rudderd#2)", () => {
+  test("aTranscriptOverTheCapAnswersTooLargeWithoutReading", async () => {
+    let reads = 0
+    const k = kit({ handoffExtra: { maxTranscriptBytes: 1024, readText: async () => {
+          reads += 1
+          return ""
+        },
+      } })
+    const { term } = terminalSession(k, 1)
+    writeFileSync(k.transcriptPath(term.writer.nativeId), `${"x".repeat(2048)}\n`, { flag: "a" })
+    const { entries } = await k.ok<{ entries: Entry[] }>("handoff.list")
+    const frame = await k.call("handoff.inspect", { ref: entries[0]!.ref })
+    expect(errorCode(frame)).toBe("too_large")
+    expect(reads).toBe(0)
+  })
+
+  test("concurrentImportsOfOneUntitledRefReturnTheSameSession", async () => {
+    const k = kit()
+    const nativeId = crypto.randomUUID()
+    const term = k.terminal(nativeId)
+    term.writer.turn("prompt", "reply")
+    const { entries } = await k.ok<{ entries: Entry[] }>("handoff.list")
+    const [a, b] = await Promise.all([k.ok<{ session: Pub }>("handoff.import", { ref: entries[0]!.ref }), k.ok<{ session: Pub }>("handoff.import", { ref: entries[0]!.ref })])
+    expect(a.session.id).toBe(b.session.id)
+    expect(k.store.listSessions().filter((row) => row.native_id === nativeId)).toHaveLength(1)
+  })
+
+  test("concurrentInspectAndImportReadTheFileOnce", async () => {
+    let reads = 0
+    const k = kit({ handoffExtra: { readText: async (path: string) => {
+          reads += 1
+          return readFileSync(path, "utf8")
+        },
+      } })
+    terminalSession(k, 2)
+    const { entries } = await k.ok<{ entries: Entry[] }>("handoff.list")
+    await Promise.all([k.ok("handoff.inspect", { ref: entries[0]!.ref }), k.ok("handoff.import", { ref: entries[0]!.ref })])
+    expect(reads).toBe(1)
+  })
+
+  test("duplicate nativeId across project folders keeps newest file for both list and inspect", async () => {
+    const k = kit()
+    const nativeId = crypto.randomUUID()
+    const olderDir = join(k.projectsDir, "-tmp-older")
+    const newerDir = join(k.projectsDir, "-tmp-newer")
+    mkdirSync(olderDir, { recursive: true })
+    mkdirSync(newerDir, { recursive: true })
+
+    const olderPath = join(olderDir, `${nativeId}.jsonl`)
+    const newerPath = join(newerDir, `${nativeId}.jsonl`)
+    const u1 = crypto.randomUUID()
+    const u2 = crypto.randomUUID()
+    const row = (text: string, uuid: string, parentUuid?: string) =>
+      JSON.stringify({
+        type: "user",
+        uuid,
+        ...(parentUuid ? { parentUuid } : {}),
+        cwd: k.cwd,
+        version: "2.1.312",
+        entrypoint: "cli",
+        message: { role: "user", content: text },
+      })
+    writeFileSync(olderPath, `${row("Old prompt", crypto.randomUUID())}\n`)
+    writeFileSync(newerPath, `${row("New prompt", u1)}\n${row("Second prompt", u2, u1)}\n`)
+
+    const now = Date.now()
+    const oldMs = now - 5 * 60 * 60 * 1000
+    const newMs = now - 21 * 60 * 1000
+    utimesSync(olderPath, oldMs / 1000, oldMs / 1000)
+    utimesSync(newerPath, newMs / 1000, newMs / 1000)
+
+    const { entries } = await k.ok<{ entries: Array<Entry & { updatedAt: number }> }>("handoff.list")
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.title).toBe("New prompt")
+    expect(Math.abs(entries[0]!.updatedAt - Math.round(newMs))).toBeLessThan(1500)
+
+    const inspected = await k.ok<{ title: string; updatedAt: number; messages: number }>("handoff.inspect", { ref: entries[0]!.ref })
+    expect(inspected.updatedAt).toBe(entries[0]!.updatedAt)
+    expect(inspected.messages).toBe(2)
+  })
+
+  test("transcript slices UTF-16 complete lines separately from UTF-8 consumed byte offset", async () => {
+    const k = kit()
+    const nativeId = crypto.randomUUID()
+    k.terminal(nativeId).exit()
+    const u1 = crypto.randomUUID()
+    const u2 = crypto.randomUUID()
+    // Lots of multi-byte CJK/emoji so Buffer.byteLength(line1) exceeds UTF-16 length by > line2.length.
+    const line1 = `${JSON.stringify({
+      type: "user",
+      uuid: u1,
+      cwd: k.cwd,
+      version: "2.1.312",
+      entrypoint: "cli",
+      message: { role: "user", content: "中文多字节偏移测试 🚀".repeat(20) },
+    })}\n`
+    const line2 = JSON.stringify({
+      parentUuid: u1,
+      type: "assistant",
+      uuid: u2,
+      cwd: k.cwd,
+      version: "2.1.312",
+      entrypoint: "cli",
+      message: { id: "msg-2", role: "assistant", type: "message", content: [{ type: "text", text: "ok" }] },
+    })
+    const path = k.transcriptPath(nativeId)
+    writeFileSync(path, line1 + line2)
+    expect(Buffer.byteLength(line1) - line1.length).toBeGreaterThan(line2.length)
+
+    const { entries } = await k.ok<{ entries: Entry[] }>("handoff.list")
+    const inspected = await k.ok<{ messages: number }>("handoff.inspect", { ref: entries[0]!.ref })
+    expect(inspected.messages).toBe(1)
+
+    const { session } = await k.ok<{ session: Pub }>("handoff.import", { ref: entries[0]!.ref })
+    expect(k.store.listMessages(session.id).filter((row) => row.kind === "text")).toHaveLength(1)
+    const cursor = JSON.parse(k.store.getSession(session.id)!.import_cursor!) as { offset: number }
+    expect(cursor.offset).toBe(Buffer.byteLength(line1))
+
+    // Once line2 finishes with a newline, follow reads it exactly once without duplication.
+    appendFileSync(path, "\n")
+    expect(await k.handoff.follow(session.id)).toBe(1)
+    expect(k.store.listMessages(session.id).filter((row) => row.kind === "text")).toHaveLength(2)
+  })
+
+  test("quiet poll widens fallback timer to 15s when fs.watch is live and skips ps/daemonPids when registry is empty", async () => {
+    const intervals: number[] = []
+    let batchCalls = 0
+    const origSetInterval = globalThis.setInterval
+    const spyInterval = spyOn(globalThis, "setInterval").mockImplementation(((fn: Parameters<typeof setInterval>[0], ms?: number, ...rest: unknown[]) => {
+      if (typeof ms === "number") intervals.push(ms)
+      return origSetInterval(fn, ms, ...(rest as []))
+    }) as typeof setInterval)
+
+    const spiedProbe = systemProbe({
+      batch: async (pids) => {
+        batchCalls += 1
+        return pids.map((pid) => `${pid} x`).join("\n")
+      },
+    })
+    await spiedProbe.prefetch?.([])
+    expect(batchCalls).toBe(0)
+
+    const k = kit({
+      handoffExtra: { pollMs: undefined },
+      probe: {
+        alive: (pid) => k.procs.get(pid)?.alive === true,
+        startTime: (pid) => k.procs.get(pid)?.start ?? null,
+        prefetch: (pids) => spiedProbe.prefetch!(pids),
+      },
+    })
+    try {
+      await k.handoff.tick()
+      expect(intervals).toContain(15_000)
+      expect(intervals).not.toContain(2_000)
+      expect(batchCalls).toBe(0)
+
+      const { nativeId, term } = terminalSession(k)
+      await k.handoff.tick()
+      await k.handoff.tick()
+      // Unbound terminal with healthy fs.watch stays on quiet poll (15s) instead of 2s churn.
+      expect(intervals.at(-1)).toBe(15_000)
+
+      await importOne(k, nativeId)
+      await k.handoff.tick()
+      expect(intervals.at(-1)).toBe(2_000)
+
+      term.exit()
+      await k.handoff.tick()
+      await k.handoff.tick()
+      expect(intervals.at(-1)).toBe(15_000)
+    } finally {
+      await k.handoff.stop()
+      spyInterval.mockRestore()
+    }
+  })
+
+  test("missing registryDir stays quiet at 60s without churn and recovers to 15s when created", async () => {
+    const intervals: number[] = []
+    const origSetInterval = globalThis.setInterval
+    const spyInterval = spyOn(globalThis, "setInterval").mockImplementation(((fn: Parameters<typeof setInterval>[0], ms?: number, ...rest: unknown[]) => {
+      if (typeof ms === "number") intervals.push(ms)
+      return origSetInterval(fn, ms, ...(rest as []))
+    }) as typeof setInterval)
+
+    const k = kit({ handoffExtra: { pollMs: undefined } })
+    try {
+      rmSync(k.registryDir, { recursive: true, force: true })
+      await k.handoff.tick()
+      expect(intervals.at(-1)).toBe(60_000)
+      expect(intervals).not.toContain(2_000)
+
+      mkdirSync(k.registryDir, { recursive: true })
+      await k.handoff.tick()
+      expect(intervals.at(-1)).toBe(15_000)
+    } finally {
+      await k.handoff.stop()
+      spyInterval.mockRestore()
+    }
+  })
+
+  test("listExternal bounds workspace scan concurrency, deduplicates symlinked cwds via realpath, and stops at limit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rudder-qwen-scan-"))
+    try {
+      const workdirs: string[] = []
+      for (let i = 0; i < 8; i += 1) {
+        const dir = join(root, `ws-${i}`)
+        mkdirSync(dir, { recursive: true })
+        workdirs.push(dir)
+      }
+      // Symlink to ws-0 should be deduplicated against ws-0 via realpath.
+      symlinkSync(workdirs[0]!, join(root, "ws-0-alias"))
+
+      let active = 0
+      let maxActive = 0
+      const scannedCwds: string[] = []
+      const now = Date.now()
+      const qwen: AgentAdapter = {
+        spec: { ...FAKE_SPEC, id: "qwen", label: "Qwen" },
+        manifest: { externalListNeedsWorkspaceScan: true },
+        async reply() {},
+        async listExternal(query) {
+          if (!query.cwd) return []
+          scannedCwds.push(query.cwd)
+          active += 1
+          if (active > maxActive) maxActive = active
+          await Bun.sleep(20)
+          active -= 1
+          return [{
+            nativeId: `sess-${scannedCwds.length}`,
+            cwd: query.cwd,
+            title: "Session",
+            updatedAt: now,
+            hasHistory: true,
+          }]
+        },
+      }
+      const k = kit({ root, agents: [qwen] })
+      // Use a fresh subdir tree root? Notice kit puts workspaceRoot = k.root.
+      const res = await k.ok<{ entries: Entry[] }>("handoff.list", { agents: "all", agent: "qwen", limit: 4 })
+      expect(res.entries.length).toBeLessThanOrEqual(4)
+      expect(maxActive).toBeGreaterThan(0)
+      expect(maxActive).toBeLessThanOrEqual(4)
+      // Stopped early once 4 recent sessions were found instead of scanning every folder + symlink duplicate.
+      expect(scannedCwds.length).toBeLessThan(9)
+      const resolvedScanned = new Set(scannedCwds)
+      expect(resolvedScanned.has(workdirs[0]!) && resolvedScanned.has(join(root, "ws-0-alias"))).toBe(false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

@@ -1,0 +1,454 @@
+[
+  {
+    "id": "incident",
+    "body": "验证通过。\n\n尚未合并或发布。请选择 **① 合入 `main` 并删除分支（推荐）**、② 保留分支、③ 丢弃。",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "合入 main 并删除分支",
+        "detail": "",
+        "recommended": true
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "保留分支",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "③",
+        "badge": "3",
+        "title": "丢弃",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "parentheses",
+    "body": "请选择：① 保留（仅本机，稍后处理）、② 合并？",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "保留（仅本机，稍后处理）",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "合并",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "six",
+    "body": "请从以下选项中选择 ① 甲；② 乙；③ 丙；④ 丁；⑤ 戊；⑥ 己",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "甲",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "乙",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "③",
+        "badge": "3",
+        "title": "丙",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "④",
+        "badge": "4",
+        "title": "丁",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "⑤",
+        "badge": "5",
+        "title": "戊",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "⑥",
+        "badge": "6",
+        "title": "己",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "mixed",
+    "body": "请选择 ① 甲，② 乙；③ 丙",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "甲",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "乙",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "③",
+        "badge": "3",
+        "title": "丙",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "outer-bold-only",
+    "body": "请选择 ① **合并**、② 先检查 `main`",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "合并",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "先检查 main",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "scalar-limit",
+    "body": "请选择 ① 𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷、② 乙",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "乙",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "numbered-report",
+    "body": "已完成①安装、②测试。",
+    "expected": null
+  },
+  {
+    "id": "status-invitation-reference",
+    "body": "以下记录了用户说「请选择 ① A、② B」。",
+    "expected": null
+  },
+  {
+    "id": "ordinal-gap",
+    "body": "请选择 ① 甲、③ 乙",
+    "expected": null
+  },
+  {
+    "id": "ordinal-duplicate",
+    "body": "请选择 ① 甲、② 乙、② 丙",
+    "expected": null
+  },
+  {
+    "id": "ordinal-start",
+    "body": "请选择 ② 甲、③ 乙",
+    "expected": null
+  },
+  {
+    "id": "duplicate-label",
+    "body": "请选择 ① A、② **A**",
+    "expected": null
+  },
+  {
+    "id": "empty-label",
+    "body": "请选择 ① 、② B",
+    "expected": null
+  },
+  {
+    "id": "one-choice",
+    "body": "请选择 ① A",
+    "expected": null
+  },
+  {
+    "id": "seven-choices",
+    "body": "请选择 ① 甲、② 乙、③ 丙、④ 丁、⑤ 戊、⑥ 己、⑦ 庚",
+    "expected": null
+  },
+  {
+    "id": "extra-sentence",
+    "body": "请选择 ① A、② B。明天再聊。",
+    "expected": null
+  },
+  {
+    "id": "extra-clause",
+    "body": "请选择 ① A、② B，随后我会继续执行。",
+    "expected": null
+  },
+  {
+    "id": "quote",
+    "body": "> 请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "fence",
+    "body": "~~~text\n\n请选择 ① A、② B。\n~~~",
+    "expected": null
+  },
+  {
+    "id": "unfinished-fence",
+    "body": "```text\n\n请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "indented-code",
+    "body": "    请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "table",
+    "body": "| 请选择 ① A、② B |",
+    "expected": null
+  },
+  {
+    "id": "list-child",
+    "body": "- 请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "inline-code-marker",
+    "body": "请选择 ① A `②`、② B。",
+    "expected": null
+  },
+  {
+    "id": "inline-code-invitation",
+    "body": "`请选择 ① A、② B`",
+    "expected": null
+  },
+  {
+    "id": "unbalanced-code",
+    "body": "请选择 ① A、② `B",
+    "expected": null
+  },
+  {
+    "id": "unbalanced-bold",
+    "body": "请选择 **① A、② B",
+    "expected": null
+  },
+  {
+    "id": "unbalanced-paren",
+    "body": "请选择 ① A（说明、② B",
+    "expected": null
+  },
+  {
+    "id": "escaped-marker",
+    "body": "请选择 \\① A、② B",
+    "expected": null
+  },
+  {
+    "id": "nested-option",
+    "body": "请选择 ① A（说明 ③ C）、② B",
+    "expected": null
+  },
+  {
+    "id": "links",
+    "body": "请选择 ① [A](https://example.test)、② B",
+    "expected": null
+  },
+  {
+    "id": "ordinary-digits",
+    "body": "请选择 1. A, 2. B",
+    "expected": null
+  },
+  {
+    "id": "earlier-paragraph",
+    "body": "请选择 ① A、② B。\n\n请继续查看说明。",
+    "expected": null
+  },
+  {
+    "id": "continuation",
+    "body": "说明\n请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "multigroup",
+    "body": "请选择 ① A、② B。请选择 ① C、② D。",
+    "expected": null
+  },
+  {
+    "id": "embedded-ask",
+    "body": "把提示写成请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "unsupported-ask",
+    "body": "建议 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "over-limit",
+    "body": "请选择 ① 𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷、② 乙",
+    "expected": null
+  },
+  {
+    "id": "list-with-status",
+    "body": "- 已核对。请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "ordered-list-with-status",
+    "body": "1. 已核对。请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "heading-with-status",
+    "body": "# 已核对。请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "table-with-status",
+    "body": "| 已核对。请选择 ① A、② B |",
+    "expected": null
+  },
+  {
+    "id": "format-control",
+    "body": "请选择 ① A、② \u200b",
+    "expected": null
+  },
+  {
+    "id": "unfinished-html-comment",
+    "body": "<!-- sample\n\n请选择 ① A、② B。",
+    "expected": null
+  },
+  {
+    "id": "incident-without-invitation",
+    "body": "验证通过。\n\n尚未合并或发布。选项 **① 合入 `main` 并删除分支（推荐）**、② 保留分支、③ 丢弃。",
+    "expected": null
+  },
+  {
+    "id": "incident-with-invalid-marker",
+    "body": "验证通过。\n\n尚未合并或发布。请选择 **① 合入 `main` 并删除分支（推荐）**、⑨ 保留分支、③ 丢弃。",
+    "expected": null
+  },
+  {
+    "id": "parentheses-without-invitation",
+    "body": "选项：① 保留（仅本机，稍后处理）、② 合并？",
+    "expected": null
+  },
+  {
+    "id": "parentheses-with-invalid-marker",
+    "body": "请选择：① 保留（仅本机，稍后处理）、⑨ 合并？",
+    "expected": null
+  },
+  {
+    "id": "six-without-invitation",
+    "body": "选项 ① 甲；② 乙；③ 丙；④ 丁；⑤ 戊；⑥ 己",
+    "expected": null
+  },
+  {
+    "id": "six-with-invalid-marker",
+    "body": "请从以下选项中选择 ① 甲；⑨ 乙；③ 丙；④ 丁；⑤ 戊；⑥ 己",
+    "expected": null
+  },
+  {
+    "id": "mixed-without-invitation",
+    "body": "选项 ① 甲，② 乙；③ 丙",
+    "expected": null
+  },
+  {
+    "id": "mixed-with-invalid-marker",
+    "body": "请选择 ① 甲，⑨ 乙；③ 丙",
+    "expected": null
+  },
+  {
+    "id": "outer-bold-only-without-invitation",
+    "body": "选项 ① **合并**、② 先检查 `main`",
+    "expected": null
+  },
+  {
+    "id": "outer-bold-only-with-invalid-marker",
+    "body": "请选择 ① **合并**、⑨ 先检查 `main`",
+    "expected": null
+  },
+  {
+    "id": "scalar-limit-without-invitation",
+    "body": "选项 ① 𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷、② 乙",
+    "expected": null
+  },
+  {
+    "id": "scalar-limit-with-invalid-marker",
+    "body": "请选择 ① 𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷𠮷、⑨ 乙",
+    "expected": null
+  },
+  {
+    "id": "supplementary-format-control",
+    "body": "请选择 ① A、② \udb40\udc01",
+    "expected": null
+  },
+  {
+    "id": "literal-stars-in-code",
+    "body": "请选择 ① 执行 `echo **`、② 保留。",
+    "expected": [
+      {
+        "marker": "①",
+        "badge": "1",
+        "title": "执行 echo **",
+        "detail": "",
+        "recommended": false
+      },
+      {
+        "marker": "②",
+        "badge": "2",
+        "title": "保留",
+        "detail": "",
+        "recommended": false
+      }
+    ]
+  },
+  {
+    "id": "ascii-trailing-sentence",
+    "body": "请选择 ① A、② B. Then continue.",
+    "expected": null
+  },
+  {
+    "id": "ascii-trailing-clause",
+    "body": "请选择 ① A、② B, then continue",
+    "expected": null
+  },
+  {
+    "id": "html-container",
+    "body": "<details>\n\n请选择 ① A、② B。",
+    "expected": null
+  }
+]

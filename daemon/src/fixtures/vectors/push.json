@@ -1,0 +1,72 @@
+{
+  "sessionKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "pushKey": "0f1e279fcc7d6fcadb829ca04042b0c0a897d000b82d1e4c717cb2c22cecc0aa",
+  "permission": {
+    "sealed": "BWAzrsBujgd/lfJ72+uyoxl1HRansoirwopQJ+elZqw098RxDwb+J6rS7+Oqcjd1js5iH8BPpZGILgqo4cOvtpKUhg99dwCXRYIVvAq0lT+1Uelr90FyJYwTpebRNh4kDGr4AY4djRpKZmSVx9S3RS7ybcBztrgxYP2+32y36Eas0GKc98xcrFIffaNgXQ==",
+    "payload": {
+      "v": 1,
+      "kind": "permission",
+      "sessionId": "s-1",
+      "title": "修复登录",
+      "body": "Bash: 运行 ls",
+      "permissionId": "p-1"
+    }
+  },
+  "done": {
+    "sealed": "2I6uZUHIrTO3csULMbxSKAc580Uy7mY5z3W4AVe1e45KYf00R5X3FyJW3nbXwGUrqLdrnyIOsJ5HTEhxE3Y01Ddul6VvaHDwXTx2077AtRDHfg4JlfT9KEFIwd4rPEO4UUcgWkUlwX1Qr0eSUxItB/1wiy2t1qKvj6kN2JSUVK3RIMlKurEeXMM+hFcMlqwkU+R14a7t7HZGW77ctKIOQvwSa3QM7g46zQHyWgWpvYMu0PQQYMkS2wzAEhtPQSobYzFy8cHTx9uVOTwr8vRpx6uuI8GNtpxSnf2ykn1/JCKFijRHTcdHUcfE7q1q2VxCvMlbMXlCshUprngv8IXGyS6Hm5UX3KXQzOEIUtdQJ4Sm/dPsd/GrVR+PYx9GfQ/n5YlGQ8G62RZoD6ghRGfw9lKzJjx8aFyHsPJDsc4LZEYj53nR6+roBF8=",
+    "payload": {
+      "v": 1,
+      "kind": "done",
+      "sessionId": "s-1",
+      "title": "修复登录跳转",
+      "body": "登录后回跳改成读 next 参数，补了 3 条测试，全部通过。",
+      "machine": "mac-studio",
+      "agent": "Claude Code",
+      "outcome": "done",
+      "firstPrompt": "登录后跳回首页了",
+      "changes": {
+        "added": 26,
+        "removed": 2,
+        "files": 3
+      }
+    }
+  },
+  "doneBatch": {
+    "sealed": "L35cwTY6M8+K+gwIrJvNrxwMMdcCTGXHkUJq3c7EnxMZ+nDQfI3COAXacsMQHGlS3mPw20I3BzbE8P5+xHRAMl8E0N4zOAM77yvySIve8jOxlpRBpK85nYkMfzQNTiG2gmYGP54nHsNNoVuv9RW9E3tB+smHs6MCti/RIcBHEk9NxqC1G/SWuotcN/dBXhNMsg3RZToqN7U7cRaUSVV1yLbIHT2cYM5wVSFbJcqT4wekptm0tsR2zb1hoIJhQfV7sF2lKC9FSu084drKf5PKE66TkEEUcwm4HWHuAX5pvIoyYLchWZgNiAJAx3YqmbdyJD6KjIx+UNZXKtCt3YEwOmtcGF/SL44xguFkMcGh9x0Jgvv+keJseVen29nkohKxklj/R25tryS+50skb/Z/W2I/d1HigImeosHTr6kGdKKrdl844WNetjbbDVlZf4fyNFUoL8xYg0A1OG8d76eMq8jIQSsw0ZnLCQqp6BNijiS9TADcqal5",
+    "payload": {
+      "v": 1,
+      "kind": "doneBatch",
+      "sessionId": "",
+      "title": "3 个会话做完了",
+      "body": "修复登录跳转 · 迁移脚本 · 拆会话层",
+      "machine": "mac-studio",
+      "sessions": [
+        {
+          "sessionId": "s-1",
+          "title": "修复登录跳转"
+        },
+        {
+          "sessionId": "s-2",
+          "title": "迁移脚本"
+        },
+        {
+          "sessionId": "s-3",
+          "title": "拆会话层"
+        }
+      ],
+      "count": 3,
+      "added": 71,
+      "removed": 18,
+      "files": 9
+    }
+  },
+  "live": {
+    "sealed": "H8gXQYtu9o1so8CrxEmpV4fruHA2xleGNvTE1VXru7xwY3U1m12dlQ==",
+    "binding": {
+      "field": "approval.summary",
+      "sessionId": "s-1",
+      "requestId": "req-1"
+    },
+    "aadHex": "0000000e727564646572206c69766520763200000010617070726f76616c2e73756d6d61727900000003732d31000000057265712d31"
+  }
+}

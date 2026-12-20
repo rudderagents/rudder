@@ -3,7 +3,7 @@ import type { PerfSample } from "./perf"
 import { errorFrame, eventFrame, resultFrame, type Frame } from "./protocol"
 import { sendGuarded } from "./ws-send"
 
-export type PerfSource = { sample(): Promise<PerfSample> }
+export type PerfSource = { sample(needed?: () => boolean): Promise<PerfSample>; close?(): void }
 
 export type PerfHubOptions = {
   /** Shortest interval a subscriber may ask for (tests lower it). */
@@ -29,6 +29,9 @@ export class PerfHub<S extends HubSocket = HubSocket> {
   private timer: ReturnType<typeof setTimeout> | null = null
   private timerInterval = 0
   private ticking = false
+  private epoch = 0
+  private snapshots = 0
+  private readonly needed = () => this.subs.size > 0 || this.snapshots > 0
 
   constructor(
     private readonly source: PerfSource,
@@ -69,8 +72,13 @@ export class PerfHub<S extends HubSocket = HubSocket> {
     if (this.subs.size === 0) this.stop()
   }
 
-  snapshot(): Promise<PerfSample> {
-    return this.source.sample()
+  async snapshot(): Promise<PerfSample> {
+    this.snapshots++
+    try {
+      return await this.source.sample(this.needed)
+    } finally {
+      this.snapshots--
+    }
   }
 
   static handles(method: string): boolean {
@@ -91,9 +99,15 @@ export class PerfHub<S extends HubSocket = HubSocket> {
   }
 
   stop() {
+    this.epoch += 1
     this.subs.clear()
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
+  }
+
+  close() {
+    this.stop()
+    this.source.close?.()
   }
 
   private interval(value: unknown): number {
@@ -107,7 +121,10 @@ export class PerfHub<S extends HubSocket = HubSocket> {
   private schedule(delay: number) {
     if (this.timer || this.ticking || this.subs.size === 0) return
     this.timerInterval = this.shortest()
-    this.timer = setTimeout(() => void this.tick(), Math.max(0, delay))
+    const epoch = this.epoch
+    this.timer = setTimeout(() => {
+      if (this.epoch === epoch) void this.tick()
+    }, Math.max(0, delay))
     this.timer.unref?.()
   }
 
@@ -120,15 +137,20 @@ export class PerfHub<S extends HubSocket = HubSocket> {
   private async tick() {
     this.timer = null
     if (this.subs.size === 0) return
+    const epoch = this.epoch
     const started = Date.now()
     this.ticking = true
     let raw: string | undefined
     try {
-      raw = JSON.stringify(eventFrame("perf.sample", await this.source.sample()))
+      raw = JSON.stringify(eventFrame("perf.sample", await this.source.sample(this.needed)))
     } catch (error) {
-      console.warn("rudderd: perf sample failed:", error instanceof Error ? error.message : error)
+      if (epoch === this.epoch) console.warn("rudderd: perf sample failed:", error instanceof Error ? error.message : error)
     } finally {
       this.ticking = false
+    }
+    if (this.epoch !== epoch || this.subs.size === 0) {
+      if (this.subs.size > 0) this.schedule(this.shortest())
+      return
     }
     const now = Date.now()
     if (raw) {

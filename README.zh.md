@@ -12,11 +12,11 @@
 
 <p align="center"><b>口袋里的编程助手</b></p>
 
-<p align="center">端到端加密 · 不用注册账号 · 不追踪</p>
+<p align="center">端到端加密 · 账号可选 · 不追踪</p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="许可证：FSL-1.1-ALv2" src="https://img.shields.io/badge/license-FSL--1.1--ALv2-2ea44f?style=flat-square"></a>
-  <img alt="平台：macOS 13+" src="https://img.shields.io/badge/platform-macOS%2013%2B-111111?style=flat-square">
+  <a href="LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square"></a>
+  <img alt="公开安装包：macOS 13+" src="https://img.shields.io/badge/package-macOS%2013%2B-111111?style=flat-square">
   <a href="#安装"><img alt="Homebrew" src="https://img.shields.io/badge/homebrew-rudderagents%2Ftap-f9d094?style=flat-square"></a>
 </p>
 
@@ -28,60 +28,83 @@
   <a href="#安装">安装</a> ·
   <a href="#工作方式">工作方式</a> ·
   <a href="#使用">使用</a> ·
+  <a href="#代码签名政策">代码签名政策</a> ·
   <a href="#安全">安全</a> ·
+  <a href="https://rudderagents.com/zh/privacy/">隐私政策</a> ·
   <a href="#许可证">许可证</a>
 </p>
 
-Rudder 让你用 iPhone 操控 Mac 上的编程助手。本仓库存放跑在电脑上的那一部分——`rudder` 守护进程，以及手机与守护进程共用的通信协议。
+Rudder 让你用 iPhone 操控电脑上的编程助手。本仓库存放跑在电脑上的那一部分——`rudder` 守护进程，以及手机与守护进程共用的通信协议。
 
-守护进程拉起你已经在用的官方命令行编程工具，会话留在你的电脑上，再同步到手机。代码和对话记录都留在本机。
+守护进程启动你已经在用的命令行编程工具，把会话记录保存在电脑上。你在手机上查看的对话和文件会加密传到手机。各编程工具按自身设置连接模型服务商。
 
 ## 安装
 
+### Mac
+
+在运行编程智能体的 Mac 上用 Homebrew 安装电脑端程序，再启动配对：
+
 ```sh
 brew install rudderagents/tap/rudder
+rudder
 ```
 
-安装包见 [Homebrew tap](https://github.com/rudderagents/homebrew-tap)，iPhone 版上架信息见 [Rudder 官网](https://rudderagents.com/zh/)。
+公开安装包适用于 macOS 13（Ventura）或更高版本。Homebrew 会为 Apple 芯片或 Intel 处理器选择对应的已签名、公证的安装包。[Rudder 官网](https://rudderagents.com/zh/)列出各平台 App 的下载状态。
 
-formula 安装的是预先构建、经 Developer ID 签名并由 Apple 公证的单文件二进制（homebrew-core 只收从源码构建的 formula，所以公证后的二进制放在我们自己的 tap 里）。
-支持 macOS 13（Ventura）或更高，Apple 芯片（`darwin-arm64`）和 Intel（`darwin-x64`）各一份二进制，Homebrew 会自动选对。源码树里有 Windows 构建脚本，但 **1.0 不发布** Windows 包。
+### Linux
+
+目前公开的 Homebrew 安装包适用于 macOS。请在[发布文件列表](https://github.com/rudderagents/homebrew-tap/releases)中查看是否已有适合你系统的 Linux 安装包。
+
+### Windows
+
+Windows x64 和 arm64 安装包（启动器 `rudder.exe` 与种子运行时 `runtime\rudder.exe`）直接在本公开仓库的 GitHub Actions（`.github/workflows/windows.yml`）中构建。正式签名的 Windows 发布包将在 SignPath Foundation 审核通过后上线（详见[代码签名政策](#代码签名政策)）。
+
+安装后，可使用 `rudder install`、`rudder status` 和 `rudder uninstall` 管理登录时启动的计划任务。
 
 ## 工作方式
 
 <p align="center"><img alt="Mac 上一行命令，装好就能配对" src="docs/assets/feature-install-zh.png" width="100%"></p>
 
-运行 `rudder`，用 iPhone 上的 Rudder App 扫终端里的二维码。配对码一次性有效；手机配对成功后令牌会轮换，终端会打印下一张。
+运行 `rudder`（或 `rudder pair`）打开配对窗口。同一 Wi‑Fi 下，Rudder App 会发现这台电脑；点「连接」，输入终端显示的 6 位码。也可以扫二维码。登录 Rudder 账号后，在电脑上运行一次 `rudder login`，这台电脑就会出现在账号里所有已登录的设备上。
 
-<p align="center"><img alt="命令摆在眼前，看清再批" src="docs/assets/feature-approve-zh.png" width="100%"></p>
+<p align="center"><img alt="锁屏显示命令摘要，完整命令可在 Rudder 中查看" src="docs/assets/feature-approve-zh.png" width="100%"></p>
 
 编程助手要执行命令或改文件时，请求会出现在对话里、锁屏上和灵动岛里。批准、拒绝，或者接着聊。
 
 <p align="center"><img alt="出门在外，中继也读不到" src="docs/assets/feature-relay-zh.png" width="100%"></p>
 
-在同一 Wi-Fi 或 Tailscale tailnet 里，手机直连电脑（`https`/`wss`，端口 7749，App 按指纹钉住自签证书）。无法直连时，支持的操作可经 Rudder 中继送达，数据另有一层端到端加密（Noise，密钥来自你的配对），中继只转发它解不开的密文。守护进程发起的每个网络连接都写在 [NETWORK.md](NETWORK.md) 里。
+在同一 Wi-Fi 或 Tailscale tailnet 里，手机直连电脑（`https`/`wss`，端口 7749，App 按指纹钉住自签证书）。这两种直连方式都免费。无法直连时，Rudder Pro 可以通过官方中继查看和回复会话，数据另有一层端到端加密（Noise，密钥来自你的配对），中继只转发它解不开的密文。守护进程发起的每个网络连接都写在 [NETWORK.md](NETWORK.md) 里。
 
-> **仓库范围。** 这里只公开电脑端守护进程（`daemon/`）和协议定义（`daemon/src/protocol.ts`、`protocol/swift/`，即 Swift 包 `RudderProtocol`），许可证为
-> [Functional Source License 1.1，两年后转为 Apache 2.0](#许可证)。Rudder iOS App、中继服务和推送网关单独分发。守护进程的网络行为见 [NETWORK.md](NETWORK.md)。
+> **仓库范围。** 这里只公开电脑端守护进程（`daemon/`）、启动器（`crates/rudder-launcher/`）和协议定义（`daemon/src/protocol.ts`、`protocol/swift/`，即 Swift 包 `RudderProtocol`），许可证为
+> [Apache License 2.0](#许可证)。Rudder iOS App、中继服务和推送网关单独分发。守护进程的网络行为见 [NETWORK.md](NETWORK.md)。
 
 ## 使用
 
 ```sh
-rudder                       # 在当前终端运行，并显示配对二维码
-rudder install               # 注册用户 LaunchAgent：登录时启动，崩溃后重启
-rudder status                # 是否已加载、pid、上次退出、PATH 和日志
-rudder pair                  # 为正在运行的守护进程显示新的配对码（仅本机）
+rudder                       # 在当前终端运行，打开配对窗口并显示二维码
+rudder login                 # 把这台电脑加入你的 Rudder 账号（打印一个链接，在已登录的设备上确认）
+rudder logout                # 从账号里移除这台电脑；已配对的手机照常使用
+rudder pair                  # 打开 10 分钟配对窗口并显示新的配对码（仅本机）
 rudder devices               # 列出已配对的手机
 rudder devices revoke NAME   # 断开某台手机；它需要重新配对
 rudder relay on|off          # 是否使用官方中继（默认：开）
 rudder attach ID [--now]     # 在本终端接续一个手机会话
+```
+
+配对窗口开 10 分钟，或直到有手机配对成功。附近的手机会发现这台电脑，用 6 位码配对（120 秒内有效，输错 3 次作废）；二维码也可用，且一次性有效。如果已经有守护进程在跑，`rudder` 会显示它的新配对码，而不会再起一份。账号是可选的：不登录账号，配对照常可用。
+
+Linux 从源码启动时，保持运行 `bun start` 的终端打开，或用自行配置的服务管理器托管并查看状态。已装 Windows 版时，可以用
+`rudder install`、`rudder status`、`rudder uninstall` 管理登录时启动的计划任务。
+
+<details>
+<summary><b>macOS 后台模式、文件位置和升级</b></summary>
+
+```sh
+rudder install               # 注册用户 LaunchAgent：登录时启动，崩溃后重启
+rudder status                # 是否已加载、pid、上次退出、PATH 和日志
 rudder uninstall [--purge]   # 移除 LaunchAgent（--purge 同时删除数据和日志）
 ```
 
-如果已经有守护进程在跑，`rudder` 会显示它的配对码，而不会再起一份。
-
-<details>
-<summary><b>后台模式、文件位置和升级</b></summary>
 
 | | |
 |---|---|
@@ -124,7 +147,7 @@ rudder uninstall --purge && brew uninstall rudder      # 全部移除
 | `RUDDER_PUSH_GATEWAY=off` | 不发送锁屏通知 |
 | `RUDDER_UPDATE_CHECK=off` | 不每日检查是否有新的 Homebrew 版本 |
 
-三项都关掉时，守护进程只在本地网络上等候你的手机。
+这三项分别关闭官方中继、推送和更新检查。已加入 Rudder 账号的电脑仍会连接账号服务。运行 `rudder logout` 可将电脑移出账号。
 
 ## 校验二进制
 
@@ -170,14 +193,19 @@ swift test --package-path protocol/swift
 
 请见 [CONTRIBUTING.md](CONTRIBUTING.md)。外来补丁需附带 Developer Certificate of Origin（`git commit -s`），并在 Apache License 2.0 下授权给本项目。
 
+## 代码签名政策
+
+免费代码签名由 [SignPath.io](https://signpath.io/) 提供，签名证书由 [SignPath Foundation](https://signpath.org/) 签发。
+
+macOS 发布包使用 Apple Developer ID（`Team ID: RU6YBAV7ZA`）签名并通过 Apple 公证。Windows 二进制在 GitHub Actions（`.github/workflows/windows.yml`）中构建，正在申请接入 SignPath Foundation；未签名的 CI 产物不会作为签名版本分发。签名范围、团队角色与校验方式见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)，隐私条款见[隐私政策](https://rudderagents.com/zh/privacy/)，守护进程的全部外连见 [NETWORK.md](NETWORK.md)。
+
 ## 安全
 
 请在本仓库的 **Security** 页选择 **Report a vulnerability** 私下提交漏洞报告。详情见 [SECURITY.md](SECURITY.md)。
 
 ## 许可证
 
-守护进程和协议使用 **Functional Source License, Version 1.1, ALv2 Future License**
-（`FSL-1.1-ALv2`，也写作 FSL-1.1-Apache-2.0）。简而言之：除用于与之竞争的商业产品或服务外，你可以为此软件做使用、修改和再分发；每个版本发布两年后，该版本同时可在 Apache License 2.0 下使用。完整条款见 [LICENSE](LICENSE)。
+守护进程、启动器和协议使用 **Apache License, Version 2.0**（`Apache-2.0`）。完整条款见 [LICENSE](LICENSE)。
 
 “Rudder” 及 Rudder 标识是 Yu Zhu 的商标；本许可证不授予商标权。
 

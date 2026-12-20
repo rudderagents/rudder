@@ -147,7 +147,7 @@ describe("filter overrides are read once per git operation", () => {
 })
 
 // review3-1117: currentStates hashed the turn's files with `git hash-object --stdin-paths` run in the daemon's own cwd
-// (launchd starts rudderd in its checkout's daemon/, inside the rudder repository), without -C or the filter overrides.
+// (launchd starts rudderd in its checkout's rudderd/, inside the rudder repository), without -C or the filter overrides.
 // That repository's attributes and filter drivers applied to the workspace's files: its clean filter ran, and the hashes
 // no longer matched the snapshot's, so an untouched file read as changed.
 describe("currentStates hashes in the workspace's repository", () => {

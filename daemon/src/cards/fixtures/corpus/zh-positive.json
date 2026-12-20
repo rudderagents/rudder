@@ -1,0 +1,122 @@
+[
+  {
+    "id": "zh-photo1-claude",
+    "model": "Claude",
+    "rule": "P1",
+    "text": "`fix/chat-settings-settle` 已完成全部提交并验证…建议**合并进 `main` 并删分支**。请决定如何处理这条分支：\n- **合并进 `main` 并删分支**\n- **保留分支**\n- **丢弃**",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "合并进 main 并删分支", "recommended": true, "sendText": "合并进 main 并删分支" },
+        { "label": "保留分支", "sendText": "保留分支" },
+        { "label": "丢弃", "sendText": "丢弃" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p1-ordered-qwen",
+    "model": "Qwen",
+    "rule": "P1",
+    "text": "我已经定位到两处性能瓶颈。请问采用哪种优化方案：\n1. **只加内存缓存**（推荐）：改动最小，回滚方便\n2. **重写 SQLite 索引**：彻底解决慢查询",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "只加内存缓存", "detail": "改动最小，回滚方便", "marker": "1", "recommended": true, "sendText": "只加内存缓存" },
+        { "label": "重写 SQLite 索引", "detail": "彻底解决慢查询", "marker": "2", "sendText": "重写 SQLite 索引" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p1-code-title-deepseek",
+    "model": "DeepSeek",
+    "rule": "P1",
+    "text": "请决定接下来走哪条分支：\n- `feat/watch-card`：继续补齐手表界面\n- `main`：先合并稳定部分",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "feat/watch-card", "detail": "继续补齐手表界面", "sendText": "feat/watch-card" },
+        { "label": "main", "detail": "先合并稳定部分", "sendText": "main" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p2-ordered-codex",
+    "model": "Codex",
+    "rule": "P2",
+    "text": "1. 仅修主路径\n2. 同时重构缓存\n\n选哪个？",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "仅修主路径", "marker": "1", "sendText": "仅修主路径" },
+        { "label": "同时重构缓存", "marker": "2", "sendText": "同时重构缓存" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p2-lazy-grok",
+    "model": "Grok",
+    "rule": "P2",
+    "text": "A. 合并进 main\nB. 保留功能分支\nC. 丢弃当前改动\n你打算怎么处理？",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "合并进 main", "marker": "A", "sendText": "合并进 main" },
+        { "label": "保留功能分支", "marker": "B", "sendText": "保留功能分支" },
+        { "label": "丢弃当前改动", "marker": "C", "sendText": "丢弃当前改动" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p3-circled-antigravity",
+    "model": "Antigravity",
+    "rule": "P3",
+    "text": "全部检查通过。请选择 ① 合入 main（推荐）、② 保留分支、③ 丢弃。",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "合入 main", "marker": "①", "recommended": true, "sendText": "合入 main" },
+        { "label": "保留分支", "marker": "②", "sendText": "保留分支" },
+        { "label": "丢弃", "marker": "③", "sendText": "丢弃" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p3-paren-gemini",
+    "model": "Gemini",
+    "rule": "P3",
+    "text": "请选择：(1) 仅跑单元测试（不含真机）、(2) 全量构建并验证",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "仅跑单元测试（不含真机）", "marker": "(1)", "sendText": "仅跑单元测试（不含真机）" },
+        { "label": "全量构建并验证", "marker": "(2)", "sendText": "全量构建并验证" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p4-confirm-copilot",
+    "model": "Copilot",
+    "rule": "P4",
+    "text": "改好了，要不要现在帮你跑一遍全量测试？",
+    "expected": {
+      "kind": "confirm",
+      "options": [
+        { "id": "yes", "label": "确认继续", "sendText": "确认，按上面继续" },
+        { "id": "no", "label": "暂不处理", "sendText": "暂不，先不要操作" }
+      ]
+    }
+  },
+  {
+    "id": "zh-p4-confirm-drop-claude",
+    "model": "Claude",
+    "rule": "P4",
+    "text": "旧的 session 表没人用了，删掉吗？",
+    "expected": {
+      "kind": "confirm",
+      "options": [
+        { "id": "yes", "label": "确认继续", "sendText": "确认，按上面继续" },
+        { "id": "no", "label": "暂不处理", "sendText": "暂不，先不要操作" }
+      ]
+    }
+  }
+]

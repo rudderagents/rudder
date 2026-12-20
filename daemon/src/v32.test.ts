@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync } from "node:fs"
+import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createFakeAdapter, FAKE_SPEC } from "./adapter/fake"
 import { AgentError } from "./adapter/agent-error"
-import type { AgentAdapter } from "./adapter/types"
+import type { AdapterContext, AgentAdapter } from "./adapter/types"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { messagePublic, Store } from "./store"
 import { callMatch, enqueueItem, modelAcceptsImages, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS, ruleMatches, type SessionRule, steerControl } from "./v32"
+import { scaled } from "./test-support/wait"
 
 function payload(frame: Frame): Record<string, unknown> {
   return (frame.payload ?? {}) as Record<string, unknown>
@@ -17,7 +18,7 @@ function payload(frame: Frame): Record<string, unknown> {
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(10)
   }
 }
@@ -52,11 +53,11 @@ describe("v32 image capability", () => {
   })
 
   test("an upload returns an id and the following message lists it only after the upload", async () => {
-    const seen: string[] = []
+    const seen: Array<{ text: string; images: NonNullable<Parameters<AgentAdapter["reply"]>[1]["images"]> }> = []
     const adapter: AgentAdapter = {
       spec: FAKE_SPEC,
-      reply: async (text) => {
-        seen.push(text)
+      reply: async (text, ctx) => {
+        seen.push({ text, images: ctx.images ?? [] })
       },
     }
     const h = harness(adapter)
@@ -73,7 +74,9 @@ describe("v32 image capability", () => {
     await waitFor(() => seen.length === 1)
     const stored = h.store.listMessages(session.id).find((row) => row.role === "user")
     expect(stored?.payload).toContain(uploaded.id)
-    expect(seen[0]).toContain(uploaded.id)
+    expect(seen[0]!.text).toBe("see this")
+    expect(seen[0]!.images).toHaveLength(1)
+    expect(seen[0]!.images[0]!.path).toContain(uploaded.id)
   })
 })
 
@@ -153,6 +156,34 @@ describe("v32 queue", () => {
     expect(h.store.getSession(id)?.status).toBe("running")
   })
 
+  // 12-04: marking the line read replaced its payload, so a steered message kept only its 「📎 name」 words.
+  test("a steered line keeps its files and turn once the agent has read it", async () => {
+    let context: AdapterContext | undefined
+    const adapter: AgentAdapter = {
+      spec: { ...FAKE_SPEC, capabilities: { ...FAKE_SPEC.capabilities, steer: true } },
+      reply: (_text, ctx) => {
+        context = ctx
+        return new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }))
+      },
+      steer: async () => true,
+    }
+    const h = harness(adapter)
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    await h.service.invoke("message.send", { sessionId: id, text: "live" }, "1")
+    await waitFor(() => context !== undefined)
+    const note = await h.service.uploadAttachment(id, "note.txt", new TextEncoder().encode("hi"))
+    const queued = await h.service.invoke("message.send", { sessionId: id, text: "📎 note.txt\naside", attachments: [note.id] }, "2")
+    const item = (queued.result as { queued: { id: string } }).queued
+    await h.service.invoke("queue.steer", { sessionId: id, id: item.id }, "3")
+    const steered = () => JSON.parse(h.store.listMessages(id).find((row) => row.text.endsWith("aside"))?.payload ?? "{}")
+    const { steer: _, ...before } = steered()
+    expect(before).toMatchObject({ turnId: expect.any(String), attachments: [{ id: note.id, name: "note.txt" }] })
+    context?.emit({ type: "text", id: "a1", text: "ok" })
+    await waitFor(() => steered().steer === "read")
+    expect(steered()).toMatchObject({ ...before, readAt: expect.any(Number) })
+    await h.service.shutdown()
+  })
+
   test("steer writes the queued line and a rejected steer puts it back", async () => {
     const steered: string[] = []
     let release: (() => void) | undefined
@@ -180,6 +211,68 @@ describe("v32 queue", () => {
     expect(failed.error?.code).toBe("idle")
     const listed = await h.service.invoke("queue.list", { sessionId: id }, "6")
     expect((listed.result as { items: Array<{ text: string }> }).items.map((entry) => entry.text)).toEqual(["nope"])
+    release?.()
+  })
+
+  test("steer forwards image attachments as AdapterImage[] and keeps non-images in text", async () => {
+    const calls: Array<{ text: string; images?: Array<{ path: string; mediaType: string; bytes: number }> }> = []
+    let release: (() => void) | undefined
+    const adapter: AgentAdapter = {
+      spec: { ...FAKE_SPEC, id: "claude", capabilities: { ...FAKE_SPEC.capabilities, steer: true, images: true } },
+      reply: () => new Promise<void>((resolve) => { release = resolve }),
+      steer: async (_session, text, images) => {
+        calls.push({ text, images })
+        return true
+      },
+    }
+    const h = harness(adapter)
+    const id = h.store.createSession({ agent: "claude", cwd: h.dir }).id
+    await h.service.invoke("message.send", { sessionId: id, text: "live" }, "1")
+    const shot = await h.service.uploadAttachment(id, "shot.png", new Uint8Array([1, 2, 3, 4]))
+    const note = await h.service.uploadAttachment(id, "note.txt", new TextEncoder().encode("hi"))
+    const queued = await h.service.invoke("message.send", {
+      sessionId: id,
+      text: "look",
+      attachments: [shot.id, note.id],
+    }, "2")
+    const item = (queued.result as { queued: { id: string } }).queued
+    const res = await h.service.invoke("queue.steer", { sessionId: id, id: item.id }, "3")
+    expect(res.type).toBe("result")
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.text).toContain("look")
+    expect(calls[0]!.text).toContain("note.txt")
+    expect(calls[0]!.text).not.toContain("shot.png")
+    expect(calls[0]!.images).toEqual([{ path: expect.stringContaining("shot.png"), mediaType: "image/png", bytes: 4 }])
+    const steered = h.store.listMessages(id).find((row) => row.text === "look")
+    expect(JSON.parse(steered?.payload ?? "{}")).toMatchObject({
+      steer: "sent",
+      attachments: [{ id: shot.id, name: "shot.png" }, { id: note.id, name: "note.txt" }],
+    })
+    release?.()
+  })
+
+  test("steer refuses image attachments with invalid when the selected model rejects images", async () => {
+    let steered = false
+    let release: (() => void) | undefined
+    const adapter: AgentAdapter = {
+      spec: { ...FAKE_SPEC, id: "grok", capabilities: { ...FAKE_SPEC.capabilities, steer: true, images: true } },
+      probeSteer: async () => "ok",
+      reply: () => new Promise<void>((resolve) => { release = resolve }),
+      steer: async () => {
+        steered = true
+        return true
+      },
+    }
+    const h = harness(adapter)
+    const id = h.store.createSession({ agent: "grok", model: "grok-4", cwd: h.dir }).id
+    await h.service.invoke("message.send", { sessionId: id, text: "live" }, "1")
+    const shot = await h.service.uploadAttachment(id, "shot.png", new Uint8Array([1, 2, 3, 4]))
+    const queued = await h.service.invoke("message.send", { sessionId: id, text: "look", attachments: [shot.id] }, "2")
+    const item = (queued.result as { queued: { id: string } }).queued
+    h.store.patchSession(id, { model: "grok-code-fast-1" })
+    const res = await h.service.invoke("queue.steer", { sessionId: id, id: item.id }, "3")
+    expect(res.error?.code).toBe("invalid")
+    expect(steered).toBe(false)
     release?.()
   })
 
@@ -603,5 +696,59 @@ describe("session rules match the whole call", () => {
     const rules = [rule({})]
     expect(ruleMatches(rules, "s", "npm test", "Bash")).toBe(true)
     expect(ruleMatches(rules, "s", "npm test", "Bash", callMatch("Bash", { command: "npm test" }))).toBe(false)
+  })
+})
+
+// Session-level "always allow" matches the scope of Claude Code's own "don't ask again".
+describe("allow-always scope", () => {
+  test("edits by working directory, commands by tool + subcommand, everything else exact", async () => {
+    const options = [
+      { id: "once", label: "Allow", kind: "allow_once" },
+      { id: "session", label: "Always", kind: "allow_always" },
+    ] as const
+    const answers: Array<string | null> = []
+    const adapter: AgentAdapter = {
+      spec: FAKE_SPEC,
+      reply: async (text, ctx) => {
+        const [verb, ...rest] = text.split(" ")
+        const arg = rest.join(" ")
+        const request = verb === "edit"
+          ? { tool: "Edit", title: text, detail: arg, kind: "edit" as const, paths: [arg], match: callMatch("Edit", { file_path: arg }) }
+          : { tool: "Bash", title: text, detail: arg, kind: "execute" as const, command: arg, match: callMatch("Bash", { command: arg }) }
+        answers.push(await ctx.askPermission({ ...request, options: [...options] }))
+      },
+    }
+    const h = harness(adapter)
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    const asked = () => h.events.filter((event) => event.name === "permission.asked")
+    const idles = () => h.events.filter((event) => event.name === "agent.status" && payload(event).status === "idle").length
+    // One turn; returns whether the phone was asked (and answers it with `optionId` when it was).
+    const turn = async (text: string, optionId = "once") => {
+      const [askedBefore, idleBefore] = [asked().length, idles()]
+      void h.service.invoke("message.send", { sessionId: id, text }, crypto.randomUUID())
+      await waitFor(() => asked().length > askedBefore || idles() > idleBefore)
+      const wasAsked = asked().length > askedBefore
+      if (wasAsked) await h.service.invoke("permission.respond", { id: String(payload(asked().at(-1)!).id), optionId }, crypto.randomUUID())
+      await waitFor(() => idles() > idleBefore)
+      return wasAsked
+    }
+
+    expect(await turn("edit README.md", "session")).toBe(true)
+    expect(await turn(`edit ${join(h.dir, "src", "b.txt")}`)).toBe(false)
+    expect(await turn(`edit ${join(tmpdir(), "rudder-outside.txt")}`)).toBe(true)
+    expect(await turn("edit ../outside.txt")).toBe(true)
+    expect(await turn("run npm test", "session")).toBe(true)
+    expect(await turn("run npm test -- --watch")).toBe(false)
+    expect(await turn("run npm test && rm -rf x")).toBe(true)
+    expect(await turn("run rm x", "session")).toBe(true)
+    expect(await turn("run rm x")).toBe(false)
+    expect(await turn("run rm y")).toBe(true)
+    expect(answers.every((answer) => answer === "once")).toBe(true)
+
+    const listed = (await h.service.invoke("permission.rules", { sessionId: id }, "r")).result as { rules: Array<Record<string, unknown>> }
+    expect(listed.rules.map((rule) => rule.command)).toEqual([`${realpathSync(h.dir)}/**`, "npm test *", "rm x"])
+    for (const rule of listed.rules) expect(rule).not.toHaveProperty("scope")
+    // Kept across restarts with their scope.
+    expect(h.store.listRules().map((rule) => rule.scope)).toEqual(["directory", "prefix", undefined])
   })
 })

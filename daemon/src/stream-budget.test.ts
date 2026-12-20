@@ -83,6 +83,61 @@ async function streamReply(plain: boolean, poll?: (service: SessionService, sess
   return { store, hub, textId, delta, legacy, writes, writtenUnits, firstEvent, floor: ring.floor }
 }
 
+test("an outer stream commit failure retries the complete block once", async () => {
+  const store = new Store(":memory:")
+  const adapter: AgentAdapter = { spec: { ...FAKE_SPEC, id: "s" }, reply: async () => {} }
+  const appended: Array<{ id: string; text: string; seq: number }> = []
+  const service = new SessionService(store, adapter, (frame) => {
+    if (frame.name === "message.append") appended.push(frame.payload as typeof appended[number])
+  })
+  const id = store.createSession({ agent: "s" }).id
+
+  const commit = store.transaction.bind(store)
+  let depth = 0
+  let fail = true
+  store.transaction = (work) => commit(() => {
+    depth += 1
+    try {
+      const result = work()
+      if (fail && depth === 1 && store.getMessage("retry.block")) {
+        fail = false
+        throw new Error("commit fixture")
+      }
+      return result
+    } finally {
+      depth -= 1
+    }
+  })
+  const text = Reflect.get(service, "streamText").bind(service)
+  expect(() => text(id, "retry.block", "complete fixture", false)).not.toThrow()
+  expect(store.getMessage("retry.block")).toBeNull()
+  expect(appended).toHaveLength(0)
+  const deadline = realNow() + 2000
+  while (!store.getMessage("retry.block") && realNow() < deadline) await Bun.sleep(5)
+  expect(store.getMessage("retry.block")?.text).toBe("complete fixture")
+  expect(store.listMessages(id).map((row) => row.seq)).toEqual([1])
+  expect(appended.map((row) => row.text)).toEqual(["complete fixture"])
+  await service.shutdown()
+})
+
+test("a failed stream does not write into a replacement generation", async () => {
+  const store = new Store(":memory:")
+  const adapter: AgentAdapter = { spec: { ...FAKE_SPEC, id: "s" }, reply: async () => {} }
+  const service = new SessionService(store, adapter, () => {})
+  const id = store.createSession({ agent: "s" }).id
+  store.db.exec(`CREATE TRIGGER fail_stream_fixture BEFORE INSERT ON messages
+    WHEN NEW.id = 'old.block' BEGIN SELECT RAISE(ABORT, 'fixture'); END`)
+  const text = Reflect.get(service, "streamText").bind(service)
+  text(id, "old.block", "only for the old transcript", false)
+  store.db.query("UPDATE sessions SET generation = generation + 1 WHERE id = ?").run(id)
+  store.db.exec("DROP TRIGGER fail_stream_fixture")
+  await Bun.sleep(400)
+  expect(store.getMessage("old.block")).toBeNull()
+  text(id, "new.block", "current transcript", false)
+  expect(store.getMessage("new.block")?.text).toBe("current transcript")
+  await service.shutdown()
+})
+
 describe("a 1 MB streamed reply", () => {
   test("costs a delta phone at most 2.5 MB, and the replay ring still holds every delta", async () => {
     const { store, hub, textId, delta, firstEvent, floor } = await streamReply(false)
@@ -112,6 +167,16 @@ describe("a 1 MB streamed reply", () => {
     expect(polled.writes).toBe(quiet.writes)
     expect(polled.writtenUnits).toBe(quiet.writtenUnits)
     polled.hub.close()
+  }, 60_000)
+
+  test("is written back as often with a phone peeking at the chat every 200 ms as with none", async () => {
+    const quiet = await streamReply(false)
+    quiet.hub.close()
+    // A touch-down peek is a prefetch: it must not settle the stream as an open or a read does.
+    const peeked = await streamReply(false, (service, id) => service.invoke("session.open", { id, outline: true, peek: true }, "peek"))
+    expect(peeked.writes).toBe(quiet.writes)
+    expect(peeked.writtenUnits).toBe(quiet.writtenUnits)
+    peeked.hub.close()
   }, 60_000)
 
   test("still reaches a phone without delta support as full frames only", async () => {

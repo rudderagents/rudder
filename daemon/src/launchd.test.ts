@@ -8,6 +8,7 @@ import {
   launchArguments,
   loginLaunchArguments,
   parseLaunchctlPrint,
+  serviceOwner,
   parseLoginPath,
   parseServiceArgs,
   privacyFolder,
@@ -80,7 +81,7 @@ function harness(script: { loaded?: RunResult; startsAs?: RunResult; bootstrap?:
   const plist = join(home, "Library", "LaunchAgents", "com.example.rudderd.test.plist")
   const logs = join(home, "Library", "Logs", "Rudder")
   const verbs = () => calls.map((argv) => (argv[0] === "/bin/zsh" ? "shell" : `${basename(argv[0])} ${argv[1]}`))
-  const h = { ctx, calls, lines, home, plist, logs, verbs, plistJson: script.plist ?? {} }
+  const h = { ctx, calls, lines, home, plist, logs, verbs, plistJson: script.plist ?? {}, setLoaded: (result: RunResult) => { loaded = result } }
   return h
 }
 
@@ -104,10 +105,10 @@ describe("plist", () => {
     expect(xml.indexOf("<key>PATH</key>")).toBeLessThan(xml.indexOf("<key>RUDDER_PUSH_GATEWAY</key>"))
   })
 
-  test("restarts on a crash but not on a clean exit, and runs at load", () => {
+  test("restarts after any exit, and runs at load", () => {
     const xml = renderPlist(spec)
     expect(xml).toContain("<key>RunAtLoad</key>\n\t<true/>")
-    expect(xml).toContain("<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>")
+    expect(xml).toContain("<key>KeepAlive</key>\n\t<true/>")
   })
 
   test("refuses control characters XML cannot carry", () => {
@@ -127,7 +128,7 @@ describe("plist", () => {
       WorkingDirectory: spec.workingDirectory,
       EnvironmentVariables: spec.environment,
       RunAtLoad: true,
-      KeepAlive: { SuccessfulExit: false },
+      KeepAlive: true,
       ThrottleInterval: 10,
       StandardOutPath: spec.stdoutPath,
       StandardErrorPath: spec.stderrPath,
@@ -191,7 +192,8 @@ describe("arguments", () => {
     expect(parseServiceArgs(["install"])).toEqual({ kind: "install" })
     expect(parseServiceArgs(["uninstall"])).toEqual({ kind: "uninstall", purge: false })
     expect(parseServiceArgs(["uninstall", "--purge"])).toEqual({ kind: "uninstall", purge: true })
-    expect(parseServiceArgs(["status"])).toEqual({ kind: "status" })
+    expect(parseServiceArgs(["status"])).toEqual({ kind: "status", json: false })
+    expect(parseServiceArgs(["status", "--json"])).toEqual({ kind: "status", json: true })
   })
 
   test("unknown commands and flags are refused", () => {
@@ -216,7 +218,7 @@ describe("launchctl print", () => {
       "\tlast terminating signal = Killed: 9",
       "}",
     ].join("\n")
-    expect(parseLaunchctlPrint(text)).toEqual({ state: "running", pid: 50205, lastExit: "0", lastSignal: "Killed: 9", runs: 3 })
+    expect(parseLaunchctlPrint(text)).toEqual({ state: "running", pid: 50205, lastExit: "0", lastSignal: "Killed: 9", runs: 3, program: null, parentBundle: null })
     expect(parseLaunchctlPrint("gui/501/x = {\n\tstate = not running\n\tlast exit code = (never exited)\n}")).toMatchObject({
       state: "not running",
       pid: null,
@@ -225,12 +227,83 @@ describe("launchctl print", () => {
   })
 })
 
+const appManaged = (program: string) => ok(`gui/501/com.example.rudderd.test = {\n\tstate = running\n\tprogram = ${program}\n\tpid = 77\n}\n`)
+
+/** A Rudder.app bundle program inside the harness home, so the registration is not stale. */
+function bundleProgram(home: string): string {
+  const program = join(home, "Applications", "Rudder.app", "Contents", "MacOS", "rudderd")
+  mkdirSync(dirname(program), { recursive: true })
+  writeFileSync(program, "")
+  return program
+}
+
+/** `launchctl print` for a job Rudder.app registered with SMAppService (2026-11-21 spike): no `program =` line. */
+const smAppService = (state = "running") =>
+  ok(
+    `gui/501/com.example.rudderd.test = {\n\tactive count = 1\n\tpath = (submitted by smd.347)\n\ttype = LaunchAgent\n\tstate = ${state}\n\n` +
+      "\tprogram identifier = Contents/MacOS/rudderd (mode: 2)\n\tparent bundle identifier = com.zysuccess.rudder.mac\n\tparent bundle version = 30\n}\n",
+  )
+
+describe("service owner", () => {
+  test("an SMAppService job names its parent app instead of a program path", () => {
+    const state = parseLaunchctlPrint(smAppService().stdout)
+    expect(state.parentBundle).toBe("com.zysuccess.rudder.mac")
+    expect(state.program).toBeNull()
+    expect(serviceOwner(state, () => false, () => false)).toBe("app")
+    // Not running and the app is nowhere: a leftover registration, so the CLI may take the service back.
+    expect(serviceOwner(parseLaunchctlPrint(smAppService("not running").stdout), () => false, () => false)).toBe("cli")
+    expect(serviceOwner(parseLaunchctlPrint(smAppService("not running").stdout), () => false, (id) => id === "com.zysuccess.rudder.mac")).toBe("app")
+  })
+
+  test("installRefusesAnSMAppServiceRegistration", async () => {
+    const h = harness()
+    h.setLoaded(smAppService())
+    await expect(install(h.ctx)).rejects.toThrow("Rudder.app manages the service on this Mac")
+    expect(h.verbs()).not.toContain("launchctl bootstrap")
+  })
+
+
+  test("serviceOwnerReadsTheProgramPath", () => {
+    const present = () => true
+    expect(serviceOwner(null, present)).toBe("none")
+    expect(serviceOwner(parseLaunchctlPrint(appManaged("/Applications/Rudder.app/Contents/MacOS/rudderd").stdout), present)).toBe("app")
+    expect(serviceOwner(parseLaunchctlPrint("gui/501/x = {\n\tstate = running\n\tprogram = /opt/homebrew/bin/rudder\n}"), present)).toBe("cli")
+    expect(serviceOwner(parseLaunchctlPrint("gui/501/x = {\n\tstate = not running\n}"), present)).toBe("cli")
+  })
+
+  test("a registration whose app was deleted is stale, not the app's", () => {
+    expect(serviceOwner(parseLaunchctlPrint(appManaged("/Applications/Gone.app/Contents/MacOS/rudderd").stdout), () => false)).toBe("cli")
+  })
+
+  test("installRefusesWhenTheAppManagesTheService", async () => {
+    const h = harness()
+    h.setLoaded(appManaged(bundleProgram(h.home)))
+    await expect(install(h.ctx)).rejects.toThrow("Rudder.app manages the service on this Mac")
+    expect(h.verbs()).not.toContain("launchctl bootstrap")
+    expect(existsSync(h.plist)).toBe(false)
+  })
+
+  test("uninstallRefusesWhenTheAppManagesTheService", async () => {
+    const h = harness()
+    h.setLoaded(appManaged(bundleProgram(h.home)))
+    await expect(uninstall(h.ctx, false)).rejects.toThrow("Rudder.app manages the service on this Mac")
+    expect(h.verbs()).not.toContain("launchctl bootout")
+  })
+
+  test("after Rudder.app is deleted, install takes the service back", async () => {
+    const h = harness({ loaded: appManaged("/Applications/Gone.app/Contents/MacOS/rudderd"), probe: [false, true] })
+    await install(h.ctx)
+    expect(h.verbs()).toContain("launchctl bootout")
+    expect(h.verbs()).toContain("launchctl bootstrap")
+  })
+})
+
 describe("install", () => {
   test("writes the plist, bootstraps it and waits for /health", async () => {
     const h = harness({ probe: [false, true] })
     await install(h.ctx)
-    expect(h.verbs()).toEqual(["shell", "launchctl print", "plutil -lint", "launchctl bootstrap", "launchctl print"])
-    expect(h.calls[3]).toEqual(["/bin/launchctl", "bootstrap", "gui/501", h.plist])
+    expect(h.verbs()).toEqual(["launchctl print", "shell", "launchctl print", "plutil -lint", "launchctl bootstrap", "launchctl print"])
+    expect(h.calls[4]).toEqual(["/bin/launchctl", "bootstrap", "gui/501", h.plist])
     const xml = readFileSync(h.plist, "utf8")
     expect(statSync(h.plist).mode & 0o777).toBe(0o644)
     // The login PATH's bun, not the versioned Cellar path this process happens to run from.
@@ -352,6 +425,7 @@ describe("install", () => {
     const h = harness({ loaded: running(7), startsAs: running(8), probe: [false, true] })
     await install(h.ctx)
     expect(h.verbs()).toEqual([
+      "launchctl print",
       "shell",
       "launchctl print",
       "launchctl bootout",
@@ -361,7 +435,7 @@ describe("install", () => {
       "launchctl print",
     ])
     expect(h.lines[0]).toBe("com.example.rudderd.test is loaded (pid 7); stopping it to reinstall")
-    expect(h.lines[1]).toBe("installed com.example.rudderd.test: pid 8, starts at login, restarts after a crash (a clean exit stays down)")
+    expect(h.lines[1]).toBe("installed com.example.rudderd.test: pid 8, starts at login, restarts whenever it stops")
   })
 
   test("TLS changes the probe to https", async () => {
@@ -384,6 +458,23 @@ describe("install", () => {
     expect(error.message).toContain(`/bin/launchctl bootstrap gui/501 ${h.plist} failed (exit 5): Bootstrap failed: 5: Input/output error`)
     expect(error.message).toContain("rolled back, nothing is installed")
     expect(existsSync(h.plist)).toBe(false)
+  })
+
+  test("a failed replacement bootstrap reloads the prior plist even without a readable stderr log", async () => {
+    const h = harness({ loaded: running(7), probe: [false, true] })
+    const saved = "<plist>previous settings</plist>"
+    mkdirSync(join(h.logs, "com.example.rudderd.test.err.log"), { recursive: true })
+    mkdirSync(dirname(h.plist), { recursive: true })
+    writeFileSync(h.plist, saved)
+    const run = h.ctx.run
+    let bootstraps = 0
+    h.ctx.run = (argv) => {
+      if (argv[0] === "/bin/launchctl" && argv[1] === "bootstrap" && ++bootstraps === 1) return fail(5, "fixture failure")
+      return run(argv)
+    }
+    await expect(install(h.ctx)).rejects.toThrow("restored the previous LaunchAgent and verified its health")
+    expect(readFileSync(h.plist, "utf8")).toBe(saved)
+    expect(bootstraps).toBe(2)
   })
 
   test("a port that already answers stops the install before anything is written", async () => {
@@ -479,7 +570,32 @@ describe("uninstall and status", () => {
     expect(existsSync(h.plist)).toBe(false)
     expect(existsSync(data)).toBe(false)
     expect(existsSync(h.logs)).toBe(false)
-    expect(h.lines).toContain(`deleting ${data}: database, TLS key and pairing; paired phones must pair again`)
+    expect(h.lines).toContain(`deleting ${data}: database, TLS key and pairing; paired devices must pair again`)
+  })
+
+  test("--purge preserves an unrelated document in a custom data directory", async () => {
+    const data = mkdtempSync(join(tmpdir(), "rudder-shared-data-"))
+    homes.push(data)
+    writeFileSync(join(data, "rudder.sqlite"), "")
+    writeFileSync(join(data, "dictation-polish.json"), "private")
+    const temporary = `dictation-polish.json.tmp-123-${crypto.randomUUID()}`
+    writeFileSync(join(data, temporary), "private")
+    writeFileSync(join(data, `${temporary}.notes`), "keep")
+    const unrelatedDirectory = `dictation-polish.json.tmp-456-${crypto.randomUUID()}`
+    mkdirSync(join(data, unrelatedDirectory))
+    mkdirSync(join(data, "turn-snapshots"))
+    writeFileSync(join(data, "turn-snapshots", "blob"), "private")
+    writeFileSync(join(data, "document.txt"), "keep")
+    const h = harness({ plist: { EnvironmentVariables: { RUDDER_HOME: data } } })
+    installedPlist(h)
+    await uninstall(h.ctx, true)
+    expect(existsSync(join(data, "rudder.sqlite"))).toBe(false)
+    expect(existsSync(join(data, "dictation-polish.json"))).toBe(false)
+    expect(existsSync(join(data, temporary))).toBe(false)
+    expect(readFileSync(join(data, `${temporary}.notes`), "utf8")).toBe("keep")
+    expect(existsSync(join(data, unrelatedDirectory))).toBe(true)
+    expect(existsSync(join(data, "turn-snapshots"))).toBe(false)
+    expect(readFileSync(join(data, "document.txt"), "utf8")).toBe("keep")
   })
 
   test("--purge refuses a folder that holds no Rudder files, before changing anything", async () => {
@@ -499,6 +615,30 @@ describe("uninstall and status", () => {
     expect(existsSync(h.plist)).toBe(false)
     expect(existsSync(h.ctx.defaultDataDir)).toBe(true)
     expect(h.lines.at(-1)).toContain("uninstall --purge deletes them")
+  })
+
+  test("status --json prints one line a script can read", () => {
+    const h = harness({
+      loaded: ok("x = {\n\tstate = running\n\tpid = 77\n}"),
+      plist: { ProgramArguments: ["/opt/homebrew/bin/rudder"], EnvironmentVariables: { RUDDER_PORT: "17791", PATH: LOGIN_PATH } },
+    })
+    installedPlist(h)
+    expect(status(h.ctx, { json: true })).toBe(0)
+    expect(h.lines).toHaveLength(1)
+    expect(JSON.parse(h.lines[0])).toEqual({
+      running: true,
+      version: expect.stringMatching(/^\d+\.\d+\.\d+$/),
+      owner: "cli",
+      dataDir: h.ctx.defaultDataDir,
+      port: 17791,
+    })
+    const app = harness()
+    app.setLoaded(ok(`x = {\n\tstate = running\n\tprogram = ${bundleProgram(app.home)}\n}`))
+    expect(status(app.ctx, { json: true })).toBe(0)
+    expect(JSON.parse(app.lines[0])).toMatchObject({ running: true, owner: "app", port: 17791 })
+    const none = harness()
+    expect(status(none.ctx, { json: true })).toBe(1)
+    expect(JSON.parse(none.lines[0])).toMatchObject({ running: false, owner: "none" })
   })
 
   test("status shows pid, last exit and the plist's PATH, and exits 0 only while running", () => {
@@ -534,6 +674,19 @@ describe("programFor", () => {
     })
     expect(programFor("/Users/x/rudder/daemon/src", "/Users/x/.bun/bin/bun")).toMatchObject({ kind: "source", bun: "/Users/x/.bun/bin/bun" })
   })
+
+  test("binary program under the launcher is the launcher path", () => {
+    const env = { RUDDER_LAUNCHER: "/opt/homebrew/bin/rudder", RUDDER_LAUNCHER_ABI: "1" }
+    const program = programFor("/$bunfs/root", "/x/runtimes/1.2.0/rudder", env)
+    expect(program).toEqual({ kind: "binary", path: "/opt/homebrew/bin/rudder" })
+    // The plist keeps the stable brew link, never the versioned runtime path.
+    expect(launchArguments(program, (name) => (name === "rudder" ? "/opt/homebrew/bin/rudder" : null), "/opt/homebrew/bin")).toEqual(["/opt/homebrew/bin/rudder"])
+    expect(launchArguments(program, () => null, "/usr/bin")).toEqual(["/opt/homebrew/bin/rudder"])
+    // An unknown ABI is not a launcher: the runtime path stays.
+    expect(programFor("/$bunfs/root", "/x/runtimes/1.2.0/rudder", { ...env, RUDDER_LAUNCHER_ABI: "9" })).toEqual({ kind: "binary", path: "/x/runtimes/1.2.0/rudder" })
+    // A source checkout is never redirected.
+    expect(programFor("/Users/x/rudder/daemon/src", "/Users/x/.bun/bin/bun", env)).toMatchObject({ kind: "source" })
+  })
 })
 
 
@@ -567,4 +720,16 @@ describe("login service launch", () => {
 
 test("fish login launch forwards literal arguments using its own argv array", () => {
   expect(loginLaunchArguments("/opt/homebrew/bin/fish", ["/a path/bun", "$(literal)"])).toEqual(["/opt/homebrew/bin/fish", "-lic", "exec $argv", "/a path/bun", "$(literal)"])
+})
+
+test("rudderEnvironment strips ephemeral launcher env vars", () => {
+  const filtered = rudderEnvironment({
+    RUDDER_PORT: "7777",
+    RUDDER_LAUNCHD_LABEL: "dev.rudder.test",
+    RUDDER_LAUNCHER: "/opt/homebrew/bin/rudder",
+    RUDDER_LAUNCHER_ABI: "1",
+    RUDDER_LAUNCHER_SEED: "/opt/homebrew/Cellar/rudder/1.0.0/libexec/rudder-runtime",
+    RUDDER_RUNTIME_SOURCE: "seed",
+  })
+  expect(filtered).toEqual({ RUDDER_PORT: "7777" })
 })

@@ -175,6 +175,26 @@ describe("relay attachment chunks", () => {
     expect(again.attachment?.id).toBe("id-1")
   })
 
+  test("an abandoned upload releases its buffer without another attachment request", async () => {
+    const board = new RelayUploadBoard(Date.now, { stallMs: 25 })
+    await board.accept("phone", piece(Buffer.from("ab"), 0, 4), remember)
+    expect(board.heldBytes()).toBe(2)
+    const deadline = Date.now() + 2000
+    while (board.heldBytes() !== 0 && Date.now() < deadline) await Bun.sleep(5)
+    expect(board.heldBytes()).toBe(0)
+    board.close()
+  })
+
+  test("all devices share one in-flight allocation limit", async () => {
+    const board = new RelayUploadBoard(Date.now, { bufferBudget: 5 })
+    await board.accept("one", piece(Buffer.from("abc"), 0, 5), remember)
+    const blocked = await failure(board.accept("two", piece(Buffer.from("xyz"), 0, 5), remember))
+    expect(blocked.code).toBe("busy")
+    expect(board.heldBytes()).toBe(3)
+    board.close()
+    expect(board.heldBytes()).toBe(0)
+  })
+
   test("an empty file is one empty chunk", async () => {
     const board = new RelayUploadBoard()
     let seen = -1
@@ -299,8 +319,59 @@ describe("attachment.put over the session", () => {
         sessionId, turnId: "missing", path: "a.png", side: "after",
       }, "t")
       expect(preview.error?.code).toBe("not_found")
+      const previewScreen = await service.invoke("turn.preview", {
+        sessionId, turnId: "missing", path: "a.png", side: "after", variant: "screen",
+      }, "t2")
+      expect(previewScreen.error?.code).toBe("not_found")
     } finally {
       rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
+  test("turn.preview with variant=screen compresses large image snapshots and returns deterministic version across slices", async () => {
+    const pngHeader = Buffer.alloc(24)
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader)
+    pngHeader.writeUInt32BE(13, 8)
+    pngHeader.write("IHDR", 12, "ascii")
+    pngHeader.writeUInt32BE(3000, 16)
+    pngHeader.writeUInt32BE(2000, 20)
+    const rawSnapshot = Buffer.concat([pngHeader, Buffer.alloc(700 * 1024, 0x41)])
+    const cacheDir = mkdtempSync(join(WORKSPACE_ROOT, "turn-screen-"))
+    let service: SessionService | undefined
+    try {
+      const { FileService } = await import("./file-service")
+      const fakeJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(600 * 1024, 0x22)])
+      const files = new FileService({
+        cacheDir, blobBase: "https://blob.test", platform: "darwin",
+        run: async (argv) => {
+          const fs = await import("node:fs")
+          fs.writeFileSync(argv.at(-1)!, fakeJpg)
+          return { code: 0, stdout: "", timedOut: false }
+        },
+      })
+      service = new SessionService(new Store(":memory:"), createFakeAdapter(), () => {}, { files })
+      const created = await service.invoke("session.create", { cwd: cacheDir, title: "img" }, "c")
+      const sessionId = (created.result as { session: { id: string } }).session.id
+      let previewReads = 0
+      ;(service as unknown as { ctx: { readTurnPreview: () => Promise<{ data: Uint8Array; mediaType: string }> } }).ctx.readTurnPreview =
+        async () => {
+          previewReads += 1
+          return { data: rawSnapshot, mediaType: "image/png" }
+        }
+      const c1 = (await service.invoke("turn.preview", {
+        sessionId, turnId: "turn-1", path: "big.png", side: "after", variant: "screen", offset: 0, length: 512 * 1024,
+      }, "p1")).result as { bytes: number; offset: number; data: string; version: string }
+      const c2 = (await service.invoke("turn.preview", {
+        sessionId, turnId: "turn-1", path: "big.png", side: "after", variant: "screen", offset: c1.bytes > 512 * 1024 ? 512 * 1024 : 0, length: 512 * 1024,
+      }, "p2")).result as { bytes: number; offset: number; data: string; version: string }
+      expect(previewReads).toBe(1)
+      expect(c1.bytes).toBe(fakeJpg.byteLength)
+      expect(c2.version).toBe(c1.version)
+      const assembled = Buffer.concat([Buffer.from(c1.data, "base64"), Buffer.from(c2.data, "base64")])
+      expect(assembled).toEqual(fakeJpg)
+    } finally {
+      await service?.shutdown()
+      rmSync(cacheDir, { recursive: true, force: true })
     }
   })
 })

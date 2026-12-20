@@ -85,9 +85,9 @@ describe("rudder attach (step 7)", () => {
     writeFileSync(go, "")
     expect(await running).toBe(0)
     expect(out[0]).toBe(`⎈ Rudder · 「README install steps」 · claude · ${kit.cwd.replace(process.env.HOME ?? "", "~")}`)
-    expect(out).toContain("  已交给终端，手机上这个会话变为只能看。")
+    expect(out).toContain("  已交接至终端，手机上此会话将变为只读。")
     expect(out).toContain(`  → fake-claude --resume ${nativeId.slice(0, 14)}… --permission-mode default`)
-    expect(out.at(-1)).toBe("⎈ 已交还手机：终端里新增 2 条消息已同步。")
+    expect(out.at(-1)).toBe("⎈ 已交还手机，并同步终端新增的 2 条消息。")
     expect(kit.handoff.holder(kit.store.getSession(id)!, true).kind).toBe("none")
     const texts = kit.store.listMessages(id).map((row) => row.text)
     expect(texts.slice(-3)).toEqual(["以下在电脑终端里", "typed in the terminal", "answered in the terminal"])
@@ -128,11 +128,11 @@ describe("rudder attach (step 7)", () => {
   test("errors: no such session, no daemon, no claude", async () => {
     const { deps, out, kit } = setup()
     expect(await attach(deps(), "9z9z", false)).toBe(1)
-    expect(out.at(-1)).toBe("✗ 找不到会话 9z9z。在手机上打开会话 → … → 回电脑继续，看它的短号。")
+    expect(out.at(-1)).toBe("✗ 未找到会话 9z9z。请在手机上打开会话 → … → 回电脑继续，查看短号。")
     expect(await attach({ ...deps(), request: async () => null }, "abcd", false)).toBe(1)
-    expect(out.at(-1)).toBe("✗ Rudder 没在运行。先执行 rudder，或 rudder install 让它常驻。")
+    expect(out.at(-1)).toBe("✗ Rudder 未运行。请先运行 rudder，或使用 rudder install 后台运行。")
     expect(await attach({ ...deps(), which: () => null }, "abcd", false)).toBe(1)
-    expect(out.at(-1)).toBe("✗ 这台电脑上找不到 claude 命令。装好 Claude Code 后再试。")
+    expect(out.at(-1)).toBe("✗ 此电脑未找到 claude 命令。请安装 Claude Code 后重试。")
     void kit
   })
 

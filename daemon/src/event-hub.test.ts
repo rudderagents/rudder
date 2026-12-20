@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { EventHub, type HubSocket } from "./event-hub"
+import { type AttachOptions, EventHub, type HubSocket, RELAY_REPLAY_CAP, RELAY_SYNC_REPLAY_BURST_BYTES, WATCH_LIMIT } from "./event-hub"
 import { eventFrame, type Frame } from "./protocol"
+import { MAX_BUFFERED_BYTES } from "./ws-send"
 
 function sample(frame: Frame): number {
   // The first id a hub with no store publishes is 2, one digit, so every frame in the budget test is this long.
@@ -343,4 +344,575 @@ test("bodyPages is negotiated only for full clients that request it", () => {
   hub.helloStarted(legacy)
   expect(hub.resume(legacy, { features: ["outline"] }).result.features).toEqual(["outline"])
   hub.close()
+})
+
+test("creation receipts, limit handoff, model drafts and gitWorktree are negotiated together", () => {
+  const hub = new EventHub(null)
+  const socket = { send() {} }
+  hub.attach(socket)
+  hub.helloStarted(socket)
+  expect(hub.resume(socket, { features: ["createReceipt", "turnLimitHandoff", "modelDraft", "gitWorktree"] }).result.features).toEqual(["createReceipt", "turnLimitHandoff", "modelDraft", "gitWorktree"])
+  hub.close()
+})
+
+test("steerImages feature is negotiated by hello", () => {
+  const hub = new EventHub(null)
+  const socket = { send() {} }
+  hub.attach(socket)
+  hub.helloStarted(socket)
+  expect(hub.resume(socket, { features: ["steerImages"] }).result.features).toEqual(["steerImages"])
+  hub.close()
+})
+
+test("hello without new features keeps legacy frames", () => {
+  const hub = new EventHub(null)
+  const full = { send() {} }
+  hub.attach(full)
+  hub.helloStarted(full)
+  expect(hub.resume(full, { features: ["sync", "chain"] }).result.features).toEqual(["chain", "sync"])
+  const modern = { send() {} }
+  hub.attach(modern)
+  hub.helloStarted(modern)
+  expect(hub.resume(modern, { features: ["open", "tailPush", "liveOutline"] }).result.features).toEqual(["open", "tailPush", "liveOutline"])
+  const restricted = { send() {} }
+  hub.attach(restricted, { only: new Set(["session.upsert"]) })
+  hub.helloStarted(restricted)
+  expect(hub.resume(restricted, { features: ["open", "tailPush", "liveOutline"] }).result.features).toEqual(["liveOutline"])
+  hub.close()
+})
+
+describe("capped relay replay", () => {
+  function capped(hub: EventHub, cursor: number, options: { sessionId?: string; only?: ReadonlySet<string>; features?: string[] } = {}) {
+    const sent: Frame[] = []
+    const socket: HubSocket = { send: (raw: string) => void sent.push(JSON.parse(raw) as Frame) }
+    hub.attach(socket, { replayCap: RELAY_REPLAY_CAP, only: options.only })
+    hub.helloStarted(socket)
+    const resumed = hub.resume(socket, { lastEventId: cursor, sessionId: options.sessionId, features: options.features })
+    resumed.flush()
+    return { socket, sent, result: resumed.result }
+  }
+
+  test("a capped socket resyncs instead of replaying more than 2000 events", () => {
+    const hub = new EventHub(null)
+    const frame = eventFrame("session.upsert", { id: "s" })
+    const cursor = hub.lastEventId
+    for (let i = 0; i < 2000; i++) hub.publish(frame)
+    const exact = capped(hub, cursor)
+    expect(exact.result.resync).toBe(false)
+    expect(exact.sent.length).toBe(2000)
+    hub.publish(frame)
+    const over = capped(hub, cursor)
+    expect(over.result.resync).toBe(true)
+    expect(over.sent.length).toBe(0)
+    hub.close()
+  })
+
+  test("a capped socket resyncs past 1 MB of replay, while deflate-enabled raises the cap to 4 MB", () => {
+    const hub = new EventHub(null)
+    const cursor = hub.lastEventId
+    for (let i = 0; i < 3; i++) hub.publish(eventFrame("session.upsert", { id: "s", text: "x".repeat(400_000) }))
+    const plain = capped(hub, cursor)
+    expect(plain.result.resync).toBe(true)
+    expect(plain.sent.length).toBe(0)
+    const deflated = capped(hub, cursor, { features: ["deflate"] })
+    expect(deflated.result.resync).toBe(false)
+    expect(deflated.sent.length).toBe(3)
+    for (let i = 0; i < 5; i++) hub.publish(eventFrame("session.upsert", { id: "s", text: "x".repeat(400_000) }))
+    const tooBigEvenDeflated = capped(hub, cursor, { features: ["deflate"] })
+    expect(tooBigEvenDeflated.result.resync).toBe(true)
+    expect(tooBigEvenDeflated.sent.length).toBe(0)
+    hub.close()
+  })
+
+  test("events the socket would not be sent do not count toward the cap", () => {
+    const hub = new EventHub(null)
+    const cursor = hub.lastEventId
+    for (let i = 0; i < 400; i++) hub.publish(eventFrame("session.upsert", { id: "s" }))
+    const free = capped(hub, cursor, { only: new Set(["approval.request"]) })
+    expect(free.result.resync).toBe(false)
+    hub.close()
+  })
+
+  test("replayScope refuses past the cap", () => {
+    const hub = new EventHub(null)
+    const socket = capped(hub, hub.lastEventId, { sessionId: "s" })
+    const cursor = hub.lastEventId
+    for (let i = 0; i < 2001; i++) hub.publish(eventFrame("message.upsert", { sessionId: "s", id: String(i) }))
+    expect(hub.replayScope(socket.socket, "s", cursor)).toEqual({ replayed: false, count: 0 })
+    hub.close()
+  })
+
+  test("an uncapped socket still replays everything", () => {
+    const hub = new EventHub(null)
+    const sent: Frame[] = []
+    const socket: HubSocket = { send: (raw: string) => void sent.push(JSON.parse(raw) as Frame) }
+    hub.attach(socket)
+    hub.helloStarted(socket)
+    const cursor = hub.lastEventId
+    for (let i = 0; i < 4000; i++) hub.publish(eventFrame("session.upsert", { id: "s" }))
+    sent.length = 0
+    const resumed = hub.resume(socket, { lastEventId: cursor })
+    resumed.flush()
+    expect(resumed.result.resync).toBe(false)
+    expect(sent.length).toBe(4000)
+    hub.close()
+  })
+})
+
+describe("tail push", () => {
+  function watcher(hub: EventHub, attach: AttachOptions, features: string[] = ["tailPush"], sessionId?: string) {
+    const sent: Frame[] = []
+    const socket: HubSocket & { sent: Frame[] } = { sent, send: (raw: string) => void sent.push(JSON.parse(raw) as Frame) }
+    hub.attach(socket, attach)
+    hub.helloStarted(socket)
+    hub.resume(socket, { features, lastEventId: hub.lastEventId, sessionId }).flush()
+    sent.length = 0
+    return socket
+  }
+  const tail = (sessionId: string) => eventFrame("session.tail", { sessionId, generation: 0, lastRev: 1, rows: [], complete: true })
+
+  test("a tail reaches a watching socket that is not focused on it", () => {
+    const hub = new EventHub(null)
+    const away = watcher(hub, { tails: true })
+    const focused = watcher(hub, { tails: true }, ["tailPush"], "s")
+    const old = watcher(hub, { tails: true }, [])
+    const other = watcher(hub, { tails: true })
+    expect(hub.watch(away, ["s"])).toEqual(["s"])
+    expect(hub.watch(focused, ["s"])).toEqual(["s"])
+    // A socket that did not negotiate tailPush (an old app, Android) accepts nothing and never hears a tail.
+    expect(hub.watch(old, ["s"])).toEqual([])
+    expect(hub.watch(other, ["t"])).toEqual(["t"])
+    const before = hub.lastEventId
+    expect(hub.sendTail("s", tail("s"))).toBe(1)
+    expect(away.sent.map((frame) => frame.name)).toEqual(["session.tail"])
+    // Not numbered or kept for replay.
+    expect(away.sent[0]?.eventId).toBeUndefined()
+    expect(hub.lastEventId).toBe(before)
+    expect(focused.sent).toEqual([])
+    expect(old.sent).toEqual([])
+    expect(other.sent).toEqual([])
+    // An empty set stops the tails.
+    expect(hub.watch(away, [])).toEqual([])
+    expect(hub.sendTail("s", tail("s"))).toBe(0)
+    hub.close()
+  })
+
+  test("a free relay socket cannot watch", () => {
+    const hub = new EventHub(null)
+    const free = watcher(hub, { tails: false, replayCap: RELAY_REPLAY_CAP, only: new Set(["approval.request"]) })
+    expect(hub.watch(free, ["s"])).toEqual([])
+    expect(hub.sendTail("s", tail("s"))).toBe(0)
+    expect(free.sent).toEqual([])
+    hub.close()
+  })
+
+  test("a Pro relay socket can watch", () => {
+    const hub = new EventHub(null)
+    const pro = watcher(hub, { tails: true, replayCap: RELAY_REPLAY_CAP })
+    expect(hub.watch(pro, ["s"])).toEqual(["s"])
+    expect(hub.sendTail("s", tail("s"))).toBe(1)
+    expect(pro.sent.map((frame) => frame.name)).toEqual(["session.tail"])
+    hub.close()
+  })
+
+  test("watch keeps at most five ids", () => {
+    const hub = new EventHub(null)
+    const socket = watcher(hub, { tails: true })
+    expect(WATCH_LIMIT).toBe(5)
+    expect(hub.watch(socket, ["a", "b", "a", "c", "d", "e", "f"])).toEqual(["a", "b", "c", "d", "e"])
+    expect(hub.sendTail("f", tail("f"))).toBe(0)
+    // The new set replaces the old one.
+    expect(hub.watch(socket, ["f"])).toEqual(["f"])
+    expect(hub.sendTail("a", tail("a"))).toBe(0)
+    expect(hub.sendTail("f", tail("f"))).toBe(1)
+    hub.close()
+  })
+
+  test("sendTail deduplicates identical generation/lastRev until rev advances or focus resets", () => {
+    const hub = new EventHub(null)
+    const socket = watcher(hub, { tails: true, replayCap: RELAY_REPLAY_CAP }, ["tailPush", "interest"])
+    const tailRev = (rev: number, generation = 1) =>
+      eventFrame("session.tail", { sessionId: "s", generation, lastRev: rev, rows: [], complete: true })
+
+    expect(hub.setInterest(socket, 1, null, ["s"])).toEqual({ applied: true, focus: null, visible: ["s"] })
+    // Explicit pull via sendTailTo records the delivered version so redundant unsolicited sendTail pushes are skipped.
+    expect(hub.sendTailTo(socket, "s", tailRev(5))).toBe(true)
+    expect(hub.sendTail("s", tailRev(5))).toBe(0)
+    expect(hub.sendTailTo(socket, "s", tailRev(5))).toBe(true)
+    expect(socket.sent).toHaveLength(2)
+
+    // Advancing rev pushes once, then suppresses repeats at the new version.
+    expect(hub.sendTail("s", tailRev(6))).toBe(1)
+    expect(hub.sendTail("s", tailRev(6))).toBe(0)
+    expect(socket.sent).toHaveLength(3)
+
+    // Focusing the session clears its cached pushed tail so leaving focus allows a fresh unsolicited tail push.
+    expect(hub.setInterest(socket, 2, "s", [])).toEqual({ applied: true, focus: "s", visible: [] })
+    expect(hub.setInterest(socket, 3, null, ["s"])).toEqual({ applied: true, focus: null, visible: ["s"] })
+    expect(hub.sendTail("s", tailRev(6))).toBe(1)
+    expect(socket.sent).toHaveLength(4)
+    hub.close()
+  })
+})
+
+describe("deflate", () => {
+  /** A chunked direct socket; `deflate` is set from the negotiated features the way the server sets it after hello. */
+  function binary(hub: EventHub, features: string[], attach: AttachOptions = { tails: true }) {
+    const data: { chunked: boolean; deflate?: boolean } = { chunked: true }
+    const socket = {
+      data,
+      text: [] as string[],
+      binary: [] as Uint8Array[],
+      send(raw: string) {
+        socket.text.push(raw)
+        return raw.length
+      },
+      sendBinary(bytes: Uint8Array) {
+        socket.binary.push(bytes)
+        return bytes.byteLength
+      },
+    }
+    hub.attach(socket, attach)
+    hub.helloStarted(socket)
+    const resumed = hub.resume(socket, { features, lastEventId: hub.lastEventId, sessionId: "s" })
+    data.deflate = resumed.result.features.includes("deflate")
+    resumed.flush()
+    return { socket, features: resumed.result.features }
+  }
+  const big = (seed: string) => Array.from({ length: 400 }, (_, index) => `${seed} row ${index}`).join("\n")
+
+  test("directorySync requires an installed service and full event replay", () => {
+    const hub = new EventHub(null)
+    expect(binary(hub, ["directorySync"], { directorySync: true }).features).toContain("directorySync")
+    expect(binary(hub, ["directorySync"], { directorySync: true, only: new Set(["session.upsert"]) }).features).toEqual([])
+    expect(binary(hub, ["directorySync"]).features).toEqual([])
+    hub.close()
+  })
+
+  test("deflate is a hub feature, negotiated on every route including the free relay line", () => {
+    const hub = new EventHub(null)
+    expect(binary(hub, ["deflate"]).features).toContain("deflate")
+    expect(binary(hub, ["deflate"], { tails: false, only: new Set(["session.upsert"]) }).features).toContain("deflate")
+    expect(binary(hub, []).features).not.toContain("deflate")
+    hub.close()
+  })
+
+  test("large message.*, session.upsert and session.tail frames go deflated; other events stay plain", () => {
+    const hub = new EventHub(null)
+    const { socket } = binary(hub, ["deflate", "tailPush"])
+    const { socket: android } = binary(hub, ["tailPush"])
+    hub.publish(eventFrame("message.upsert", { sessionId: "s", message: { id: "m", text: big("m") } }))
+    hub.publish(eventFrame("session.upsert", { id: "s", title: big("t") }))
+    hub.publish(eventFrame("machine.upsert", { name: big("x") }))
+    expect(socket.binary.map((chunk) => chunk[0])).toEqual([0x03, 0x03])
+    expect(socket.text.map((raw) => (JSON.parse(raw) as Frame).name)).toEqual(["machine.upsert"])
+    // The phone without deflate (Android, older iPhones) never sees flag 0x02.
+    expect(android.binary).toEqual([])
+    expect(android.text.map((raw) => (JSON.parse(raw) as Frame).name)).toEqual(["message.upsert", "session.upsert", "machine.upsert"])
+    expect(hub.watch(socket, ["t"])).toEqual(["t"])
+    expect(hub.sendTail("t", eventFrame("session.tail", { sessionId: "t", rows: [big("tail")] }))).toBe(1)
+    expect(socket.binary.at(-1)?.[0]).toBe(0x03)
+    hub.close()
+  })
+})
+
+describe("replay backpressure", () => {
+  test("hello replay waits for the buffer to drain instead of closing with 1013", async () => {
+    const { EventHub } = await import("./event-hub")
+    const { eventFrame } = await import("./protocol")
+    const { BACKPRESSURE_CLOSE, MAX_BUFFERED_BYTES } = await import("./ws-send")
+    const sent: string[] = []
+    const closes: Array<{ code?: number; reason?: string }> = []
+    const socket = {
+      sent,
+      closes,
+      buffered: 0,
+      send(raw: string) {
+        sent.push(raw)
+        this.buffered = MAX_BUFFERED_BYTES + 1
+        return -1
+      },
+      close(code?: number, reason?: string) {
+        closes.push({ code, reason })
+      },
+      getBufferedAmount() {
+        return this.buffered
+      },
+    }
+    const hub = new EventHub(null, {
+      replaySleep: async () => {
+        socket.buffered = 0
+      },
+      replayMaxWaitMs: 1_000,
+    })
+    const frame = eventFrame("session.upsert", { id: "s" })
+    const cursor = hub.lastEventId
+    hub.publish(frame)
+    hub.publish(frame)
+    hub.attach(socket)
+    hub.helloStarted(socket)
+    const resumed = hub.resume(socket, { lastEventId: cursor })
+    expect(resumed.result.resync).toBe(false)
+    await resumed.flush()
+    expect(closes).toEqual([])
+    expect(sent).toHaveLength(2)
+    hub.close()
+  })
+
+  test("relayed replay yields after RELAY_SYNC_REPLAY_BURST_BYTES when socket buffer has queued bytes", async () => {
+    const sent: number[] = []
+    let sleepGate = Promise.withResolvers<void>()
+    const socket = {
+      buffered: 0,
+      send(raw: string) {
+        const frame = JSON.parse(raw) as { eventId: number }
+        sent.push(frame.eventId)
+        this.buffered += raw.length
+        return raw.length
+      },
+      getBufferedAmount() {
+        return this.buffered
+      },
+    }
+    let sleeps = 0
+    const hub = new EventHub(null, {
+      replaySleep: async () => {
+        sleeps += 1
+        await sleepGate.promise
+        socket.buffered = 0
+        sleepGate = Promise.withResolvers<void>()
+      },
+      replayMaxWaitMs: 5_000,
+    })
+    const cursor = hub.lastEventId
+    const chunkText = "x".repeat(48 * 1024)
+    for (let i = 0; i < 6; i += 1) {
+      hub.publish(eventFrame("session.upsert", { id: `s${i}`, title: chunkText }))
+    }
+    hub.attach(socket, { replayCap: RELAY_REPLAY_CAP })
+    hub.helloStarted(socket)
+    const resumed = hub.resume(socket, { lastEventId: cursor })
+    expect(resumed.result.resync).toBe(false)
+    const flushing = resumed.flush()
+
+    // Synchronous phase stops after the first ~128 KiB burst instead of dumping all ~288 KiB at once.
+    expect(sent.length).toBeGreaterThan(0)
+    expect(sent.length).toBeLessThan(6)
+    expect(socket.buffered).toBeGreaterThanOrEqual(RELAY_SYNC_REPLAY_BURST_BYTES)
+    expect(hub.isReplaying(socket)).toBe(true)
+
+    for (let i = 0; i < 10 && sent.length < 6; i += 1) {
+      sleepGate.resolve()
+      await Bun.sleep(5)
+    }
+    sleepGate.resolve()
+    await flushing
+    expect(sleeps).toBeGreaterThanOrEqual(1)
+    expect(sent).toHaveLength(6)
+    expect(hub.isReplaying(socket)).toBe(false)
+    hub.close()
+  })
+})
+
+describe("replay across ring changes", () => {
+
+  function isContiguousFrom(first: number, ids: number[]): boolean {
+    return ids.length > 0 && ids.every((id, index) => id === first + index)
+  }
+
+  /** A socket whose every send queues it past the 8 MB cap; the hub's replaySleep drains it. */
+  function pausingSocket() {
+    return {
+      delivered: [] as number[],
+      closedWith: undefined as number | undefined,
+      buffered: 0,
+      send(raw: string) {
+        this.delivered.push((JSON.parse(raw) as { eventId: number }).eventId)
+        this.buffered = MAX_BUFFERED_BYTES + 1
+        return -1
+      },
+      close(code?: number) {
+        this.closedWith ??= code
+      },
+      getBufferedAmount() {
+        return this.buffered
+      },
+    }
+  }
+
+  function replayFromStart(onPause: (hub: EventHub, pauses: number) => void, options: { maxBytes?: number } = {}) {
+    const socket = pausingSocket()
+    let pauses = 0
+    const hub: EventHub = new EventHub(null, {
+      capacity: 6,
+      maxBytes: options.maxBytes,
+      replaySleep: async () => {
+        pauses += 1
+        socket.buffered = 0
+        onPause(hub, pauses)
+      },
+      replayMaxWaitMs: 60_000,
+    })
+    const cursor = hub.lastEventId
+    for (let i = 0; i < 6; i += 1) hub.publish(eventFrame("session.upsert", { id: `s${i}` }))
+    hub.attach(socket)
+    hub.helloStarted(socket)
+    const resumed = hub.resume(socket, { lastEventId: cursor })
+    expect(resumed.result.resync).toBe(false)
+    return { hub, socket, flush: async () => await resumed.flush() }
+  }
+
+  test("replayAcrossEvictionClosesForResyncInsteadOfSkipping", async () => {
+    // Ring holds 2…7; the first pause publishes 8…12, which evicts 2…6 while only 2 has been sent.
+    const { hub, socket, flush } = replayFromStart((hub, pauses) => {
+      if (pauses === 1) for (let i = 0; i < 5; i += 1) hub.publish(eventFrame("session.upsert", { id: `t${i}` }))
+    })
+    await flush()
+    expect(isContiguousFrom(2, socket.delivered)).toBe(true)
+    expect(socket.closedWith).toBe(1013)
+    const fresh = { send() {} }
+    hub.attach(fresh)
+    hub.helloStarted(fresh)
+    expect(hub.resume(fresh, { lastEventId: socket.delivered.at(-1) }).result.resync).toBe(true)
+    hub.close()
+  })
+
+  test("replayAcrossHeadShiftOfSentEntriesSkipsNothing", async () => {
+    // Each pause publishes one frame, which evicts only the oldest id, already sent.
+    const { hub, socket, flush } = replayFromStart((hub) => {
+      if (hub.lastEventId < 12) hub.publish(eventFrame("session.upsert", { id: `t${hub.lastEventId}` }))
+    })
+    await flush()
+    expect(socket.delivered).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    expect(socket.closedWith).toBeUndefined()
+    hub.close()
+  })
+
+  test("oversizedFrameDuringReplayClosesForResync", async () => {
+    const { hub, socket, flush } = replayFromStart(
+      (hub, pauses) => {
+        if (pauses === 1) hub.publish(eventFrame("session.upsert", { id: "big", text: "x".repeat(20_000) }))
+      },
+      { maxBytes: 10_000 },
+    )
+    await flush()
+    expect(socket.closedWith).toBe(1013)
+    expect(socket.delivered).not.toContain(8)
+    const before = socket.delivered.length
+    hub.publish(eventFrame("session.upsert", { id: "after" }))
+    expect(socket.delivered).toHaveLength(before)
+    hub.close()
+  })
+
+  test("aPlainReplayMeetingADeltaOnlyFrameClosesForResync", async () => {
+    // A live delta socket makes the hub keep only delta text for frame 8, published while the plain socket waits.
+    const { hub, socket, flush } = replayFromStart((hub, pauses) => {
+      if (pauses !== 1) return
+      open(hub, { delta: true })
+      hub.publish(eventFrame("session.upsert", { id: "full" }), eventFrame("session.upsert", { id: "delta" }))
+    })
+    await flush()
+    expect(socket.delivered).toEqual([2, 3, 4, 5, 6, 7])
+    expect(socket.closedWith).toBe(1013)
+    hub.close()
+  })
+
+  test("detachStopsAPausedReplayWithinOneTick", async () => {
+    const warnings: string[] = []
+    const warn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.join(" "))
+    }
+    try {
+      let detach = () => {}
+      const { hub, socket, flush } = replayFromStart((_, pauses) => {
+        if (pauses === 1) detach()
+      })
+      detach = () => hub.detach(socket)
+      await flush()
+      expect(socket.delivered).toEqual([2])
+      expect(socket.closedWith).toBeUndefined()
+      expect(warnings.filter((line) => line.includes("backpressure"))).toEqual([])
+      hub.close()
+    } finally {
+      console.warn = warn
+    }
+  })
+})
+
+test("concurrent legacy invokes share the replay paused for backpressure", async () => {
+  const resume = Promise.withResolvers<void>()
+  let waits = 0
+  const hub = new EventHub(null, {
+    replaySleep: () => { waits += 1; return resume.promise },
+  })
+  const received: Frame[] = []
+  let buffered = MAX_BUFFERED_BYTES + 1
+  const socket = {
+    getBufferedAmount: () => buffered,
+    send: (raw: string) => { received.push(JSON.parse(raw) as Frame); return raw.length },
+  }
+  hub.attach(socket)
+  hub.publish(eventFrame("session.upsert", { id: "one" }))
+  hub.invoked(socket)
+  hub.invoked(socket)
+  expect(waits).toBe(1)
+  const replay = hub.helloStarted(socket)
+  buffered = 0
+  resume.resolve()
+  await replay
+  expect(received).toHaveLength(1)
+  hub.close()
+})
+
+describe("interest", () => {
+  function client(hub: EventHub, profile?: string) {
+    const sent: Frame[] = []
+    const socket: HubSocket & { sent: Frame[] } = { sent, send: (raw: string) => void sent.push(JSON.parse(raw) as Frame) }
+    hub.attach(socket, { tails: true })
+    hub.helloStarted(socket)
+    hub.resume(socket, { features: ["tailPush", "interest"], lastEventId: hub.lastEventId, profile }).flush()
+    sent.length = 0
+    return socket
+  }
+  const append = (sessionId: string) => eventFrame("message.append", { sessionId, id: "m", text: "x" })
+
+  test("interest.set moves and clears the focus that gates message.*", () => {
+    const hub = new EventHub(null)
+    const s = client(hub)
+    expect(hub.setInterest(s, 1, "s1", [])).toEqual({ applied: true, focus: "s1", visible: [] })
+    hub.publish(append("s1"))
+    expect(s.sent.map((frame) => frame.name)).toEqual(["message.append"])
+    hub.setInterest(s, 2, null, [])
+    hub.publish(append("s1"))
+    expect(s.sent).toHaveLength(1)
+    hub.close()
+  })
+
+  test("a stale seq is refused and leaves the interest unchanged", () => {
+    const hub = new EventHub(null)
+    const s = client(hub)
+    hub.setInterest(s, 5, "s1", [])
+    expect(hub.setInterest(s, 4, "s2", [])).toMatchObject({ applied: false, focus: "s1" })
+    expect(hub.setInterest(s, 5, "s2", [])).toMatchObject({ applied: false, focus: "s1" })
+    hub.close()
+  })
+
+  test("visible ids feed tail push, capped at WATCH_LIMIT and never the focus", () => {
+    const hub = new EventHub(null)
+    const s = client(hub)
+    const result = hub.setInterest(s, 1, "s1", ["s1", "a", "b", "c", "d", "e", "f"])
+    expect(result.visible).toEqual(["a", "b", "c", "d", "e"])
+    expect(result.visible).toHaveLength(WATCH_LIMIT)
+    hub.close()
+  })
+
+  test("a glance profile never takes a focus", () => {
+    const hub = new EventHub(null)
+    const s = client(hub, "glance")
+    expect(hub.setInterest(s, 1, "s1", [])).toMatchObject({ applied: true, focus: null })
+    hub.publish(append("s1"))
+    expect(s.sent).toEqual([])
+    hub.close()
+  })
 })

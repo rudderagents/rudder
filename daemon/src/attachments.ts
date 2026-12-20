@@ -1,6 +1,8 @@
-import { constants } from "node:fs"
-import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises"
-import { basename, isAbsolute, join, relative } from "node:path"
+import { createHash } from "node:crypto"
+import { type BigIntStats, type Stats, constants } from "node:fs"
+import { type FileHandle, lstat, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
+import { noLinks, openConfinedFile, withLinuxDirectory } from "./confined-file"
 import { jpegOrientation, sniffImage } from "./image-bytes"
 
 /** One upload; the same cap HAPI uses. */
@@ -61,16 +63,45 @@ export function tooLarge(): Error {
  * Whether `attachmentDir` is that very folder inside `cwd`'s real path. An agent can write the session folder: with
  * `.rudder`, `attachments` or the session's own folder a symlink, uploads would land, and be served from, elsewhere.
  */
-async function attachmentDirConfined(cwd: string, sessionId: string): Promise<boolean> {
-  const [realCwd, realDir] = await Promise.all([realpath(cwd).catch(() => null), realpath(attachmentDir(cwd, sessionId)).catch(() => null)])
+async function attachmentDirConfined(cwd: string, sessionId: string, retryOnIoError = false): Promise<boolean> {
+  const unavailable = (error: NodeJS.ErrnoException) => {
+    if (retryOnIoError && !["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code ?? "")) throw error
+    return null
+  }
+  const [realCwd, realDir] = await Promise.all([
+    realpath(cwd).catch(unavailable), realpath(attachmentDir(cwd, sessionId)).catch(unavailable),
+  ])
   return realCwd !== null && realDir === attachmentDir(realCwd, sessionId)
 }
 
-export async function saveAttachment(cwd: string, sessionId: string, name: string, data: Uint8Array): Promise<Attachment> {
+const createPlainFile = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noLinks
+
+async function writeIgnore(directory: string) {
+  await writeFile(join(directory, ".gitignore"), "*\n", { flag: createPlainFile, mode: 0o600 })
+    .catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error })
+}
+
+export async function saveAttachment(cwd: string, sessionId: string, name: string, data: Uint8Array, beforeCommit?: () => void, prepare?: (id: string) => void, id: string = crypto.randomUUID()): Promise<Attachment> {
   if (data.byteLength > ATTACHMENT_LIMIT_BYTES) throw tooLarge()
-  const root = join(cwd, ".rudder")
+  if (!UUID.test(id)) throw fileError("invalid attachment id", "invalid")
+  const canonical = await realpath(cwd)
+  if (process.platform === "linux") {
+    const root = await lstat(canonical)
+    const path = attachmentDir(cwd, sessionId)
+    try {
+      return await withLinuxDirectory(canonical, [".rudder", "attachments", sessionId], true, root, async (directory, assertNamed) => {
+        await withLinuxDirectory(canonical, [".rudder"], false, root, writeIgnore)
+        return publishAttachment(directory, path, id, name, data, beforeCommit, prepare, assertNamed)
+      })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ELOOP" || code === "ENOTDIR") throw fileError("the attachments folder leads outside the session folder", "forbidden")
+      throw error
+    }
+  }
+  const root = join(canonical, ".rudder")
   // One level at a time, so a symlinked level is refused before any folder is made through it.
-  let dir = cwd
+  let dir = canonical
   for (const part of [".rudder", "attachments", sessionId]) {
     dir = join(dir, part)
     await mkdir(dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
@@ -80,30 +111,63 @@ export async function saveAttachment(cwd: string, sessionId: string, name: strin
   }
   if (!(await attachmentDirConfined(cwd, sessionId))) throw fileError("the attachments folder leads outside the session folder", "forbidden")
   // `*` ignores the whole directory, this file included, so attachments never show up as untracked changes.
-  await writeFile(join(root, ".gitignore"), "*\n", { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST") throw error
+  await writeIgnore(root)
+  return publishAttachment(dir, attachmentDir(cwd, sessionId), id, name, data, beforeCommit, prepare, async () => {
+    if (!(await attachmentDirConfined(cwd, sessionId))) throw fileError("the attachments folder leads outside the session folder", "forbidden")
   })
-  const id = crypto.randomUUID()
+}
+
+async function publishAttachment(directory: string, destination: string, id: string, name: string, data: Uint8Array,
+  beforeCommit?: () => void, prepare?: (id: string) => void, validate?: () => Promise<void>): Promise<Attachment> {
   const file = safeName(name)
-  const path = join(attachmentDir(cwd, sessionId), `${id}-${file}`)
-  // `wx`: a fresh name, never through a link planted there.
-  await writeFile(path, data, { mode: 0o600, flag: "wx" })
+  const nameOnDisk = `${id}-${file}`
+  const path = join(destination, nameOnDisk)
+  // The tentative name is invisible to attachment lookup until the guard and rename complete.
+  const tentative = join(directory, `.upload-${id}`)
+  prepare?.(id)
+  try {
+    await writeFile(tentative, data, { mode: 0o600, flag: createPlainFile })
+    await validate?.()
+    beforeCommit?.()
+    await rename(tentative, join(directory, nameOnDisk))
+  } catch (error) {
+    await rm(tentative, { force: true })
+    throw error
+  }
   return { id, name: file, path, bytes: data.byteLength, ...sized(data.subarray(0, IMAGE_HEAD_BYTES)) }
 }
 
-/** An earlier upload of this session by id; null for an unknown or malformed id. */
-export async function findAttachment(cwd: string, sessionId: string, id: string): Promise<Attachment | null> {
-  if (!UUID.test(id) || !(await attachmentDirConfined(cwd, sessionId))) return null
-  const dir = attachmentDir(cwd, sessionId)
-  const entries = await readdir(dir).catch(() => [] as string[])
-  const entry = entries.find((name) => name.startsWith(`${id}-`))
+export type LocatedAttachment = Attachment & { access: PlainFileAccess }
+
+function absentAttachment(error: NodeJS.ErrnoException): null {
+  if (["ENOENT", "ENOTDIR", "ELOOP", "not_found", "not_file", "outside"].includes(error.code ?? "")) return null
+  throw error
+}
+
+export async function findAttachment(cwd: string, sessionId: string, id: string, options: { withSize?: boolean } = {}): Promise<LocatedAttachment | null> {
+  if (!UUID.test(id)) return null
+  const canonical = await realpath(cwd).catch(absentAttachment)
+  if (!canonical) return null
+  const dir = attachmentDir(canonical, sessionId)
+  const identity = await lstat(dir).catch(absentAttachment)
+  if (!identity?.isDirectory() || await realpath(dir).catch(absentAttachment) !== dir) return null
+  const access = { root: { path: dir, identity } }
+  const entries = await readdir(dir).catch(absentAttachment)
+  const entry = entries?.find((name) => name.startsWith(`${id}-`))
   if (!entry) return null
   const path = join(dir, entry)
-  // A running agent can write this directory: a symlink or anything but a plain file is not an upload. A hard link
-  // is a plain file too, so an upload, written once here, must also have no other name.
-  const info = await lstat(path).catch(() => null)
-  if (!info?.isFile() || info.nlink !== 1) return null
-  return { id, name: entry.slice(id.length + 1), path, bytes: info.size, ...(await headSize(path)) }
+  const handle = await openPlainFile(path, undefined, true, access).catch(absentAttachment)
+  if (!handle) return null
+  try {
+    const info = await handle.stat()
+    const name = entry.slice(id.length + 1)
+    if (options.withSize === false) return { id, name, path, bytes: info.size, access }
+    const bytes = new Uint8Array(Math.min(info.size, IMAGE_HEAD_BYTES))
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+    return { id, name, path, bytes: info.size, ...sized(bytes.subarray(0, bytesRead)), access }
+  } finally {
+    await handle.close()
+  }
 }
 
 /**
@@ -120,7 +184,7 @@ export async function attachmentFiles<T>(
   const dir = attachmentDir(cwd, sessionId)
   for (const entry of await readdir(dir).catch(() => [] as string[])) {
     const id = entry.slice(0, 36)
-    if (entry[36] !== "-" || found.has(id)) continue
+    if (entry[36] !== "-" || !UUID.test(id) || found.has(id)) continue
     const metadata = getMetadata(id)
     if (metadata === null) continue
     const path = join(dir, entry)
@@ -131,20 +195,6 @@ export async function attachmentFiles<T>(
 }
 
 /** The pixel size from the first bytes of a saved upload; nothing for other files or when it cannot be read. */
-async function headSize(path: string): Promise<{ width: number; height: number } | Record<string, never>> {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null)
-  if (!handle) return {}
-  try {
-    const buffer = new Uint8Array(IMAGE_HEAD_BYTES)
-    const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, 0)
-    return sized(buffer.subarray(0, bytesRead))
-  } catch {
-    return {}
-  } finally {
-    await handle.close()
-  }
-}
-
 function fileError(message: string, code: string): Error {
   return Object.assign(new Error(message), { code })
 }
@@ -156,13 +206,17 @@ function fileError(message: string, code: string): Error {
  * whose real path is inside while the same file is reachable from anywhere. Error codes: not_found, not_file,
  * outside, too_large.
  */
-export async function readPlainFile(path: string, limit: number, roots?: string[], singleLink = false): Promise<Uint8Array> {
-  const handle = await openPlainFile(path, roots, singleLink)
+export type PlainFileAccess = { root?: { path: string; identity: Stats }; check?: (handle: FileHandle) => Promise<void> }
+
+export async function readPlainFile(path: string, limit: number, roots?: string[], singleLink = false,
+  access?: PlainFileAccess): Promise<Uint8Array> {
+  const handle = await openPlainFile(path, roots, singleLink, { root: access?.root })
   try {
-    const opened = await handle.stat()
-    if (opened.size > limit) throw tooLargeFor(limit)
+    const opened = await handle.stat({ bigint: true })
+    await access?.check?.(handle)
+    if (opened.size > BigInt(limit)) throw tooLargeFor(limit)
     // One byte over the cap is enough to know it is too large.
-    const buffer = new Uint8Array(Math.min(opened.size, limit) + 1)
+    const buffer = new Uint8Array(Number(opened.size) + 1)
     let length = 0
     while (length < buffer.byteLength) {
       const { bytesRead } = await handle.read(buffer, length, buffer.byteLength - length, null)
@@ -170,7 +224,7 @@ export async function readPlainFile(path: string, limit: number, roots?: string[
       length += bytesRead
     }
     if (length > limit) throw tooLargeFor(limit)
-    if (length > opened.size) throw fileError(`${basename(path)} grew while reading`, "not_file")
+    if (BigInt(length) !== opened.size || fileVersion(await handle.stat({ bigint: true })) !== fileVersion(opened)) throw changedFile()
     return buffer.subarray(0, length)
   } finally {
     await handle.close()
@@ -188,12 +242,21 @@ export async function readPlainWindow(
   window: (bytes: number) => { start: number; end: number },
   roots?: string[],
   singleLink = false,
-): Promise<{ bytes: number; offset: number; data: Uint8Array }> {
-  const handle = await openPlainFile(path, roots, singleLink)
+  expectedVersion?: unknown,
+  access?: PlainFileAccess,
+): Promise<{ bytes: number; offset: number; data: Uint8Array; version: string }> {
+  if (expectedVersion !== undefined && (typeof expectedVersion !== "string" || !/^[a-f0-9]{64}$/.test(expectedVersion))) {
+    throw fileError("invalid file version", "invalid")
+  }
+  const handle = await openPlainFile(path, roots, singleLink, { root: access?.root })
   try {
-    const opened = await handle.stat()
-    if (opened.size > limit) throw tooLargeFor(limit)
-    const { start, end } = window(opened.size)
+    const opened = await handle.stat({ bigint: true })
+    await access?.check?.(handle)
+    const version = fileVersion(opened)
+    if (expectedVersion !== undefined && expectedVersion !== version) throw changedFile()
+    if (opened.size > BigInt(limit)) throw tooLargeFor(limit)
+    const bytes = Number(opened.size)
+    const { start, end } = window(bytes)
     const buffer = new Uint8Array(end - start)
     let length = 0
     while (length < buffer.byteLength) {
@@ -201,33 +264,49 @@ export async function readPlainWindow(
       if (bytesRead === 0) break
       length += bytesRead
     }
-    return { bytes: opened.size, offset: start, data: buffer.subarray(0, length) }
+    if (length !== buffer.byteLength || fileVersion(await handle.stat({ bigint: true })) !== version) throw changedFile()
+    return { bytes, offset: start, data: buffer, version }
   } finally {
     await handle.close()
   }
 }
 
-async function openPlainFile(path: string, roots: string[] | undefined, singleLink: boolean) {
-  const info = await lstat(path).catch(() => null)
+export function fileVersion(stat: BigIntStats): string {
+  return createHash("sha256").update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")).digest("hex")
+}
+
+function changedFile(): Error {
+  return fileError("file changed; retry from the beginning", "file_changed")
+}
+
+export async function openPlainFile(path: string, roots?: string[], singleLink = false,
+  access?: PlainFileAccess) {
+  const info = await lstat(path).catch(absentAttachment)
   if (!info) throw fileError(`${basename(path)} not found`, "not_found")
   if (!info.isFile()) throw fileError(`${basename(path)} is not a plain file`, "not_file")
-  if (roots) {
-    const real = await realpath(path)
-    const realRoots = await Promise.all(roots.map((root) => realpath(root).catch(() => null)))
-    const inside = realRoots.some((root) => {
-      if (!root) return false
-      const rel = relative(root, real)
-      return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
-    })
-    if (!inside) throw fileError(`${basename(path)} is outside the allowed folders`, "outside")
-  }
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
-    throw fileError(`${basename(path)} could not be opened: ${error.code ?? error.message}`, error.code === "ELOOP" ? "not_file" : "not_found")
+  const real = await realpath(path)
+  const realRoots = access?.root ? [access.root.path]
+    : await Promise.all((roots ?? [dirname(path)]).map((root) => realpath(root).catch(absentAttachment)))
+  const root = realRoots.find((root): root is string => {
+    if (!root) return false
+    const rel = relative(root, real)
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+  })
+  if (!root) throw fileError(`${basename(path)} is outside the allowed folders`, "outside")
+  const handle = await openConfinedFile(root, real, info, access?.root?.identity).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ELOOP") throw fileError(`${basename(path)} is not a plain file`, "not_file")
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") throw fileError(`${basename(path)} not found`, "not_found")
+    throw error
   })
   try {
     const opened = await handle.stat()
     if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev) throw fileError(`${basename(path)} changed while opening`, "not_file")
     if (singleLink && opened.nlink !== 1) throw fileError(`${basename(path)} has other names`, "not_file")
+    if (access?.check) {
+      const checked = fileVersion(await handle.stat({ bigint: true }))
+      await access.check(handle)
+      if (fileVersion(await handle.stat({ bigint: true })) !== checked) throw changedFile()
+    }
     return handle
   } catch (error) {
     await handle.close()
@@ -239,14 +318,33 @@ function tooLargeFor(limit: number): Error {
   return limit === ATTACHMENT_LIMIT_BYTES ? tooLarge() : fileError(`file exceeds ${limit} bytes`, "too_large")
 }
 
+export async function removeAttachmentCopy(cwd: string, sessionId: string, id: string): Promise<void> {
+  if (!UUID.test(id) || !(await attachmentDirConfined(cwd, sessionId))) return
+  const dir = attachmentDir(cwd, sessionId)
+  for (const entry of await readdir(dir).catch(() => [] as string[])) {
+    if (entry === `.upload-${id}` || entry.startsWith(`${id}-`)) await rm(join(dir, entry), { force: true })
+  }
+}
+
 export async function removeAttachments(cwd: string, sessionId: string) {
+  if (!(await attachmentDirConfined(cwd, sessionId, true))) return
   await rm(attachmentDir(cwd, sessionId), { recursive: true, force: true })
+}
+
+export const ATTACHED_FILES_HEADER = "Attached files (on this computer):"
+
+/** Appends attachment paths under one trailing ATTACHED_FILES_HEADER block. */
+export function withAttachmentPaths(text: string, paths: string[]): string {
+  if (paths.length === 0) return text
+  const lines = paths.map((path) => `- ${path}`).join("\n")
+  const split = text.lastIndexOf("\n\n")
+  const lastParagraph = split >= 0 ? text.slice(split + 2) : text
+  if (lastParagraph.startsWith(`${ATTACHED_FILES_HEADER}\n`)) return `${text}\n${lines}`
+  const note = `${ATTACHED_FILES_HEADER}\n${lines}`
+  return text.trim() ? `${text}\n\n${note}` : note
 }
 
 /** What the agent receives: the user's text, then the attached files' paths for its own tools to open. */
 export function withAttachments(text: string, attachments: Attachment[]): string {
-  if (attachments.length === 0) return text
-  const lines = attachments.map((attachment) => `- ${attachment.path}`)
-  const note = `Attached files (on this computer):\n${lines.join("\n")}`
-  return text.trim() ? `${text}\n\n${note}` : note
+  return withAttachmentPaths(text, attachments.map((attachment) => attachment.path))
 }

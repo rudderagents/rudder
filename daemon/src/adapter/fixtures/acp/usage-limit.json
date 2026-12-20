@@ -1,0 +1,10 @@
+{
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "close": {} } },
+    "agentInfo": { "name": "Agent", "title": "Agent", "version": "1.0.0" }
+  },
+  "turns": {
+    "spend": [{ "error": { "code": -32603, "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 73h" } }]
+  }
+}

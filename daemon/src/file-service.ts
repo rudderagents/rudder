@@ -3,25 +3,48 @@
  * `file.thumb`, `file.get` (the `attachment.get` slice shape) and `file.ship` (encrypt and PUT to the relay Worker's
  * blob lane), plus `attachment.fetch` (the reverse: a phone's encrypted upload pulled from the blob lane and saved as
  * an attachment). A path must stay inside the session's cwd after realpath, so neither `..` nor a symlink leaves it.
+ * The one exception is a picture (`reply-files.ts`): an absolute picture path, or a picture the reply named by
+ * `messageId`, may be anywhere on the computer, under the turn images' checks (`locateReplyPicture`).
  * Thumbnails and screen-size copies come from macOS `qlmanage` / `sips`; elsewhere they answer `unsupported`.
  */
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto"
-import { constants } from "node:fs"
-import { mkdir, open, readdir, realpath, rename, rm, stat, utimes } from "node:fs/promises"
-import { basename, extname, isAbsolute, join, relative } from "node:path"
-import { ATTACHMENT_LIMIT_BYTES, findAttachment } from "./attachments"
-import { imageMagic } from "./image-bytes"
+import { type BigIntStats, constants } from "node:fs"
+import { copyFile, type FileHandle, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { basename, dirname, extname, isAbsolute, join, parse, relative } from "node:path"
+import { ATTACHMENT_LIMIT_BYTES, type LocatedAttachment, type PlainFileAccess, fileVersion, findAttachment, openPlainFile, readPlainFile, readPlainWindow } from "./attachments"
+import { attachBinaryPayload } from "./binary-frame"
+import { imageMagic, jpegOrientation, sniffImage } from "./image-bytes"
+import { isRustImageAvailable, rustImageEncodeJpeg, rustImageEncodeJpegLadder, RustFfiError, RustStatus } from "./native/rust-bridge"
 import { copyError, phoneCopy } from "./phone-copy"
-import { RELAY_ATTACHMENT_CHUNK_BYTES, RELAY_ATTACHMENT_SEND_BYTES } from "./relay-attachment"
-import { assertNotProtected, hasHiddenSegment } from "./workspace"
+import { formatSliceResult, sliceWindow } from "./relay-attachment"
+import { absolutePath, isPictureName, PICTURE_LIMIT_BYTES, picturePlacesInReply, readReply, type ReadReply, replyPictureForMention, touchedPicturePlaces } from "./reply-files"
+import { isUncPath, isWindows, refusesExternalPicture, windowsPathProblem } from "./platform"
+import { isWorkerPoolEnabled, sharedCpuPool } from "./worker-pool"
+import { assertNotProtected, hasHiddenSegment, resolveSafeAsync } from "./workspace"
 
 export const FILE_LIMIT_BYTES = ATTACHMENT_LIMIT_BYTES
 export const THUMB_MAX_EDGE = 360
 export const THUMB_MAX_BYTES = 64 * 1024
+export const THUMB_HIGH_MAX_EDGE = 720
+export const THUMB_HIGH_MAX_BYTES = 128 * 1024
 export const SCREEN_MAX_EDGE = 2048
 export const THUMB_CACHE_BYTES = 200 * 1024 * 1024
 const TOOL_TIMEOUT_MS = 15_000
+const METADATA_TIMEOUT_MS = 30_000
+const MAX_PREVIEW_BUILDS = 4
+export const MAX_PREVIEW_QUEUE = 32
+const SNAPSHOT_BUFFER_BYTES = 256 * 1024
+const SCREEN_JPEG_PASSTHROUGH_BYTES = 256 * 1024
+const META_CACHE = 512
+const HEADER_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+const TOOL_OUTPUT_BYTES = 64 * 1024
+const BLOB_TIMEOUT_MS = 20_000
+const BLOB_ERROR_BYTES = 2048
+// Each transfer may hold the source, a crypto result, and a joined or transport copy.
+const MAX_ACTIVE_BLOB_TRANSFERS = 4
 const SHIPPED_TTL_MS = 10 * 60 * 1000
+const MAX_FETCHED_ATTACHMENTS = 512
 const BLOB_ID = /^[A-Za-z0-9_-]{16,64}$/
 
 export type FileKind = "image" | "pdf" | "video" | "other"
@@ -36,6 +59,8 @@ export type FileStat = {
   width?: number
   height?: number
   durationMs?: number
+  /** Cached screen-size JPEG byte count when already built on disk (never triggers conversion from `file.stat`). */
+  screenSize?: number
 }
 
 /** One run of an outside tool: argv, a timeout, and what it printed. Tests swap it for a fake. */
@@ -46,10 +71,17 @@ export type FileServiceOptions = {
   cacheDir: string
   /** Base of the blob lane, e.g. `https://api.rudderagents.com`. */
   blobBase: string
+  /** Additional allowlisted relay/blob origins the phone may select via `blob.base`. */
+  allowedBlobBases?: readonly string[]
   platform?: string
   fetch?: typeof fetch
   run?: ToolRunner
   cacheLimitBytes?: number
+  transferTimeoutMs?: number
+  /** Longest a stat waits on one metadata probe (copy plus tool); past it the stat goes without dimensions or duration. */
+  metadataTimeoutMs?: number
+  /** Maximum pending preview builds allowed to queue behind the active preview workers before returning `busy`. */
+  maxPreviewQueue?: number
 }
 
 const MEDIA_TYPES: Record<string, string> = {
@@ -102,11 +134,24 @@ export function fail(message: string, code: string): Error {
  * because those formats carry no keys. Protected paths stay refused either way. `allowHidden` is for the daemon's own
  * attachment paths under `.rudder/`, which the phone names by id, never by path.
  */
-export async function resolveInside(cwd: string, input: string, options: { allowHidden?: boolean } = {}): Promise<string> {
+export async function resolveInside(cwd: string, input: string, options: LocationOptions = {}): Promise<string> {
+  return (await checkedLocation(cwd, input, options)).path
+}
+
+/** `windows`: whether UNC paths are refused; tests pass it to exercise the Windows rule on macOS. */
+type LocationOptions = { allowHidden?: boolean; windows?: boolean }
+
+async function checkedLocation(cwd: string, input: string, options: LocationOptions = {}) {
   if (!input || input.includes("\0")) throw fail("path required", "invalid")
+  const candidate = isAbsolute(input) ? input : join(cwd, input)
+  // Even a realpath of a UNC path dials the host with the user's NTLM credentials; a UNC session folder still works.
+  // Device and NT namespaces (`\\?\`, `\\.\`, `\??\UNC\…`) reach a host or device the same way.
+  const windows = options.windows ?? isWindows()
+  if (windows && ((isUncPath(candidate) && !inside(cwd, candidate)) || windowsPathProblem(input) || windowsPathProblem(candidate))) {
+    throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+  }
   const root = await realpath(cwd).catch(() => null)
   if (!root) throw fail("session folder not found", "not_found")
-  const candidate = isAbsolute(input) ? input : join(cwd, input)
   const real = await realpath(candidate).catch((error: NodeJS.ErrnoException) => {
     throw error.code === "ENOENT" || error.code === "ENOTDIR" ? fail(`${basename(input)} not found`, "not_found") : fail(error.message, "not_found")
   })
@@ -114,29 +159,91 @@ export async function resolveInside(cwd: string, input: string, options: { allow
   if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   const hidden = !options.allowHidden && (hasHiddenSegment(rel) || hasHiddenSegment(relative(cwd, candidate)))
   assertNotProtected([candidate, real])
-  const info = await stat(real)
-  if (hidden && !(info.isFile() && (await startsAsImage(real)))) throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
-  if (!info.isFile()) throw fail(`${basename(input)} is not a plain file`, "not_file")
-  return real
+  const access: PlainFileAccess = { root: { path: root, identity: await lstat(root) }, check: hidden ? requireImage : undefined }
+  const handle = await openPlainFile(real, undefined, false, access).catch((error: NodeJS.ErrnoException) => {
+    if (hidden && error.code === "not_file") throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
+    throw error
+  })
+  await handle.close()
+  return { path: real, access }
 }
 
-async function startsAsImage(path: string): Promise<boolean> {
-  const handle = await open(path, constants.O_RDONLY).catch(() => null)
-  if (!handle) return false
+async function requireImage(handle: FileHandle): Promise<void> {
+  const head = new Uint8Array(12)
+  const { bytesRead } = await handle.read(head, 0, head.length, 0)
+  if (!imageMagic(head.subarray(0, bytesRead))) throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
+}
+
+/** The shared read policy for turn attachments and file cards, including cards from stored replies. */
+export async function locateReplyPicture(cwd: string, input: string): Promise<Located> {
+  const name = basename(input)
+  if (!input || input.includes("\0")) throw fail("path required", "invalid")
+  if (!isAbsolute(input) || !isPictureName(input)) throw fail(`${name} is not a picture path`, "forbidden")
+  if (inside(cwd, input)) return { ...await checkedLocation(cwd, input), name }
+  if (refusesExternalPicture(input)) throw fail(`${name} is outside the session folder`, "forbidden")
+
+  // Antigravity keeps user-visible artifacts alongside internal, dot-prefixed session data.
+  const home = process.env.HOME || homedir()
+  const artifacts = join(".gemini", "antigravity-cli", "brain")
+  const brain = join(home, artifacts)
+  const root = inside(brain, input) ? brain : parse(input).root
+  let path: string
+  let anchor: NonNullable<PlainFileAccess["root"]>
   try {
-    const head = new Uint8Array(12)
-    const { bytesRead } = await handle.read(head, 0, head.length, 0)
-    return imageMagic(head.subarray(0, bytesRead)) !== null
-  } finally {
-    await handle.close()
+    const canonicalRoot = await realpath(root)
+    if (root === brain && canonicalRoot !== join(await realpath(home), artifacts)) {
+      throw fail("artifact folder was redirected", "forbidden")
+    }
+    const rootIdentity = await lstat(canonicalRoot)
+    await resolveSafeAsync(input, root)
+    if (!(await lstat(input)).isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
+    path = await realpath(input)
+    await resolveSafeAsync(path, canonicalRoot)
+    const parent = dirname(path)
+    anchor = root === brain ? { path: canonicalRoot, identity: rootIdentity } : { path: parent, identity: await lstat(parent) }
+  } catch (error) {
+    const missing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
+    if (missing) throw fail(`${name} not found`, "not_found")
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { code: "forbidden" })
   }
+  const access: PlainFileAccess = {
+    root: anchor,
+    check: async handle => void (await checkPicture(handle, name)),
+  }
+  const handle = await openPlainFile(path, undefined, false, access)
+  await handle.close()
+  return { path, name, singleLink: true, picture: true, access }
+}
+
+/** The picture checks on an open handle: a plain file, one name, at most PICTURE_LIMIT_BYTES, picture bytes. */
+async function checkPicture(handle: FileHandle, name: string) {
+  const info = await handle.stat()
+  if (!info.isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
+  if (info.nlink !== 1) throw fail(`${name} has other names`, "forbidden")
+  if (info.size > PICTURE_LIMIT_BYTES) throw fail(`${name} exceeds ${PICTURE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
+  const head = new Uint8Array(12)
+  const { bytesRead } = await handle.read(head, 0, head.length, 0)
+  if (imageMagic(head.subarray(0, bytesRead)) === null) throw fail(`${name} is not a picture`, "forbidden")
+  return info
 }
 
 const defaultRun: ToolRunner = async (argv, timeoutMs) => {
   const proc = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" })
-  const stdout = await new Response(proc.stdout).text()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  let limited = false
+  for await (const chunk of proc.stdout) {
+    size += chunk.byteLength
+    if (size > TOOL_OUTPUT_BYTES) {
+      limited = true
+      proc.kill("SIGKILL")
+      break
+    }
+    chunks.push(chunk)
+  }
   const code = await proc.exited
-  return { code, stdout, timedOut: proc.signalCode === "SIGKILL" }
+  return { code: limited ? 1 : code, stdout: Buffer.concat(chunks).toString("utf8"),
+    timedOut: !limited && proc.signalCode === "SIGKILL" }
 }
 
 /** `sips -g pixelWidth -g pixelHeight` output → dimensions. */
@@ -146,225 +253,562 @@ export function parseSipsSize(stdout: string): { width: number; height: number }
   return width > 0 && height > 0 ? { width, height } : null
 }
 
-/** `singleLink`: an upload, which must not be a hard link to some other file (checked again on the open handle). */
-type Located = { path: string; name: string; singleLink?: boolean }
-type ShippedFetch = { at: number; task: Promise<{ id: string; name: string; bytes: number }> }
+/**
+ * `singleLink`: an upload, which must not be a hard link to some other file (checked again on the open handle).
+ * `picture`: a picture outside the session folder, whose `access` check repeats the picture checks on every open.
+ * `access`: the verified root and per-handle check every later open repeats.
+ */
+type Located = { path: string; name: string; singleLink?: boolean; picture?: boolean; access?: PlainFileAccess }
+type Reply = { key: string; text: string; touched?: () => string[] }
+
+/** Replies read for their file cards, by session and message: a card's stat, thumbnail and pieces read it once. */
+const REPLY_CACHE = 128
+type AttachmentDestination = { deviceKey: string; sessionId: string; cwd: string; name: string; generation: number }
+type SavedAttachment = { id: string; name: string; bytes: number }
+type ShippedFetch = { proof: string; completedAt?: number; task: Promise<SavedAttachment> }
+
+type CachedVariant = "thumb" | "thumb720" | "screen"
+type ThumbProfile = {
+  variant: "thumb" | "thumb720"
+  edge: number
+  maxBytes: number
+  ladder: ReadonlyArray<readonly [number, number]>
+}
 
 export class FileService {
   private readonly platform: string
   private readonly fetchImpl: typeof fetch
   private readonly run: ToolRunner
+  private readonly defaultBlobBase: string
+  private readonly allowedBlobOrigins = new Set<string>()
   private readonly cacheLimit: number
-  private readonly building = new Map<string, Promise<string>>()
+  private readonly maxPreviewQueue: number
+  private readonly building = new Map<string, Promise<void>>()
+  private activeBuilds = 0
+  private readonly buildWaiters: Array<() => void> = []
+  private readonly cacheReaders = new Map<string, number>()
+  private readonly trimDeferred = new Set<string>()
+  private trimming?: Promise<void>
+  private trimRequested = false
+  private activeBlobTransfers = 0
+  private metadataCopies = 0
+  private readonly metadataWaiters: Array<() => void> = []
+  private readonly metaCache = new Map<string, Pick<FileStat, "width" | "height" | "durationMs">>()
+  private cacheBytes: number | null = null
   private readonly fetched = new Map<string, ShippedFetch>()
+  private readonly replies = new Map<string, { text: string; read: Promise<ReadReply>; touched?: string[] }>()
 
   constructor(private readonly options: FileServiceOptions) {
     this.platform = options.platform ?? process.platform
     this.fetchImpl = options.fetch ?? fetch
     this.run = options.run ?? defaultRun
+    this.defaultBlobBase = options.blobBase.replace(/\/+$/, "")
+    for (const candidate of [options.blobBase, ...(options.allowedBlobBases ?? [])]) {
+      const origin = parseAllowedOrigin(candidate)
+      if (origin) this.allowedBlobOrigins.add(origin)
+    }
     this.cacheLimit = options.cacheLimitBytes ?? THUMB_CACHE_BYTES
+    this.maxPreviewQueue = Math.max(0, options.maxPreviewQueue ?? MAX_PREVIEW_QUEUE)
   }
 
-  /** A path the agent mentioned, or one of this session's attachments by id. */
-  async locate(cwd: string, sessionId: string, params: Record<string, unknown>): Promise<Located> {
+  private resolveBlobBase(raw: unknown): string {
+    if (raw === undefined) return this.defaultBlobBase
+    if (typeof raw !== "string") throw fail("blob.base is invalid", "invalid")
+    const origin = parseAllowedOrigin(raw)
+    if (!origin || !this.allowedBlobOrigins.has(origin)) {
+      throw fail("blob.base is not allowed", "invalid")
+    }
+    return origin
+  }
+
+  private useNativeImage(): boolean {
+    return this.platform === "darwin" && this.options.run === undefined && isRustImageAvailable()
+  }
+
+  private async nativeEncodeFile(sourcePath: string, outPath: string, maxEdge: number, quality: number): Promise<void> {
+    if (isWorkerPoolEnabled()) {
+      await sharedCpuPool().encodeImageJpegFile(sourcePath, outPath, maxEdge, quality, { timeoutMs: TOOL_TIMEOUT_MS })
+      return
+    }
+    const source = await readFile(sourcePath)
+    const encoded = rustImageEncodeJpeg(source, maxEdge, quality)
+    if (!encoded) throw fail("native image encoder unavailable", "unsupported")
+    await writeFile(outPath, encoded, { mode: 0o600 })
+  }
+
+  private async nativeEncodeLadder(
+    sourcePath: string,
+    outPath: string,
+    ladder: ReadonlyArray<readonly [number, number]>,
+    maxBytes: number,
+  ): Promise<void> {
+    if (isWorkerPoolEnabled()) {
+      await sharedCpuPool().encodeImageJpegLadder(sourcePath, outPath, ladder, maxBytes, { timeoutMs: TOOL_TIMEOUT_MS })
+      return
+    }
+    const source = await readFile(sourcePath)
+    let encoded: Buffer | null
+    try {
+      encoded = rustImageEncodeJpegLadder(source, ladder, maxBytes)
+    } catch (error) {
+      if (error instanceof RustFfiError && error.code === RustStatus.ERR_FRAME_TOO_LARGE) {
+        throw fail(`thumbnail stayed over ${Math.round(maxBytes / 1024)} KB`, "unsupported")
+      }
+      throw error
+    }
+    if (!encoded) throw fail("native image encoder unavailable", "unsupported")
+    await writeFile(outPath, encoded, { mode: 0o600 })
+  }
+
+  private async nativeEncodeBytes(bytes: Uint8Array, maxEdge: number, quality: number): Promise<Buffer> {
+    if (isWorkerPoolEnabled()) {
+      return sharedCpuPool().encodeImageJpegBytes(bytes, maxEdge, quality, { timeoutMs: TOOL_TIMEOUT_MS })
+    }
+    const encoded = rustImageEncodeJpeg(bytes, maxEdge, quality)
+    if (!encoded) throw fail("native image encoder unavailable", "unsupported")
+    return encoded
+  }
+
+  /**
+   * A path the agent mentioned, or one of this session's attachments by id. `reply`: the reply the phone read the path
+   * in (`messageId`, keyed by session and message); a picture it names is found the way turn images find it
+   * (`reply-files.ts`). A `~/` path is under the home folder.
+   */
+  async locate(cwd: string, sessionId: string, params: Record<string, unknown>, knownAttachment?: LocatedAttachment, reply?: Reply): Promise<Located> {
     if (typeof params.attachmentId === "string" && params.attachmentId) {
-      const found = await findAttachment(cwd, sessionId, params.attachmentId)
+      const found = knownAttachment ?? await findAttachment(cwd, sessionId, params.attachmentId)
       if (!found) throw fail("attachment not found", "not_found")
-      return { path: await resolveInside(cwd, found.path, { allowHidden: true }), name: found.name, singleLink: true }
+      await checkedLocation(cwd, found.path, { allowHidden: true })
+      return { path: found.path, access: found.access, name: found.name, singleLink: true }
     }
     if (typeof params.path !== "string" || !params.path) throw fail("path or attachmentId required", "invalid")
-    const path = await resolveInside(cwd, params.path)
-    return { path, name: basename(path) }
+    const mention = params.path
+    if (reply && isPictureName(mention) && !mention.includes("\0")) return this.locateNamedPicture(cwd, await this.read(reply), mention, () => this.touched(reply))
+    const isHome = mention.startsWith("~/") || (isWindows() && mention.startsWith("~\\"))
+    const input = isHome ? absolutePath(mention, cwd) : mention
+    try {
+      const location = await checkedLocation(cwd, input)
+      return { ...location, name: basename(location.path) }
+    } catch (error) {
+      // An absolute picture path outside the session folder (owner 2026-11-24): read under the turn images' checks.
+      if ((error as { code?: string }).code !== "forbidden" || !isPictureName(input) || !isAbsolute(input) || inside(cwd, input)) throw error
+      return locateReplyPicture(cwd, input)
+    }
+  }
+
+  /** `reply` read once while its text stays the same (least recently used dropped past REPLY_CACHE). */
+  private read(reply: Reply): Promise<ReadReply> {
+    const known = this.replies.get(reply.key)
+    this.replies.delete(reply.key)
+    const entry = known && known.text === reply.text ? known : { text: reply.text, read: readReply(reply.text) }
+    this.replies.set(reply.key, entry)
+    if (this.replies.size > REPLY_CACHE) this.replies.delete(this.replies.keys().next().value as string)
+    return entry.read
+  }
+
+  /** The pictures `reply`'s turn read or edited, asked once per reply while it stays in the cache. */
+  private touched(reply: Reply): string[] {
+    const entry = this.replies.get(reply.key)
+    if (!reply.touched) return []
+    if (!entry) return reply.touched()
+    entry.touched ??= reply.touched()
+    return entry.touched
+  }
+
+  /**
+   * The first place `mention` in `reply` may be that resolves: in the session folder by its rules, elsewhere as a
+   * picture anywhere. A bare name missed everywhere is not_found.
+   */
+  private async locateNamedPicture(cwd: string, reply: ReadReply, mention: string, touched?: () => string[]): Promise<Located> {
+    const { picture, named } = replyPictureForMention(reply, mention)
+    let first: unknown
+    let attempts = 0
+    for await (const place of picturePlacesInReply(cwd)(picture, named)) {
+      attempts++
+      try {
+        return await locateReplyPicture(cwd, place)
+      } catch (error) {
+        first ??= error
+      }
+    }
+    // Words that miss from the session folder: the same picture the turn itself read or edited (`touchedPicturePlaces`).
+    for (const place of touched ? touchedPicturePlaces(picture, touched()) : []) {
+      try {
+        return await locateReplyPicture(cwd, place)
+      } catch {}
+    }
+    if (attempts === 1 && first) throw first
+    throw fail(`${basename(mention)} not found`, "not_found")
   }
 
   async stat(located: Located, variant: FileVariant = "original"): Promise<FileStat> {
-    const info = await stat(located.path)
-    if (info.size > FILE_LIMIT_BYTES) throw fail(`file exceeds ${FILE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
-    const mediaType = mediaTypeOf(located.name)
-    const kind = kindOf(mediaType)
-    const out: FileStat = { name: located.name, size: info.size, mediaType, kind, mtimeMs: info.mtimeMs }
-    if (this.platform !== "darwin") {
-      if (variant === "screen") throw fail("screen-size copies need macOS", "unsupported")
-      return out
-    }
-    if (kind === "image") Object.assign(out, await this.dimensions(located.path))
-    if (kind === "video") {
-      const seconds = await this.videoSeconds(located.path)
-      if (seconds !== null) out.durationMs = Math.round(seconds * 1000)
-    }
-    if (variant === "screen") {
-      if (kind !== "image") throw fail("only images have a screen-size copy", "unsupported")
-      const screen = await this.screenCopy(located)
-      const screenInfo = await stat(screen)
-      const size = await this.dimensions(screen)
-      return { ...out, ...size, size: screenInfo.size, mediaType: "image/jpeg", name: `${stripExt(located.name)}.jpg` }
-    }
-    return out
-  }
-
-  /** `file.thumb`: JPEG, long edge ≤ 360, ≤ 64 KB. */
-  async thumb(located: Located): Promise<{ mediaType: "image/jpeg"; data: string; width: number; height: number }> {
-    if (this.platform !== "darwin") throw fail("thumbnails need macOS", "unsupported")
-    const file = await this.cached(located.path, "thumb", (out) => this.makeThumb(located, out))
-    const data = await readWhole(file, THUMB_MAX_BYTES)
-    const size = (await this.dimensions(file)) ?? { width: 0, height: 0 }
-    return { mediaType: "image/jpeg", data: Buffer.from(data).toString("base64"), ...size }
-  }
-
-  /** `file.get`: one window, the same `{bytes, offset, data}` shape as `attachment.get`. */
-  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown) {
-    const path = await this.variantPath(located, variant)
-    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const handle = await this.openLocated(located)
     try {
       const info = await handle.stat()
-      if (!info.isFile()) throw fail("not a plain file", "not_file")
-      if (variant === "original" && located.singleLink && info.nlink !== 1) throw fail("attachment has other names", "not_file")
       if (info.size > FILE_LIMIT_BYTES) throw fail(`file exceeds ${FILE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
-      const start = integer(offset ?? 0, 0, info.size, "offset")
-      const size = integer(length ?? RELAY_ATTACHMENT_SEND_BYTES, 1, RELAY_ATTACHMENT_CHUNK_BYTES, "length")
-      const end = Math.min(info.size, start + Math.min(size, RELAY_ATTACHMENT_SEND_BYTES))
-      const buffer = new Uint8Array(end - start)
-      let read = 0
-      while (read < buffer.byteLength) {
-        const { bytesRead } = await handle.read(buffer, read, buffer.byteLength - read, start + read)
-        if (bytesRead === 0) break
-        read += bytesRead
+      const mediaType = mediaTypeOf(located.name)
+      const kind = kindOf(mediaType)
+      const out: FileStat = { name: located.name, size: info.size, mediaType, kind, mtimeMs: info.mtimeMs }
+      if (this.platform !== "darwin") {
+        if (variant === "screen") throw fail("screen-size copies need macOS", "unsupported")
+        return out
       }
-      return { bytes: info.size, offset: start, data: Buffer.from(buffer.subarray(0, read)).toString("base64") }
+      if (variant === "original" && kind === "image") {
+        const head = HEADER_IMAGE_TYPES.has(mediaType) ? await this.inspectImageHead(handle, info.size) : null
+        if (head?.size) {
+          Object.assign(out, head.size)
+        } else {
+          Object.assign(out, await this.cachedMeta(located, handle, async () => {
+            const found: Pick<FileStat, "width" | "height"> = {}
+            await this.withMetadataCopy(located, handle, async (copy) => { Object.assign(found, await this.dimensions(copy)) })
+            return found
+          }))
+        }
+        const bigInfo = await handle.stat({ bigint: true })
+        const screenFile = join(this.options.cacheDir, `${previewCacheKey(located.path, bigInfo, "screen")}.jpg`)
+        const cachedScreen = await stat(screenFile).catch(() => null)
+        if (cachedScreen?.isFile()) {
+          out.screenSize = cachedScreen.size
+        } else if (mediaType === "image/jpeg" && info.size <= SCREEN_JPEG_PASSTHROUGH_BYTES && head?.size
+          && Math.max(head.size.width, head.size.height) <= SCREEN_MAX_EDGE && head.orientation <= 1) {
+          out.screenSize = info.size
+        }
+      }
+      if (kind === "video") {
+        Object.assign(out, await this.cachedMeta(located, handle, async () => {
+          const found: Pick<FileStat, "durationMs"> = {}
+          await this.withMetadataCopy(located, handle, async (copy) => {
+            const seconds = await this.videoSeconds(copy)
+            if (seconds !== null) found.durationMs = Math.round(seconds * 1000)
+          })
+          return found
+        }))
+      }
+      if (variant === "screen") {
+        if (kind !== "image") throw fail("only images have a screen-size copy", "unsupported")
+        return this.withScreenCopy(located, async (screen) => {
+          const window = await readPlainWindow(screen, FILE_LIMIT_BYTES, (bytes) => ({ start: 0, end: Math.min(bytes, 256 * 1024) }))
+          return { ...out, ...imageDimensions(window.data), size: window.bytes, mediaType: "image/jpeg", name: `${stripExt(located.name)}.jpg` }
+        })
+      }
+      return out
     } finally {
       await handle.close()
     }
   }
 
-  /** `file.ship`: the whole file, AES-256-GCM with the phone's key, PUT to the blob lane. */
-  async ship(located: Located, variant: FileVariant, blob: unknown): Promise<{ bytes: number; sha256: string }> {
-    const { id, token, key, nonce } = blobParams(blob, "uploadToken")
-    const plain = await readWhole(await this.variantPath(located, variant), FILE_LIMIT_BYTES, variant === "original" && located.singleLink)
-    const sealed = seal(plain, key, nonce)
-    let response: Response
-    try {
-      response = await this.fetchImpl(`${this.options.blobBase}/v1/blob/${id}`, {
-        method: "PUT",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-length": String(sealed.byteLength) },
-        body: sealed,
-      })
-    } catch (error) {
-      throw fail(`blob lane unreachable: ${error instanceof Error ? error.message : String(error)}`, "blob_unreachable")
-    }
-    if (!response.ok) throw blobRefusal(response.status, await response.text().catch(() => ""))
-    return { bytes: sealed.byteLength, sha256: createHash("sha256").update(plain).digest("hex") }
+  /** `file.thumb`: JPEG, long edge ≤ 360 (≤ 64 KB) by default or ≤ 720 (≤ 128 KB) when requested for image bubbles. */
+  async thumb(located: Located, maxEdge?: number): Promise<{ mediaType: "image/jpeg"; data: string; width: number; height: number }>
+  async thumb(located: Located, maxEdge: number | undefined, preferBinary: boolean): Promise<{ mediaType: "image/jpeg"; data?: string; binary?: boolean; width: number; height: number }>
+  async thumb(located: Located, maxEdge?: number, preferBinary = false): Promise<{ mediaType: "image/jpeg"; data?: string; binary?: boolean; width: number; height: number }> {
+    if (this.platform !== "darwin") throw fail("thumbnails need macOS", "unsupported")
+    const kind = kindOf(mediaTypeOf(located.name))
+    const profile = resolveThumbProfile(kind, maxEdge)
+    return this.withCached(located, profile.variant, (out, source) => this.makeThumb(located, out, source, profile), async (file) => {
+      const data = await readPlainFile(file, profile.maxBytes)
+      const size = imageDimensions(data) ?? { width: 0, height: 0 }
+      if (preferBinary) {
+        return attachBinaryPayload({ mediaType: "image/jpeg" as const, binary: true, ...size }, data)
+      }
+      return { mediaType: "image/jpeg" as const, data: Buffer.from(data).toString("base64"), ...size }
+    })
   }
 
   /**
-   * `attachment.fetch`: GET the phone's ciphertext, decrypt, save. A retry with the same blob id while the first
-   * is running or done gets the same attachment instead of a second file.
+   * Produces a screen-size JPEG copy of an in-memory turn preview buffer when beneficial, caching by content hash so
+   * multi-chunk relay reads reuse the same bytes and version. Falls back to the original buffer on non-macOS or errors.
    */
-  async fetchAttachment(blob: unknown, save: (bytes: Uint8Array) => Promise<{ id: string; name: string; bytes: number }>) {
-    const { id, token, key, nonce } = blobParams(blob, "downloadToken")
+  async screenBytes(bytes: Uint8Array, name: string, cacheKey: string): Promise<Uint8Array> {
+    if (this.platform !== "darwin" || kindOf(mediaTypeOf(name)) !== "image" || bytes.byteLength <= THUMB_HIGH_MAX_BYTES) {
+      return bytes
+    }
+    const mediaType = mediaTypeOf(name)
+    const size = imageDimensions(bytes)
+    if (mediaType === "image/jpeg" && bytes.byteLength <= SCREEN_JPEG_PASSTHROUGH_BYTES && size && Math.max(size.width, size.height) <= SCREEN_MAX_EDGE && jpegOrientation(bytes) <= 1) {
+      return bytes
+    }
+    try {
+      const workerEnabled = isWorkerPoolEnabled()
+      const useNative = this.useNativeImage()
+      const prepared = workerEnabled
+        ? await sharedCpuPool().prepareScreenImage(bytes, cacheKey, this.options.cacheDir, SCREEN_MAX_EDGE, 80, useNative, { timeoutMs: TOOL_TIMEOUT_MS })
+        : {
+            key: createHash("sha256")
+              .update(JSON.stringify(["turn-preview-screen", cacheKey, createHash("sha256").update(bytes).digest("hex")]))
+              .digest("hex"),
+            encoded: undefined,
+          }
+      const key = prepared.key
+      const file = join(this.options.cacheDir, `${key}.jpg`)
+      return await this.pinCacheFile(file, async () => {
+        const hit = await stat(file).catch(() => null)
+        if (hit?.isFile()) {
+          const now = new Date()
+          await utimes(file, now, now).catch(() => {})
+        } else {
+          await this.buildCached(key, file, async (out) => {
+            await mkdir(this.options.cacheDir, { recursive: true, mode: 0o700 })
+            if (prepared.encoded) {
+              await writeFile(out, prepared.encoded, { mode: 0o600 })
+              return
+            }
+            if (useNative) {
+              try {
+                const encoded = await this.nativeEncodeBytes(bytes, SCREEN_MAX_EDGE, 80)
+                await writeFile(out, encoded, { mode: 0o600 })
+                return
+              } catch {
+                // Fall back to `sips` if native decode/encode fails on an unusual container.
+              }
+            }
+            const snap = join(this.options.cacheDir, `snap.${crypto.randomUUID()}.tmp${extname(name) || ".img"}`)
+            try {
+              await Bun.write(snap, bytes)
+              const resolvedSize = size ?? await this.dimensions(snap)
+              const resize = resolvedSize && Math.max(resolvedSize.width, resolvedSize.height) > SCREEN_MAX_EDGE ? ["-Z", String(SCREEN_MAX_EDGE)] : []
+              await this.tool(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "80", ...resize, snap, "--out", out])
+            } finally {
+              await rm(snap, { force: true })
+            }
+          })
+        }
+        const screen = await readPlainFile(file, FILE_LIMIT_BYTES)
+        return screen.byteLength < bytes.byteLength ? screen : bytes
+      })
+    } catch {
+      return bytes
+    }
+  }
+
+  /** `file.get`: one window, the same `{bytes, offset, data}` or `\0RB1` binary shape as `attachment.get`. */
+  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version?: unknown): Promise<{ bytes: number; offset: number; data: string; version: string }>
+  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version: unknown, preferBinary: boolean): Promise<{ bytes: number; offset: number; data?: string; binary?: boolean; version: string }>
+  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version?: unknown, preferBinary = false): Promise<{ bytes: number; offset: number; data?: string; binary?: boolean; version: string }> {
+    return this.withVariant(located, variant, async (path) => {
+      const window = await readPlainWindow(path, FILE_LIMIT_BYTES, (bytes) => sliceWindow(bytes, offset, length),
+        undefined,
+        variant === "original" && located.singleLink === true, version, variant === "original" ? located.access : undefined)
+      return formatSliceResult(window, preferBinary)
+    })
+  }
+
+  /** `file.ship`: the whole file, AES-256-GCM with the phone's key, PUT to the blob lane. */
+  async ship(located: Located, variant: FileVariant, blob: unknown, cancel?: AbortSignal): Promise<{ bytes: number; sha256: string }> {
+    const { id, token, key, nonce, base } = blobParams(blob, "uploadToken")
+    const targetBase = this.resolveBlobBase(base)
+    return this.transfer(async (signal) => {
+      const plain = await this.withVariant(located, variant, (path) => readPlainFile(path, FILE_LIMIT_BYTES, undefined,
+        variant === "original" && located.singleLink, variant === "original" ? located.access : undefined))
+      signal.throwIfAborted()
+      const sealed = await sealAsync(plain, key, nonce, signal)
+      const response = await this.blobRequest(id, signal, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-length": String(sealed.byteLength) },
+        body: sealed,
+      }, targetBase)
+      if (!response.ok) throw await blobError(response, signal)
+      void response.body?.cancel().catch(() => undefined)
+      return { bytes: sealed.byteLength, sha256: await sha256HexAsync(plain, signal) }
+    }, cancel)
+  }
+
+  /**
+   * `attachment.fetch`: GET the phone's ciphertext, decrypt, save. Identical retries share the same destination and proof.
+   */
+  async fetchAttachment(destination: AttachmentDestination, blob: unknown, save: (bytes: Uint8Array, signal: AbortSignal) => Promise<SavedAttachment>, cancel?: AbortSignal) {
+    const { id, token, key, nonce, base } = blobParams(blob, "downloadToken")
+    const targetBase = this.resolveBlobBase(base)
+    const destinationKey = createHash("sha256").update(JSON.stringify([destination.deviceKey, destination.sessionId, id])).digest("hex")
+    const proof = createHash("sha256").update(JSON.stringify([
+      destination.cwd, destination.name, destination.generation,
+      targetBase, token, Buffer.from(key).toString("base64"), Buffer.from(nonce).toString("base64"),
+    ])).digest("hex")
     this.sweepFetched()
-    const known = this.fetched.get(id)
-    if (known) return { attachment: await known.task }
-    const task = (async () => {
-      let response: Response
-      try {
-        response = await this.fetchImpl(`${this.options.blobBase}/v1/blob/${id}`, { headers: { authorization: `Bearer ${token}` } })
-      } catch (error) {
-        throw fail(`blob lane unreachable: ${error instanceof Error ? error.message : String(error)}`, "blob_unreachable")
-      }
-      if (!response.ok) throw blobRefusal(response.status, await response.text().catch(() => ""))
-      const sealed = await readBlob(response, FILE_LIMIT_BYTES + 16)
-      return save(openSealed(sealed, key, nonce))
-    })()
-    this.fetched.set(id, { at: Date.now(), task })
-    task.catch(() => this.fetched.delete(id))
+    const known = this.fetched.get(destinationKey)
+    if (known) {
+      if (known.proof !== proof) throw fail("blob already requested with different attachment parameters", "conflict")
+      return { attachment: await known.task }
+    }
+    if (this.fetched.size >= MAX_FETCHED_ATTACHMENTS) throw fail("attachment intake is busy; retry later", "busy")
+    const task = this.transfer(async (signal) => {
+      const response = await this.blobRequest(id, signal, { headers: { authorization: `Bearer ${token}` } }, targetBase)
+      if (!response.ok) throw await blobError(response, signal)
+      const sealed = await readBlob(response, FILE_LIMIT_BYTES + 16, signal)
+      signal.throwIfAborted()
+      return save(await openSealedAsync(sealed, key, nonce, signal), signal)
+    }, cancel)
+    const entry: ShippedFetch = { proof, task }
+    this.fetched.set(destinationKey, entry)
+    void task.then(
+      () => { entry.completedAt = Date.now() },
+      () => { if (this.fetched.get(destinationKey) === entry) this.fetched.delete(destinationKey) },
+    )
     return { attachment: await task }
+  }
+
+  private async transfer<T>(work: (signal: AbortSignal) => Promise<T>, cancel?: AbortSignal): Promise<T> {
+    cancel?.throwIfAborted()
+    if (this.activeBlobTransfers >= MAX_ACTIVE_BLOB_TRANSFERS) throw fail("blob transfer is busy; retry later", "busy")
+    this.activeBlobTransfers += 1
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(fail("blob transfer timed out; retry later", "blob_timeout")),
+      this.options.transferTimeoutMs ?? BLOB_TIMEOUT_MS)
+    timer.unref?.()
+    try {
+      return await work(cancel ? AbortSignal.any([cancel, controller.signal]) : controller.signal)
+    } finally {
+      clearTimeout(timer)
+      this.activeBlobTransfers -= 1
+    }
+  }
+
+  private async blobRequest(id: string, signal: AbortSignal, options: RequestInit, targetBase = this.defaultBlobBase): Promise<Response> {
+    signal.throwIfAborted()
+    try {
+      const response = this.fetchImpl(`${targetBase}/v1/blob/${id}`, { ...options, signal })
+      void response.then((value) => {
+        if (signal.aborted && !value.body?.locked) void value.body?.cancel().catch(() => undefined)
+      }, () => undefined)
+      return await abortable(response, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      throw fail(`blob lane unreachable: ${error instanceof Error ? error.message : String(error)}`, "blob_unreachable")
+    }
   }
 
   private sweepFetched() {
     const cutoff = Date.now() - SHIPPED_TTL_MS
-    for (const [id, entry] of this.fetched) if (entry.at < cutoff) this.fetched.delete(id)
+    for (const [id, entry] of this.fetched) {
+      if (entry.completedAt !== undefined && entry.completedAt < cutoff) this.fetched.delete(id)
+    }
   }
 
-  private async variantPath(located: Located, variant: FileVariant): Promise<string> {
-    if (variant === "original") return located.path
+  private async withVariant<T>(located: Located, variant: FileVariant, use: (path: string) => Promise<T>): Promise<T> {
+    if (variant === "original") return use(located.path)
     if (this.platform !== "darwin") throw fail("screen-size copies need macOS", "unsupported")
     if (kindOf(mediaTypeOf(located.name)) !== "image") throw fail("only images have a screen-size copy", "unsupported")
-    return this.screenCopy(located)
+    return this.withScreenCopy(located, use)
   }
 
-  /** Bytes from one O_NOFOLLOW open, so a path swap cannot change what sips or qlmanage read. */
-  private async withSnapshot(path: string, singleLink: boolean, use: (copy: string) => Promise<void>): Promise<void> {
-    let handle: Awaited<ReturnType<typeof open>>
-    try {
-      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    } catch {
-      throw fail("not a plain file", "not_file")
-    }
+  private openLocated(located: Located) {
+    return openPlainFile(located.path, undefined, located.singleLink, located.access)
+  }
+
+  /** Hand external tools a copy of the verified file descriptor. */
+  private async withSnapshot(located: Located, use: (copy: string) => Promise<void>, source?: FileHandle, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    const handle = source ?? await this.openLocated(located)
     let copy: string | undefined
     try {
       try {
-        const info = await handle.stat()
-        if (!info.isFile()) throw fail("not a plain file", "not_file")
-        if (singleLink && info.nlink !== 1) throw fail("attachment has other names", "not_file")
+        const info = await handle.stat({ bigint: true })
+        await located.access?.check?.(handle)
+        if (info.size > BigInt(FILE_LIMIT_BYTES)) throw fail("preview source exceeds 50 MB", "too_large")
         await mkdir(this.options.cacheDir, { recursive: true, mode: 0o700 })
-        copy = join(this.options.cacheDir, `snap.${crypto.randomUUID()}.tmp${extname(path)}`)
+        copy = join(this.options.cacheDir, `snap.${crypto.randomUUID()}.tmp${extname(located.path)}`)
         const out = await open(copy, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
         try {
-          const buffer = Buffer.alloc(64 * 1024)
+          const buffer = Buffer.alloc(SNAPSHOT_BUFFER_BYTES)
           let offset = 0
           for (;;) {
-            const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset)
+            signal?.throwIfAborted()
+            const limit = Math.min(buffer.length, FILE_LIMIT_BYTES - offset + 1)
+            const { bytesRead } = await handle.read(buffer, 0, limit, offset)
             if (bytesRead === 0) break
-            await out.write(buffer, 0, bytesRead)
+            if (offset + bytesRead > FILE_LIMIT_BYTES) throw fail("preview source exceeds 50 MB", "too_large")
+            let written = 0
+            while (written < bytesRead) {
+              const { bytesWritten } = await out.write(buffer, written, bytesRead - written, offset + written)
+              if (bytesWritten === 0) throw fail("preview snapshot could not be written", "io_error")
+              written += bytesWritten
+            }
             offset += bytesRead
+          }
+          if (BigInt(offset) !== info.size || fileVersion(await handle.stat({ bigint: true })) !== fileVersion(info)) {
+            throw fail("file changed while preparing preview; retry", "file_changed")
           }
         } finally {
           await out.close()
         }
       } finally {
-        await handle.close()
+        if (!source) await handle.close()
       }
-      if (!copy) throw fail("not a plain file", "not_file")
+      signal?.throwIfAborted()
       await use(copy)
     } finally {
       if (copy) await rm(copy, { force: true })
     }
   }
 
-  private screenCopy(located: Located): Promise<string> {
-    return this.cached(located.path, "screen", async (out) => {
-      const size = await this.dimensions(located.path)
-      const resize = size && Math.max(size.width, size.height) > SCREEN_MAX_EDGE ? ["-Z", String(SCREEN_MAX_EDGE)] : []
-      await this.withSnapshot(located.path, located.singleLink === true, async (copy) => {
+  private withScreenCopy<T>(located: Located, use: (path: string) => Promise<T>): Promise<T> {
+    const mediaType = mediaTypeOf(located.name)
+    return this.withCached(located, "screen", async (out, source) => {
+      const info = await source.stat()
+      const head = HEADER_IMAGE_TYPES.has(mediaType) ? await this.inspectImageHead(source, info.size) : null
+      await this.withSnapshot(located, async (copy) => {
+        if (mediaType === "image/jpeg" && info.size <= SCREEN_JPEG_PASSTHROUGH_BYTES && head?.size
+          && Math.max(head.size.width, head.size.height) <= SCREEN_MAX_EDGE && head.orientation <= 1) {
+          await copyFile(copy, out)
+          return
+        }
+        if (this.useNativeImage()) {
+          try {
+            await this.nativeEncodeFile(copy, out, SCREEN_MAX_EDGE, 80)
+            return
+          } catch {
+            // Fall back to `sips` if native decode/encode fails on an unusual container.
+          }
+        }
+        // Only a larger picture is scaled down; `-Z` would also scale a small one up.
+        const size = head?.size ?? await this.dimensions(copy)
+        const resize = size && Math.max(size.width, size.height) > SCREEN_MAX_EDGE ? ["-Z", String(SCREEN_MAX_EDGE)] : []
         await this.tool(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "80", ...resize, copy, "--out", out])
-      })
-    })
+      }, source)
+    }, use)
   }
 
-  private async makeThumb(located: Located, out: string) {
-    const kind = kindOf(mediaTypeOf(located.name))
-    await this.withSnapshot(located.path, located.singleLink === true, async (copy) => {
+  private async makeThumb(located: Located, out: string, original: FileHandle, profile: ThumbProfile) {
+    const mediaType = mediaTypeOf(located.name)
+    const kind = kindOf(mediaType)
+    const info = await original.stat()
+    const head = kind === "image" && HEADER_IMAGE_TYPES.has(mediaType) ? await this.inspectImageHead(original, info.size) : null
+    await this.withSnapshot(located, async (copy) => {
+      if (kind === "image" && mediaType === "image/jpeg" && info.size <= profile.maxBytes && head?.size
+        && Math.max(head.size.width, head.size.height) <= profile.edge && head.orientation <= 1) {
+        await copyFile(copy, out)
+        return
+      }
       let source = copy
       let scratch: string | null = null
-      if (kind !== "image") {
-        // qlmanage writes `<name>.png` into the folder it is given: PDF first page, video first frame, document icons.
-        scratch = `${out}.ql`
-        await mkdir(scratch, { recursive: true })
-        await this.tool(["qlmanage", "-t", "-s", String(THUMB_MAX_EDGE), "-o", scratch, copy])
-        const made = (await readdir(scratch)).find((name) => name.endsWith(".png"))
-        if (!made) throw fail("no thumbnail for this file", "unsupported")
-        source = join(scratch, made)
-      }
       try {
-        for (const [edge, quality] of [[THUMB_MAX_EDGE, 70], [THUMB_MAX_EDGE, 45], [240, 40]] as const) {
-          await this.tool(["sips", "-s", "format", "jpeg", "-s", "formatOptions", String(quality), "-Z", String(edge), source, "--out", out])
-          if ((await stat(out)).size <= THUMB_MAX_BYTES) return
+        if (kind !== "image") {
+          // qlmanage writes `<name>.png` into the folder it is given: PDF first page, video first frame, document icons.
+          scratch = `${out}.ql`
+          await mkdir(scratch, { recursive: true })
+          await this.tool(["qlmanage", "-t", "-s", String(profile.edge), "-o", scratch, copy])
+          const made = (await readdir(scratch)).find((name) => name.endsWith(".png"))
+          if (!made) throw fail("no thumbnail for this file", "unsupported")
+          source = join(scratch, made)
         }
-        throw fail("thumbnail stayed over 64 KB", "unsupported")
+        if (this.useNativeImage()) {
+          try {
+            await this.nativeEncodeLadder(source, out, profile.ladder, profile.maxBytes)
+            return
+          } catch (error) {
+            if ((error as { code?: unknown })?.code === "unsupported") throw error
+          }
+        }
+        for (const [edge, quality] of profile.ladder) {
+          const skipUpscale = kind === "image" && head?.size !== null && head?.size !== undefined && Math.max(head.size.width, head.size.height) <= edge
+          const resize = skipUpscale ? [] : ["-Z", String(edge)]
+          await this.tool(["sips", "-s", "format", "jpeg", "-s", "formatOptions", String(quality), ...resize, source, "--out", out])
+          if ((await stat(out)).size <= profile.maxBytes) return
+        }
+        throw fail(`thumbnail stayed over ${Math.round(profile.maxBytes / 1024)} KB`, "unsupported")
       } finally {
         if (scratch) await rm(scratch, { recursive: true, force: true })
       }
-    })
+    }, original)
   }
 
   private async dimensions(path: string): Promise<{ width: number; height: number } | null> {
@@ -372,9 +816,65 @@ export class FileService {
     return result && result.code === 0 ? parseSipsSize(result.stdout) : null
   }
 
+  private async inspectImageHead(handle: FileHandle, fileSize = 256 * 1024): Promise<{ size: { width: number; height: number } | null; orientation: number }> {
+    if (fileSize <= 0) return { size: null, orientation: 1 }
+    const buf = new Uint8Array(Math.min(fileSize, 256 * 1024))
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+    const slice = buf.subarray(0, bytesRead)
+    return { size: imageDimensions(slice), orientation: jpegOrientation(slice) }
+  }
+
+  /** Dimensions or duration found once per file version; only a found value is kept. */
+  private async cachedMeta<T extends Pick<FileStat, "width" | "height" | "durationMs">>(located: Located, source: FileHandle, find: () => Promise<T>): Promise<T> {
+    const info = await source.stat({ bigint: true })
+    const key = createHash("sha256").update(JSON.stringify([located.path, String(info.dev), String(info.ino),
+      String(info.mtimeNs), String(info.ctimeNs), String(info.size), "meta"])).digest("hex")
+    const known = this.metaCache.get(key)
+    if (known) {
+      this.metaCache.delete(key)
+      this.metaCache.set(key, known)
+      return known as T
+    }
+    const found = await find()
+    if (Object.keys(found).length > 0) {
+      this.metaCache.set(key, found)
+      if (this.metaCache.size > META_CACHE) this.metaCache.delete(this.metaCache.keys().next().value as string)
+    }
+    return found
+  }
+
+  private async withMetadataCopy(located: Located, source: FileHandle, use: (copy: string) => Promise<void>) {
+    if (this.metadataCopies >= MAX_PREVIEW_BUILDS) await new Promise<void>((resolve) => this.metadataWaiters.push(resolve))
+    else this.metadataCopies += 1
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      // A probe stuck on an offline share must not hold a slot or keep copying/spawning in the background.
+      const probe = this.withSnapshot(located, use, source, controller.signal)
+      probe.catch(() => {})
+      await Promise.race([
+        probe,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            controller.abort()
+            resolve()
+          }, this.options.metadataTimeoutMs ?? METADATA_TIMEOUT_MS)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+      const next = this.metadataWaiters.shift()
+      if (next) next()
+      else this.metadataCopies -= 1
+    }
+  }
+
   private async videoSeconds(path: string): Promise<number | null> {
-    const result = await this.run(["mdls", "-raw", "-name", "kMDItemDurationSeconds", path], 5_000).catch(() => null)
-    const seconds = Number(result?.stdout.trim())
+    // Test-import reads a private scratch file directly; mdls needs it to have been indexed already.
+    const result = await this.run(["/usr/bin/mdimport", "-t", "-d2", path], 5_000).catch(() => null)
+    const match = result?.stdout.match(/^\s*kMDItemDurationSeconds\s*=\s*"?([0-9]+(?:\.[0-9]+)?)"?;\s*$/m)
+    const seconds = Number(match?.[1])
     return result?.code === 0 && Number.isFinite(seconds) && seconds > 0 ? seconds : null
   }
 
@@ -387,42 +887,104 @@ export class FileService {
   }
 
   /**
-   * `RUDDER_HOME/thumbs/<sha256(realpath, mtime, size, variant)>.jpg`. Built once per key at a time, renamed into
-   * place when done, touched on every hit; the folder is trimmed oldest-first past the cap after each build.
+   * Previews are shared by file identity, version and variant. Keep the cache entry pinned throughout each consumer;
+   * trim oldest entries in a single sweep after publication.
    */
-  private async cached(path: string, variant: "thumb" | "screen", build: (out: string) => Promise<void>): Promise<string> {
-    const info = await stat(path)
-    const key = createHash("sha256").update(`${path}\n${info.mtimeMs}\n${info.size}\n${variant}`).digest("hex")
-    const file = join(this.options.cacheDir, `${key}.jpg`)
-    const hit = await stat(file).catch(() => null)
-    if (hit?.isFile()) {
-      const now = new Date()
-      await utimes(file, now, now).catch(() => {})
-      return file
+  private async withCached<T>(located: Located, variant: CachedVariant, build: (out: string, source: FileHandle) => Promise<void>, use: (path: string) => Promise<T>): Promise<T> {
+    const source = await this.openLocated(located)
+    try {
+      return await this.useCached(located, variant, source, build, use)
+    } finally {
+      await source.close()
     }
+  }
+
+  private async pinCacheFile<T>(file: string, run: () => Promise<T>): Promise<T> {
+    this.cacheReaders.set(file, (this.cacheReaders.get(file) ?? 0) + 1)
+    try {
+      return await run()
+    } finally {
+      const count = this.cacheReaders.get(file)!
+      if (count > 1) {
+        this.cacheReaders.set(file, count - 1)
+      } else {
+        this.cacheReaders.delete(file)
+        if (this.trimDeferred.delete(file)) this.requestTrim()
+      }
+    }
+  }
+
+  private async useCached<T>(located: Located, variant: CachedVariant, source: FileHandle,
+    build: (out: string, source: FileHandle) => Promise<void>, use: (path: string) => Promise<T>): Promise<T> {
+    const info = await source.stat({ bigint: true })
+    if (info.size > FILE_LIMIT_BYTES) throw fail("preview source exceeds 50 MB", "too_large")
+    const key = previewCacheKey(located.path, info, variant)
+    const file = join(this.options.cacheDir, `${key}.jpg`)
+    return this.pinCacheFile(file, async () => {
+      const hit = await stat(file).catch(() => null)
+      if (hit?.isFile()) {
+        const now = new Date()
+        await utimes(file, now, now).catch(() => {})
+      } else {
+        await this.buildCached(key, file, (out) => build(out, source))
+      }
+      return use(file)
+    })
+  }
+
+  private async buildCached(key: string, file: string, build: (out: string) => Promise<void>): Promise<void> {
     const running = this.building.get(key)
     if (running) return running
+    if (this.activeBuilds >= MAX_PREVIEW_BUILDS && this.buildWaiters.length >= this.maxPreviewQueue) {
+      throw fail("preview generation is busy; retry later", "busy")
+    }
     const task = (async () => {
-      await mkdir(this.options.cacheDir, { recursive: true, mode: 0o700 })
+      if (this.activeBuilds < MAX_PREVIEW_BUILDS) {
+        this.activeBuilds += 1
+      } else {
+        await new Promise<void>((resolve) => this.buildWaiters.push(resolve))
+      }
       const temp = join(this.options.cacheDir, `${key}.${crypto.randomUUID()}.tmp.jpg`)
       try {
+        await mkdir(this.options.cacheDir, { recursive: true, mode: 0o700 })
         await build(temp)
         await rename(temp, file)
+        if (this.cacheBytes !== null) this.cacheBytes += (await stat(file).catch(() => null))?.size ?? 0
+        this.requestTrim()
       } finally {
         await rm(temp, { force: true })
+        const next = this.buildWaiters.shift()
+        if (next) next()
+        else this.activeBuilds -= 1
       }
-      await this.trim()
-      return file
     })()
     this.building.set(key, task)
     try {
-      return await task
+      await task
     } finally {
       this.building.delete(key)
     }
   }
 
-  async trim() {
+  private requestTrim() {
+    if (this.cacheBytes !== null && this.cacheBytes <= this.cacheLimit) return
+    void this.trim().catch((error) => console.warn("rudderd: preview cache could not be trimmed:", error))
+  }
+
+  trim(): Promise<void> {
+    this.trimRequested = true
+    this.trimming ??= this.trimAll().finally(() => { this.trimming = undefined })
+    return this.trimming
+  }
+
+  private async trimAll() {
+    do {
+      this.trimRequested = false
+      await this.trimOnce()
+    } while (this.trimRequested)
+  }
+
+  private async trimOnce() {
     const dir = this.options.cacheDir
     const names = await readdir(dir).catch(() => [] as string[])
     const entries: Array<{ path: string; size: number; at: number }> = []
@@ -435,10 +997,49 @@ export class FileService {
     entries.sort((a, b) => a.at - b.at)
     for (const entry of entries) {
       if (total <= this.cacheLimit) break
+      if (this.cacheReaders.has(entry.path)) {
+        this.trimDeferred.add(entry.path)
+        continue
+      }
       await rm(entry.path, { force: true })
       total -= entry.size
     }
+    this.cacheBytes = total
   }
+}
+
+function previewCacheKey(path: string, info: BigIntStats, variant: CachedVariant): string {
+  return createHash("sha256").update(JSON.stringify([
+    path, String(info.dev), String(info.ino), String(info.mtimeNs), String(info.ctimeNs), String(info.size), variant,
+  ])).digest("hex")
+}
+
+function resolveThumbProfile(kind: FileKind, maxEdge?: number): ThumbProfile {
+  if (kind === "image" && typeof maxEdge === "number" && Number.isFinite(maxEdge) && maxEdge > THUMB_MAX_EDGE) {
+    return {
+      variant: "thumb720",
+      edge: THUMB_HIGH_MAX_EDGE,
+      maxBytes: THUMB_HIGH_MAX_BYTES,
+      ladder: [[THUMB_HIGH_MAX_EDGE, 75], [THUMB_HIGH_MAX_EDGE, 55], [540, 48], [THUMB_MAX_EDGE, 45], [240, 40]],
+    }
+  }
+  return {
+    variant: "thumb",
+    edge: THUMB_MAX_EDGE,
+    maxBytes: THUMB_MAX_BYTES,
+    ladder: [[THUMB_MAX_EDGE, 70], [THUMB_MAX_EDGE, 45], [240, 40]],
+  }
+}
+
+function imageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const image = sniffImage(bytes)
+  return image ? { width: image.width, height: image.height } : null
+}
+
+/** `path` is the session folder or under it, by its spelling (resolveInside judges the real path). */
+function inside(cwd: string, path: string): boolean {
+  const rel = relative(cwd, path)
+  return !(rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel))
 }
 
 function stripExt(name: string): string {
@@ -450,53 +1051,70 @@ function stripExt(name: string): string {
  * A blob lane body of at most `limit` bytes. A declared length past it is refused before reading, and the stream is
  * cancelled as soon as it passes it, so an oversized blob never sits in memory whole.
  */
-async function readBlob(response: Response, limit: number): Promise<Uint8Array> {
+async function readBlob(response: Response, limit: number, signal: AbortSignal, truncate = false): Promise<Uint8Array> {
   const tooLarge = () => fail("blob exceeds 50 MB", "too_large")
   const declared = Number(response.headers.get("content-length") ?? "")
-  if (Number.isFinite(declared) && declared > limit) {
-    await response.body?.cancel().catch(() => undefined)
+  if (!truncate && Number.isFinite(declared) && declared > limit) {
+    void response.body?.cancel().catch(() => undefined)
     throw tooLarge()
   }
   if (!response.body) return new Uint8Array(0)
   const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
+  let buffer = Buffer.alloc(0)
   let size = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > limit) {
-      await reader.cancel().catch(() => undefined)
-      throw tooLarge()
-    }
-    chunks.push(value)
-  }
-  return new Uint8Array(Buffer.concat(chunks, size))
-}
-
-async function readWhole(path: string, limit: number, singleLink = false): Promise<Uint8Array> {
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  let complete = false
   try {
-    const info = await handle.stat()
-    if (!info.isFile()) throw fail("not a plain file", "not_file")
-    if (singleLink && info.nlink !== 1) throw fail("attachment has other names", "not_file")
-    if (info.size > limit) throw fail(`file exceeds ${limit} bytes`, "too_large")
-    const buffer = new Uint8Array(info.size)
-    let read = 0
-    while (read < buffer.byteLength) {
-      const { bytesRead } = await handle.read(buffer, read, buffer.byteLength - read, read)
-      if (bytesRead === 0) break
-      read += bytesRead
+    for (;;) {
+      signal.throwIfAborted()
+      const { done, value } = await abortable(reader.read(), signal)
+      if (done) {
+        complete = true
+        break
+      }
+      if (value.byteLength === 0) continue
+      const remaining = limit - size
+      if (value.byteLength > remaining && !truncate) throw tooLarge()
+      const length = Math.min(value.byteLength, remaining)
+      if (size + length > buffer.byteLength) {
+        const capacity = Math.min(limit, Math.max(size + length, 4096, buffer.byteLength * 2))
+        const grown = Buffer.allocUnsafe(capacity)
+        grown.set(buffer.subarray(0, size))
+        buffer = grown
+      }
+      buffer.set(value.subarray(0, length), size)
+      size += length
+      if (truncate && size >= limit) break
     }
-    return buffer.subarray(0, read)
+    return buffer.subarray(0, size)
   } finally {
-    await handle.close()
+    if (!complete) void reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
 }
 
-function integer(value: unknown, min: number, max: number, name: string): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) throw fail(`${name} out of range`, "invalid")
-  return value
+async function blobError(response: Response, signal: AbortSignal): Promise<Error> {
+  try {
+    const detail = await readBlob(response, BLOB_ERROR_BYTES, signal, true)
+    return blobRefusal(response.status, new TextDecoder().decode(detail))
+  } catch {
+    signal.throwIfAborted()
+    return blobRefusal(response.status, "")
+  }
+}
+
+function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener("abort", abort, { once: true })
+    void pending.then(
+      (value) => { signal.removeEventListener("abort", abort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", abort); reject(error) },
+    )
+    if (signal.aborted) {
+      signal.removeEventListener("abort", abort)
+      abort()
+    }
+  })
 }
 
 function base64Bytes(value: unknown, length: number, name: string): Uint8Array {
@@ -506,6 +1124,21 @@ function base64Bytes(value: unknown, length: number, name: string): Uint8Array {
   return bytes
 }
 
+function parseAllowedOrigin(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null
+    if (parsed.username || parsed.password) return null
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash) return null
+    if (trimmed.replace(/\/+$/, "") !== parsed.origin) return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
 function blobParams(blob: unknown, tokenField: "uploadToken" | "downloadToken") {
   if (!blob || typeof blob !== "object") throw fail("blob required", "invalid")
   const fields = blob as Record<string, unknown>
@@ -513,7 +1146,7 @@ function blobParams(blob: unknown, tokenField: "uploadToken" | "downloadToken") 
   if (!BLOB_ID.test(id)) throw fail("blob.id is malformed", "invalid")
   const token = fields[tokenField]
   if (typeof token !== "string" || !token || token.length > 2048) throw fail(`blob.${tokenField} required`, "invalid")
-  return { id, token, key: base64Bytes(fields.key, 32, "blob.key"), nonce: base64Bytes(fields.nonce, 12, "blob.nonce") }
+  return { id, token, key: base64Bytes(fields.key, 32, "blob.key"), nonce: base64Bytes(fields.nonce, 12, "blob.nonce"), base: fields.base }
 }
 
 /** The blob lane's refusals, as codes the phone maps (BlobClient on the phone uses the same words). */
@@ -527,19 +1160,112 @@ function blobRefusal(status: number, body: string): Error {
   return fail(`blob lane answered ${status}${body ? `: ${body.slice(0, 200)}` : ""}`, code)
 }
 
+const STREAM_CRYPTO_CHUNK_BYTES = 512 * 1024
+
+function yieldCryptoTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
 /** AES-256-GCM, `ciphertext ‖ tag(16)`; the nonce travels separately (r75 §2.3). */
 export function seal(plain: Uint8Array, key: Uint8Array, nonce: Uint8Array): Uint8Array {
   const cipher = createCipheriv("aes-256-gcm", key, nonce)
-  return Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()])
+  const out = Buffer.allocUnsafe(plain.byteLength + 16)
+  const body = cipher.update(plain)
+  body.copy(out, 0)
+  let written = body.byteLength
+  const tail = cipher.final()
+  if (tail.byteLength > 0) {
+    tail.copy(out, written)
+    written += tail.byteLength
+  }
+  cipher.getAuthTag().copy(out, written)
+  return written === plain.byteLength ? out : out.subarray(0, written + 16)
+}
+
+export async function sealAsync(plain: Uint8Array, key: Uint8Array, nonce: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+  if (plain.byteLength <= STREAM_CRYPTO_CHUNK_BYTES) return seal(plain, key, nonce)
+  const cipher = createCipheriv("aes-256-gcm", key, nonce)
+  const out = Buffer.allocUnsafe(plain.byteLength + 16)
+  let written = 0
+  for (let offset = 0; offset < plain.byteLength; offset += STREAM_CRYPTO_CHUNK_BYTES) {
+    if (offset > 0) {
+      await yieldCryptoTurn()
+      signal?.throwIfAborted()
+    }
+    const end = Math.min(plain.byteLength, offset + STREAM_CRYPTO_CHUNK_BYTES)
+    const part = cipher.update(plain.subarray(offset, end))
+    part.copy(out, written)
+    written += part.byteLength
+  }
+  const tail = cipher.final()
+  if (tail.byteLength > 0) {
+    tail.copy(out, written)
+    written += tail.byteLength
+  }
+  cipher.getAuthTag().copy(out, written)
+  return written === plain.byteLength ? out : out.subarray(0, written + 16)
 }
 
 export function openSealed(sealed: Uint8Array, key: Uint8Array, nonce: Uint8Array): Uint8Array {
   if (sealed.byteLength < 16) throw fail("blob is too short", "invalid")
+  const cipherLen = sealed.byteLength - 16
   const decipher = createDecipheriv("aes-256-gcm", key, nonce)
-  decipher.setAuthTag(sealed.subarray(sealed.byteLength - 16))
+  decipher.setAuthTag(sealed.subarray(cipherLen))
   try {
-    return Buffer.concat([decipher.update(sealed.subarray(0, sealed.byteLength - 16)), decipher.final()])
+    const out = Buffer.allocUnsafe(cipherLen)
+    const body = decipher.update(sealed.subarray(0, cipherLen))
+    body.copy(out, 0)
+    let written = body.byteLength
+    const tail = decipher.final()
+    if (tail.byteLength > 0) {
+      tail.copy(out, written)
+      written += tail.byteLength
+    }
+    return written === cipherLen ? out : out.subarray(0, written)
   } catch {
     throw fail("blob did not decrypt", "invalid")
   }
+}
+
+export async function openSealedAsync(sealed: Uint8Array, key: Uint8Array, nonce: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+  if (sealed.byteLength < 16) throw fail("blob is too short", "invalid")
+  const cipherLen = sealed.byteLength - 16
+  if (cipherLen <= STREAM_CRYPTO_CHUNK_BYTES) return openSealed(sealed, key, nonce)
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce)
+  decipher.setAuthTag(sealed.subarray(cipherLen))
+  const out = Buffer.allocUnsafe(cipherLen)
+  let written = 0
+  for (let offset = 0; offset < cipherLen; offset += STREAM_CRYPTO_CHUNK_BYTES) {
+    if (offset > 0) {
+      await yieldCryptoTurn()
+      signal?.throwIfAborted()
+    }
+    const end = Math.min(cipherLen, offset + STREAM_CRYPTO_CHUNK_BYTES)
+    const part = decipher.update(sealed.subarray(offset, end))
+    part.copy(out, written)
+    written += part.byteLength
+  }
+  try {
+    const tail = decipher.final()
+    if (tail.byteLength > 0) {
+      tail.copy(out, written)
+      written += tail.byteLength
+    }
+    return written === cipherLen ? out : out.subarray(0, written)
+  } catch {
+    throw fail("blob did not decrypt", "invalid")
+  }
+}
+
+export async function sha256HexAsync(data: Uint8Array, signal?: AbortSignal): Promise<string> {
+  if (data.byteLength <= STREAM_CRYPTO_CHUNK_BYTES) return createHash("sha256").update(data).digest("hex")
+  const hash = createHash("sha256")
+  for (let offset = 0; offset < data.byteLength; offset += STREAM_CRYPTO_CHUNK_BYTES) {
+    if (offset > 0) {
+      await yieldCryptoTurn()
+      signal?.throwIfAborted()
+    }
+    hash.update(data.subarray(offset, Math.min(data.byteLength, offset + STREAM_CRYPTO_CHUNK_BYTES)))
+  }
+  return hash.digest("hex")
 }

@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { NATIVE_PATH_HOST } from "./platform"
 import { resolveInside } from "./file-service"
-import { gitDiff, gitStatus, isProtectedPath, listDir, openRegular, protectedRoots, parseNumstat, parseStatusV2, readWorkspaceFile, resolveSafe, searchFiles, spawnCapped } from "./workspace"
+import { expandUntrackedDirs, gitDiff, gitOperation, gitStatus, hardenedGit, isProtectedPath, listDir, openRegular, protectedRoots, parseNumstat, parseStatusV2, existsWithin, resetExistsWithin, readWorkspaceFile, resolveSafe, resolveSafeAsync, searchFiles, spawnCapped } from "./workspace"
 
 function run(cwd: string, ...args: string[]) {
   const proc = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -134,6 +135,66 @@ describe("git against a real repository", () => {
     const read = await readWorkspaceFile(join(root, "blob.bin"), 32_000, root)
     expect(read.binary).toBe(true)
     expect(read.text).toBe("")
+  })
+})
+
+// P1 acceptance 2026-12-01: an untracked new folder came back as one `lib/` row, so the change panel had no row for
+// the files a turn wrote inside it.
+describe("git.status lists the files inside untracked folders", () => {
+  let root = ""
+
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "rudder-git-untracked-")))
+    run(root, "init", "-q", "-b", "main")
+    run(root, "config", "user.email", "t@example.com")
+    run(root, "config", "user.name", "t")
+    writeFileSync(join(root, "a.txt"), "a\n")
+    writeFileSync(join(root, ".gitignore"), "ignored/\n")
+    run(root, "add", ".")
+    run(root, "commit", "-q", "-m", "init")
+    mkdirSync(join(root, "lib", "deep"), { recursive: true })
+    writeFileSync(join(root, "lib", "d.txt"), "d\n")
+    writeFileSync(join(root, "lib", "deep", "e.txt"), "e\n")
+    mkdirSync(join(root, "ignored"))
+    writeFileSync(join(root, "ignored", "x.txt"), "x\n")
+    writeFileSync(join(root, "new.txt"), "n\n")
+  })
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+  test("each untracked file is its own row, ignored ones are not listed", async () => {
+    const status = await gitStatus(".", root)
+    expect(status.files.map((file) => [file.path, file.status])).toEqual([
+      ["lib/d.txt", "?"],
+      ["lib/deep/e.txt", "?"],
+      ["new.txt", "?"],
+    ])
+    expect(status.filesTruncated).toBe(false)
+    // The legacy text keeps git's own spelling.
+    expect(status.text).toContain("?? lib/")
+  })
+
+  test("a huge untracked folder is cut at the file limit and says so", async () => {
+    mkdirSync(join(root, "node_modules"))
+    for (let i = 0; i < 620; i++) writeFileSync(join(root, "node_modules", `m${String(i).padStart(4, "0")}.js`), "")
+    try {
+      const status = await gitStatus(".", root)
+      expect(status.files.length).toBe(500)
+      expect(status.filesTruncated).toBe(true)
+      expect(status.files.every((file) => !file.path.endsWith("/"))).toBe(true)
+    } finally {
+      rmSync(join(root, "node_modules"), { recursive: true, force: true })
+    }
+  })
+
+  test("a listing that runs out of time keeps the folder rows and reports truncation", async () => {
+    const rows = [
+      { path: "lib/", status: "?" as const, index: "?", worktree: "?" },
+      { path: "new.txt", status: "?" as const, index: "?", worktree: "?" },
+    ]
+    const out = await expandUntrackedDirs(root, rows, 500, 0)
+    expect(out.files.map((file) => file.path)).toEqual(["lib/", "new.txt"])
+    expect(out.truncated).toBe(true)
   })
 })
 
@@ -367,6 +428,89 @@ describe("workspace confinement", () => {
     }
   })
 
+  test("resolveSafeAsyncAgreesWithResolveSafe", async () => {
+    const inputs = ["escape", "escape/secret.txt", "escape/new/dir", "secret-link.txt", "dangling.txt", "../outside", "inner-link/ok.txt", "inner/new/file.txt", ".", undefined, ".hidden", "inner/.x"]
+    for (const input of inputs) {
+      let sync: unknown
+      let async: unknown
+      try {
+        sync = resolveSafe(input, root)
+      } catch (error) {
+        sync = (error as Error).message
+      }
+      try {
+        async = await resolveSafeAsync(input, root)
+      } catch (error) {
+        async = (error as Error).message
+      }
+      expect(async).toEqual(sync)
+    }
+  })
+
+  test("resolveSafeAsyncLetsTheLoopRun", async () => {
+    const host = { ...NATIVE_PATH_HOST, realpathAsync: (path: string) => new Promise<string>((done) => setTimeout(() => done(realpathSync(path)), 50)) }
+    let ran = false
+    setTimeout(() => {
+      ran = true
+    }, 0)
+    const pending = resolveSafeAsync("inner/ok.txt", root, host)
+    await new Promise((done) => setTimeout(done, 10))
+    expect(ran).toBe(true)
+    expect(await pending).toBe(join(root, "inner", "ok.txt"))
+  })
+
+  test("resolveSafeAsyncRefusesWindowsDevicePathsBeforeTouchingTheDisk", async () => {
+    let touched = 0
+    const host = {
+      ...NATIVE_PATH_HOST,
+      windows: true,
+      realpathAsync: async (path: string) => {
+        touched += 1
+        return path
+      },
+    }
+    await expect(resolveSafeAsync("\\\\?\\C:\\x", root, host)).rejects.toThrow("path outside workspace")
+    expect(touched).toBe(0)
+  })
+
+  test("existsWithinProbesAStalledPathOnceAndRemembersIt", async () => {
+    resetExistsWithin()
+    let probes = 0
+    const hang = () => {
+      probes += 1
+      return new Promise<never>(() => {})
+    }
+    const stalled = join(root, "hung-mount")
+    const results = await Promise.all(Array.from({ length: 5 }, () => existsWithin(stalled, 20, hang)))
+    expect(results).toEqual([false, false, false, false, false])
+    expect(probes).toBe(1)
+    expect(await existsWithin(stalled, 20, hang)).toBe(false)
+    expect(probes).toBe(1)
+    const clock = Date.now
+    try {
+      Date.now = () => clock() + 31_000
+      expect(await existsWithin(stalled, 10, hang)).toBe(false)
+      expect(probes).toBe(1)
+    } finally {
+      Date.now = clock
+      resetExistsWithin()
+    }
+  })
+
+  test("existsWithinAnswersFalseForAWindowsUncPathWithoutProbing", async () => {
+    let probes = 0
+    expect(await existsWithin("\\\\nas\\share\\x", 20, async () => { probes += 1 }, true)).toBe(false)
+    expect(probes).toBe(0)
+  })
+
+  test("existsWithinTreatsAStallAsMissing", async () => {
+    expect(await existsWithin(join(root, "inner", "ok.txt"))).toBe(true)
+    expect(await existsWithin(join(root, "nope"))).toBe(false)
+    const started = Date.now()
+    expect(await existsWithin(root, 20, () => new Promise(() => {}))).toBe(false)
+    expect(Date.now() - started).toBeLessThan(500)
+  })
+
   test("in-root symlinks and not-yet-created paths are allowed and keep the requested spelling", () => {
     expect(resolveSafe("inner-link/ok.txt", root)).toBe(join(root, "inner-link", "ok.txt"))
     expect(resolveSafe("inner/new/file.txt", root)).toBe(join(root, "inner", "new", "file.txt"))
@@ -429,7 +573,7 @@ describe("workspace confinement", () => {
 })
 
 describe("hidden (dot) paths", () => {
-  const hidden = { code: "forbidden", message: "隐藏文件（以 . 开头）不对手机开放" }
+  const hidden = { code: "forbidden", message: "暂不支持访问隐藏文件（以 . 开头）" }
   let root = ""
 
   beforeAll(() => {
@@ -446,6 +590,20 @@ describe("hidden (dot) paths", () => {
   })
 
   afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+  test("resolveSafeAsyncAgreesWithResolveSafe on hidden paths", async () => {
+    for (const path of [".ssh/id_ed25519", "proj/.env", "proj/.git/config", "proj/.git", ".ssh", "keys", "keys/id_ed25519", "proj/env.md", "proj/src/env.ts"]) {
+      const sync = (() => {
+        try {
+          return resolveSafe(path, root)
+        } catch (error) {
+          return `throws ${(error as Error).message}`
+        }
+      })()
+      const async = await resolveSafeAsync(path, root).catch((error: Error) => `throws ${error.message}`)
+      expect(async).toBe(sync)
+    }
+  })
 
   test("resolveSafe refuses any segment starting with a dot, spelled or behind a symlink", () => {
     for (const path of [".ssh/id_ed25519", "proj/.env", "proj/.git/config", "proj/.git", ".ssh", "keys", "keys/id_ed25519"]) {
@@ -585,6 +743,20 @@ describe("Rudder's own data", () => {
     expect((await readWorkspaceFile("proj/ok.txt", 100, root)).text).toBe("fine")
   })
 
+  test("resolveSafeAsyncAgreesWithResolveSafe on Rudder's own data", async () => {
+    for (const path of ["proj/../Library/Application Support/RudderTest", "Library/Application Support/RudderTest/relay-identity.key", "proj/shortcut", "proj/shortcut/rudder.sqlite", "proj/ok.txt"]) {
+      const sync = (() => {
+        try {
+          return resolveSafe(path, root)
+        } catch (error) {
+          return `throws ${(error as Error).message}`
+        }
+      })()
+      const async = await resolveSafeAsync(path, root).catch((error: Error) => `throws ${error.message}`)
+      expect(async).toBe(sync)
+    }
+  })
+
   test("the session-folder guard used by file.* refuses it too", async () => {
     await expect(resolveInside(root, "proj/shortcut/relay-identity.key")).rejects.toMatchObject({ code: "forbidden" })
     await expect(resolveInside(root, join(home, "rudder.sqlite"))).rejects.toMatchObject({ code: "forbidden" })
@@ -610,5 +782,74 @@ describe("Rudder's own data", () => {
     )
     expect(isProtectedPath(join(home, "x"))).toBe(true)
     expect(isProtectedPath(`${home}-other`)).toBe(false)
+  })
+
+  test("FILTER_FREE_SUBCOMMANDS skips redundant git config spawns for ls-tree, pack-objects, and worktree", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-git-ops-")))
+    try {
+      run(dir, "init", "-q")
+      const spawned: string[][] = []
+      const origSpawn = Bun.spawn.bind(Bun)
+      const spy = spyOn(Bun, "spawn").mockImplementation(((cmd: unknown, options: unknown) => {
+        if (Array.isArray(cmd)) spawned.push(cmd.map(String))
+        return origSpawn(cmd as string[], options as never)
+      }) as typeof Bun.spawn)
+      try {
+        await gitOperation(async () => {
+          await hardenedGit(["-C", dir, "rev-parse", "--git-dir"])
+          await hardenedGit(["-C", dir, "ls-tree", "HEAD"])
+          await hardenedGit(["-C", dir, "pack-objects", "--stdout"])
+          await hardenedGit(["-C", dir, "worktree", "list"])
+        })
+      } finally {
+        spy.mockRestore()
+      }
+      const configReads = spawned.filter((argv) => argv[0] === "git" && argv.includes("config") && argv.includes("--show-scope"))
+      expect(configReads).toHaveLength(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("worktree add is not treated as filter-free and reads fresh filter config", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-git-wt-add-")))
+    try {
+      run(dir, "init", "-q")
+      const spawned: string[][] = []
+      const origSpawn = Bun.spawn.bind(Bun)
+      const spy = spyOn(Bun, "spawn").mockImplementation(((cmd: unknown, options: unknown) => {
+        if (Array.isArray(cmd)) spawned.push(cmd.map(String))
+        return origSpawn(cmd as string[], options as never)
+      }) as typeof Bun.spawn)
+      try {
+        await gitOperation(async () => {
+          await hardenedGit(["-C", dir, "rev-parse", "--git-dir"])
+          await hardenedGit(["-C", dir, "worktree", "add", "-b", "feat/x", "--", join(dir, "wt")])
+        })
+      } finally {
+        spy.mockRestore()
+      }
+      const configReads = spawned.filter((argv) => argv[0] === "git" && argv.includes("config") && argv.includes("--show-scope"))
+      expect(configReads).toHaveLength(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("gitDiff refuses untracked FIFO instead of blocking", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-git-fifo-")))
+    try {
+      run(dir, "init", "-q", "-b", "main")
+      run(dir, "config", "user.email", "t@example.com")
+      run(dir, "config", "user.name", "t")
+      writeFileSync(join(dir, "a.txt"), "hello\n")
+      run(dir, "add", "a.txt")
+      run(dir, "commit", "-q", "-m", "init")
+      const fifo = join(dir, "pipe")
+      expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0)
+      await expect(gitDiff(".", "pipe", dir)).rejects.toMatchObject({ code: "invalid" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

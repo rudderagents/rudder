@@ -2,18 +2,22 @@
 // counterpart of the macOS LaunchAgent (launchd.ts). See the Windows notes.
 //
 // The task runs `conhost.exe --headless cmd.exe /d /s /c ""<RUDDER_HOME>\rudder-task.cmd""`: no console window, and the
-// launcher script carries what Task Scheduler cannot (RUDDER_* variables, log files, restart after a crash with a 10 s
-// pause, a clean exit stays down, like KeepAlive SuccessfulExit=false). The task is registered from XML because the
+// launcher script carries what Task Scheduler cannot (RUDDER_* variables, log files, restart after any exit with a
+// 10 s pause, like launchd's KeepAlive). The task is registered from XML because the
 // /SC ONLOGON flags leave Windows' defaults in place: a 72-hour run limit and "stop when on battery".
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { type posix, win32 } from "node:path"
 import { homedir } from "node:os"
 import { DAEMON_HOST, DAEMON_PORT, DEFAULT_DATA_DIR, TLS_ENABLED } from "../config"
-import { currentProgram, type Program, probeHealth, type ServiceCommand } from "../launchd"
+import { currentProgram, type Program, probeHealth, serviceLogTail, type ServiceCommand } from "../launchd"
 import type { Env } from "./index"
+import { isPurgeableDataDirectory, purgeDataDirectory } from "../data-purge"
 import { describeFailure, powershellArgv, runSync, type SyncRunner } from "./run"
 import { readChannelFile, TOKEN_FILE } from "./token-channel"
 import { AclError, currentUserSid, restrictToUser } from "./win32-acl"
+import { checkReachability, reachabilityLines } from "./win32-firewall"
+import { terminalLocale } from "../qr"
+import { EPHEMERAL_LAUNCHER_ENV, type LauncherEnv, launcherEnv } from "../update/launcher-env"
 
 export const DEFAULT_TASK_NAME = "Rudder"
 const TASK_ENV = "RUDDER_TASK_NAME"
@@ -29,6 +33,8 @@ export type TaskContext = {
   userSid: string
   home: string
   program: Program
+  /** Set when this process was started by the Rust launcher: the task then runs a copy of it from RUDDER_HOME\bin. */
+  launcher?: LauncherEnv | null
   env: Env
   daemon: { host: string; port: number; tls: boolean }
   defaultDataDir: string
@@ -51,6 +57,7 @@ export function taskPaths(dataDir: string, path: typeof posix = win32) {
   return {
     launcher: path.join(dataDir, LAUNCHER_FILE),
     xml: path.join(dataDir, "rudder-task.xml"),
+    launcherCopy: path.join(dataDir, "bin", "rudder-launcher.exe"),
     logDir,
     stdout: path.join(logDir, "rudder.out.log"),
     stderr: path.join(logDir, "rudder.err.log"),
@@ -90,8 +97,7 @@ export function renderLauncher(spec: LauncherSpec): string {
     ...env,
     ":run",
     `${command} 1>>${quoted("the log path", spec.stdout)} 2>>${quoted("the log path", spec.stderr)}`,
-    // A clean exit (Ctrl+C, `rudder uninstall`) stays down; a crash comes back after 10 s.
-    "if %errorlevel% equ 0 exit /b 0",
+    // Any exit comes back after 10 s; `rudder uninstall` ends the task, and this loop with it, first (`stopTask`).
     "ping -n 11 127.0.0.1 >nul",
     "goto run",
     "",
@@ -133,7 +139,7 @@ export function renderTaskXml(spec: TaskSpec): string {
     `<?xml version="1.0" encoding="UTF-16"?>`,
     `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
     `  <RegistrationInfo>`,
-    `    <Description>Rudder: lets your iPhone drive the coding agents on this computer. Remove with rudder uninstall.</Description>`,
+    `    <Description>Rudder: lets your phone or Mac drive the coding agents on this computer. Remove with rudder uninstall.</Description>`,
     `    <URI>\\${xmlText(spec.taskName)}</URI>`,
     `  </RegistrationInfo>`,
     `  <Triggers>`,
@@ -278,7 +284,7 @@ async function stopTask(ctx: TaskContext, dataDir: string): Promise<void> {
 function rudderEnvironment(env: Env): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env)
-      .filter((entry): entry is [string, string] => entry[0].startsWith("RUDDER_") && entry[0] !== TASK_ENV && entry[1] !== undefined)
+      .filter((entry): entry is [string, string] => entry[0].startsWith("RUDDER_") && entry[0] !== TASK_ENV && !EPHEMERAL_LAUNCHER_ENV.has(entry[0]) && entry[1] !== undefined)
       .sort(([a], [b]) => a.localeCompare(b)),
   )
 }
@@ -300,14 +306,26 @@ function requireFixedPort(port: number, shown: string | undefined) {
 
 export async function installTask(ctx: TaskContext): Promise<void> {
   requireFixedPort(ctx.daemon.port, ctx.env.RUDDER_PORT)
-  const file = ctx.program.kind === "binary" ? ctx.program.path : ctx.program.main
+  const file = ctx.launcher ? ctx.launcher.launcher : ctx.program.kind === "binary" ? ctx.program.path : ctx.program.main
   if (!existsSync(file)) throw new TaskError(`${file} is not on disk; run install from the rudder you want to keep running`)
   const existing = queryTask(ctx)
-  const previous = installedLauncher(ctx, existing)?.parsed.environment ?? {}
+  const installed = installedLauncher(ctx, existing)
+  const previous = installed?.parsed.environment ?? {}
+  let previousXml: string | undefined
+  if (existing) {
+    const argv = powershellArgv("$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; Export-ScheduledTask -TaskName $env:RUDDER_TASK_NAME")
+    const exported = ctx.run(argv, { env: { ...ctx.env, RUDDER_TASK_NAME: ctx.taskName } })
+    if (exported.exitCode !== 0 || !exported.stdout.trimStart().startsWith("<?xml")) {
+      throw new TaskError(`could not save the previous scheduled task: ${describeFailure(argv, exported)}`)
+    }
+    previousXml = exported.stdout.trimStart()
+  }
   const given = rudderEnvironment(ctx.env)
   const kept = Object.keys(previous).filter((key) => !(key in given))
   if (kept.length > 0) ctx.log(`keeping ${kept.join(", ")} from the previous install (set them to change; uninstall first to drop them)`)
-  const environment = { ...previous, ...given }
+  const environment: Record<string, string> = { ...previous, ...given }
+  // Verbatim, never realpath'd: a Scoop `current` junction must survive `scoop update`.
+  if (ctx.launcher?.seed) environment.RUDDER_LAUNCHER_SEED = ctx.launcher.seed
   const dataDir = environment.RUDDER_HOME ?? ctx.defaultDataDir
   const daemon = {
     host: environment.RUDDER_HOST ?? ctx.daemon.host,
@@ -316,32 +334,51 @@ export async function installTask(ctx: TaskContext): Promise<void> {
   }
   requireFixedPort(daemon.port, environment.RUDDER_PORT)
   const paths = taskPaths(dataDir, ctx.path)
-  const programArguments = ctx.program.kind === "binary" ? [ctx.program.path] : [ctx.program.bun, ctx.program.main]
+  const programArguments = ctx.launcher ? [paths.launcherCopy] : ctx.program.kind === "binary" ? [ctx.program.path] : [ctx.program.bun, ctx.program.main]
   const launcher = renderLauncher({ programArguments, environment, stdout: paths.stdout, stderr: paths.stderr })
   const xml = renderTaskXml({ taskName: ctx.taskName, userSid: ctx.userSid, launcher: paths.launcher, workingDirectory: ctx.home })
 
-  const stopCtx = { ...ctx, daemon }
-  if (existing) {
-    ctx.log(`the ${ctx.taskName} task is ${existing.state.toLowerCase()}; stopping it to reinstall`)
-    await stopTask(stopCtx, dataDir)
+  const previousDir = previous.RUDDER_HOME ?? ctx.defaultDataDir
+  const previousDaemon = {
+    host: previous.RUDDER_HOST ?? ctx.daemon.host,
+    port: previous.RUDDER_PORT === undefined ? ctx.daemon.port : Number(previous.RUDDER_PORT),
+    tls: previous.RUDDER_TLS === undefined ? ctx.daemon.tls : previous.RUDDER_TLS !== "0",
   }
   const url = `${origin(daemon)}/health`
-  if (await ctx.probe(url)) {
-    throw new TaskError(`${origin(daemon)} already answers: another rudder (one in a terminal?) holds port ${daemon.port}. Stop it and run install again`)
-  }
-
-  mkdirSync(paths.logDir, { recursive: true })
-  ctx.protect(dataDir)
-  // icacls runs without /T: a logs folder left from before keeps explicit ACEs that inheritance does not replace,
-  // and so does each log already in it.
-  ctx.protect(paths.logDir)
-  for (const entry of readdirSync(paths.logDir, { withFileTypes: true })) {
-    if (entry.isFile()) ctx.protectFile(ctx.path.join(paths.logDir, entry.name))
-  }
-  writeFileSync(`${paths.launcher}.tmp`, launcher)
-  renameSync(`${paths.launcher}.tmp`, paths.launcher)
-  writeFileSync(paths.xml, utf16le(xml))
+  const savedLauncher = existsSync(paths.launcher) ? readFileSync(paths.launcher) : undefined
+  let launcherReplaced = false
+  let registering = false
   try {
+    if (existing) {
+      ctx.log(`the ${ctx.taskName} task is ${existing.state.toLowerCase()}; stopping it to reinstall`)
+      await stopTask({ ...ctx, daemon: previousDaemon }, previousDir)
+    }
+    if (await ctx.probe(url)) {
+      throw new TaskError(`${origin(daemon)} already answers: another rudder (one in a terminal?) holds port ${daemon.port}. Stop it and run install again`)
+    }
+
+    mkdirSync(paths.logDir, { recursive: true })
+    ctx.protect(dataDir)
+    // icacls runs without /T: old explicit ACEs are not replaced by inheritance.
+    ctx.protect(paths.logDir)
+    for (const entry of readdirSync(paths.logDir, { withFileTypes: true })) {
+      if (entry.isFile()) ctx.protectFile(ctx.path.join(paths.logDir, entry.name))
+    }
+    if (ctx.launcher) {
+      // The task runs the copy, so a package manager can replace or remove the packaged launcher while rudder runs.
+      const binDir = ctx.path.dirname(paths.launcherCopy)
+      mkdirSync(binDir, { recursive: true })
+      ctx.protect(binDir)
+      copyFileSync(ctx.launcher.launcher, `${paths.launcherCopy}.tmp`)
+      renameSync(`${paths.launcherCopy}.tmp`, paths.launcherCopy)
+      ctx.protectFile(paths.launcherCopy)
+    }
+    writeFileSync(`${paths.launcher}.tmp`, launcher)
+    renameSync(`${paths.launcher}.tmp`, paths.launcher)
+    ctx.protectFile(paths.launcher)
+    launcherReplaced = true
+    writeFileSync(paths.xml, utf16le(xml))
+    registering = true
     check(ctx, ["schtasks.exe", "/Create", "/TN", ctx.taskName, "/XML", paths.xml, "/F"])
     check(ctx, ["schtasks.exe", "/Run", "/TN", ctx.taskName])
     if (!(await waitFor(ctx, START_TIMEOUT_MS, () => ctx.probe(url)))) {
@@ -352,40 +389,57 @@ export async function installTask(ctx: TaskContext): Promise<void> {
       )
     }
   } catch (error) {
-    ctx.run(["schtasks.exe", "/End", "/TN", ctx.taskName])
-    ctx.run(["schtasks.exe", "/Delete", "/TN", ctx.taskName, "/F"])
-    rmSync(paths.launcher, { force: true })
-    const tail = existsSync(paths.stderr) ? readFileSync(paths.stderr, "utf8").trimEnd().split(/\r?\n/).slice(-15).join("\n") : ""
-    throw new TaskError(
-      `${error instanceof Error ? error.message : String(error)}; rolled back, nothing is installed${tail ? `\nlast lines of ${paths.stderr}:\n${tail}` : ""}`,
-    )
+    let restored = ""
+    try {
+      if (registering) ctx.run(["schtasks.exe", "/End", "/TN", ctx.taskName])
+      if (launcherReplaced) {
+        if (savedLauncher) writeFileSync(paths.launcher, savedLauncher)
+        else rmSync(paths.launcher, { force: true })
+      }
+      if (previousXml) {
+        if (registering) {
+          writeFileSync(paths.xml, utf16le(previousXml))
+          check(ctx, ["schtasks.exe", "/Create", "/TN", ctx.taskName, "/XML", paths.xml, "/F"])
+        }
+        if (existing?.state.toLowerCase() === "running") {
+          check(ctx, ["schtasks.exe", "/Run", "/TN", ctx.taskName])
+          const previousUrl = `${origin(previousDaemon)}/health`
+          restored = await waitFor(ctx, START_TIMEOUT_MS, () => ctx.probe(previousUrl))
+            ? "; restored the previous task and verified its health"
+            : "; restored the previous task definition; health probe did not pass"
+        } else {
+          restored = "; restored the previous task definition"
+        }
+      } else if (registering) {
+        ctx.run(["schtasks.exe", "/Delete", "/TN", ctx.taskName, "/F"])
+        restored = "; rolled back, nothing is installed"
+      }
+    } catch (rollbackError) {
+      restored = `; rollback could not restore the previous task: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`
+    }
+    throw new TaskError(`${error instanceof Error ? error.message : String(error)}${restored}${serviceLogTail(paths.stderr)}`)
   } finally {
-    rmSync(paths.xml, { force: true })
+    if (launcherReplaced || registering) rmSync(paths.xml, { force: true })
+    rmSync(`${paths.launcher}.tmp`, { force: true })
   }
-  ctx.log(`installed the ${ctx.taskName} task: starts at logon (no window), restarts 10 s after a crash (a clean exit stays down)`)
+  ctx.log(`installed the ${ctx.taskName} task: starts at logon (no window), restarts whenever it stops`)
   ctx.log(`  serving   ${origin(daemon)}`)
   ctx.log(`  program   ${programArguments.join(" ")}`)
   ctx.log(`  launcher  ${paths.launcher}`)
   ctx.log(`  env       ${Object.keys(environment).join(", ") || "-"}`)
+  if (installed?.parsed.programArguments[0] === paths.launcherCopy) ctx.log(`  launcher  ${paths.launcherCopy}`)
   ctx.log(`  logs      ${paths.stdout}`)
   ctx.log(`            ${paths.stderr}`)
   ctx.log("pair a phone: rudder pair (the log hides the token; this prints a fresh QR code)")
-}
-
-function checkPurgeable(dir: string, ctx: TaskContext): void {
-  if (!existsSync(dir)) return
-  const resolved = ctx.path.resolve(dir).toLowerCase()
-  const ours = ["rudder.sqlite", "rudderd-cert.pem", "rudderd-key.pem"].some((file) => existsSync(ctx.path.join(dir, file)))
-  if (resolved === ctx.path.resolve(ctx.home).toLowerCase() || ctx.path.dirname(resolved) === resolved || !ours) {
-    throw new TaskError(`refusing to delete ${dir}: it is not a Rudder data dir (no rudder.sqlite or TLS key); nothing was changed`)
-  }
 }
 
 export async function uninstallTask(ctx: TaskContext, purge: boolean): Promise<void> {
   const state = queryTask(ctx)
   const installed = installedLauncher(ctx, state)
   const dataDir = installed?.parsed.environment.RUDDER_HOME ?? ctx.env.RUDDER_HOME ?? ctx.defaultDataDir
-  if (purge) checkPurgeable(dataDir, ctx)
+  if (purge && !isPurgeableDataDirectory(dataDir, ctx.home, ctx.path)) {
+    throw new TaskError(`refusing to delete ${dataDir}: it is not a Rudder data dir (no rudder.sqlite or TLS key); nothing was changed`)
+  }
   if (state) {
     const env = installed?.parsed.environment ?? {}
     const daemon = {
@@ -400,17 +454,14 @@ export async function uninstallTask(ctx: TaskContext, purge: boolean): Promise<v
     ctx.log(`the ${ctx.taskName} task is not installed`)
   }
   if (installed) rmSync(installed.path, { force: true })
-  const paths = taskPaths(dataDir, ctx.path)
   if (!purge) {
-    ctx.log("paired phones stay paired for a later reinstall; `rudder devices revoke <name>` removes one first")
+    ctx.log("paired devices stay paired for a later reinstall; `rudder devices revoke <name>` removes one first")
     ctx.log(`kept ${dataDir} (database, TLS key, logs); uninstall --purge deletes it`)
     return
   }
   if (existsSync(dataDir)) {
-    ctx.log(`deleting ${dataDir}: database, TLS key, pairing and logs; paired phones must pair again`)
-    rmSync(dataDir, { recursive: true, force: true })
-  } else if (existsSync(paths.logDir) && readdirSync(paths.logDir).length === 0) {
-    rmdirSync(paths.logDir)
+    ctx.log(`deleting ${dataDir}: database, TLS key, pairing and logs; paired devices must pair again`)
+    purgeDataDirectory(dataDir, ctx.defaultDataDir, ctx.path)
   }
 }
 
@@ -435,6 +486,10 @@ export async function taskStatus(ctx: TaskContext): Promise<number> {
     ctx.log(`  result    ${describeResult(state.lastResult)}`)
     ctx.log(`  serving   ${origin(daemon)}${answers ? "" : " (not answering)"}`)
     ctx.log(`  action    ${state.execute} ${state.arguments}`)
+  }
+  if (running) {
+    const exe = installed?.parsed.programArguments[0] ?? (ctx.program.kind === "binary" ? ctx.program.path : process.execPath)
+    for (const line of reachabilityLines(checkReachability(exe, ctx.run), terminalLocale(ctx.env))) ctx.log(`  ${line}`)
   }
   if (installed) {
     ctx.log(`  program   ${installed.parsed.programArguments.join(" ") || "-"}`)
@@ -467,6 +522,7 @@ export function defaultTaskContext(): TaskContext {
     userSid: currentUserSid(run),
     home: homedir(),
     program: currentProgram(),
+    launcher: launcherEnv(),
     env: process.env,
     daemon: { host: DAEMON_HOST, port: DAEMON_PORT, tls: TLS_ENABLED },
     defaultDataDir: DEFAULT_DATA_DIR,

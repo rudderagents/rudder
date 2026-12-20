@@ -64,15 +64,24 @@ export function identityFrom(privateKey: KeyObject): RelayIdentity {
   const spki = createPublicKey(privateKey).export({ format: "der", type: "spki" })
   const publicKey = Buffer.from(spki.subarray(spki.byteLength - 32))
   const slotId = slotIdFor(publicKey)
+  const lastTimeByHost = new Map<string, number>()
   return {
     slotId,
     publicKey,
-    sign(host, nowSeconds = Math.floor(Date.now() / 1000)) {
-      const signature = sign(null, signedMessage(slotId, nowSeconds), privateKey)
-      const signatureV2 = sign(null, signedMessageV2(host, slotId, nowSeconds), privateKey)
+    sign(host, nowSeconds) {
+      let time = nowSeconds
+      if (time === undefined) {
+        const key = host.toLowerCase()
+        const wall = Math.floor(Date.now() / 1000)
+        const prev = lastTimeByHost.get(key)
+        time = prev !== undefined && prev >= wall && prev - wall < 55 ? prev + 1 : wall
+        lastTimeByHost.set(key, time)
+      }
+      const signature = sign(null, signedMessage(slotId, time), privateKey)
+      const signatureV2 = sign(null, signedMessageV2(host, slotId, time), privateKey)
       return {
         "x-rudder-key": publicKey.toString("base64url"),
-        "x-rudder-time": String(nowSeconds),
+        "x-rudder-time": String(time),
         "x-rudder-signature": signature.toString("base64url"),
         "x-rudder-signature-2": signatureV2.toString("base64url"),
       }
@@ -88,13 +97,17 @@ export function identityFrom(privateKey: KeyObject): RelayIdentity {
 /** Reads `RUDDER_HOME/relay-key.pem`, creating it (0600) on first use. The slot id follows the key for good. */
 export function loadRelayIdentity(dataDir: string): RelayIdentity {
   const path = join(dataDir, KEY_FILE)
+  // hotpath-lint: allow(no-sync-fs-hotpath) one-time startup/enable check of RUDDER_HOME/relay-key.pem
   if (existsSync(path)) {
+    // hotpath-lint: allow(no-sync-fs-hotpath) one-time startup/enable load of RUDDER_HOME/relay-key.pem
     const key = createPrivateKey(readFileSync(path, "utf8"))
     if (key.asymmetricKeyType !== "ed25519") throw new Error(`${path} is not an Ed25519 key (${key.asymmetricKeyType})`)
+    // hotpath-lint: allow(no-sync-fs-hotpath) one-time startup/enable permission fix on RUDDER_HOME/relay-key.pem
     chmodSync(path, 0o600)
     return identityFrom(key)
   }
   const { privateKey } = generateKeyPairSync("ed25519")
+  // hotpath-lint: allow(no-sync-fs-hotpath) one-time initial creation of RUDDER_HOME/relay-key.pem
   writeFileSync(path, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
   return identityFrom(privateKey)
 }

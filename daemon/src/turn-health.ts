@@ -1,24 +1,26 @@
+import type { TurnActivity } from "./turn-activity"
 import type { TurnExecutionIdentity } from "./turn-termination"
-export type TurnGuardTimings = { checkMs: number; afterSpeechMs: number; silentMs: number }
 export type TurnHealthSnapshot = {
   identity: TurnExecutionIdentity
-  lastEventAt: number
-  lastProgressAt: number
   lastCheckAt: number
-  retryUntil: number
   waiting: boolean
   openTools: number
   openBackground: number
   pendingFinalization: boolean
   terminalStatus?: "completed" | "interrupted" | "failed"
+  failedTerminalAt?: number
   transport: "open" | "closed" | "unknown"
   // The agent's own words for the closed transport (its exit line), for the failed turn's reason.
   closeDetail?: string
 }
-export function decideTurnHealth(s: TurnHealthSnapshot, now: number, t: TurnGuardTimings): "continue" | "inspect" | "finish_terminal" | "fail_transport" {
+export type TurnHealth = TurnHealthSnapshot & {
+  activity: TurnActivity
+  worked?: boolean
+  resendOnLimit?: boolean
+  confirmedResult?: boolean
+}
+/** Only evidence ends a turn. Silence never does: it is judged apart, in turn-activity.ts, and only shown. */
+export function decideTurnHealth(s: TurnHealthSnapshot): "continue" | "finish_terminal" | "fail_transport" {
   if (s.terminalStatus) return s.pendingFinalization ? "continue" : "finish_terminal"
-  if (s.transport === "closed") return "fail_transport"
-  if (s.waiting || s.openTools > 0 || s.openBackground > 0 || s.pendingFinalization || now <= s.retryUntil) return "continue"
-  if (now - s.lastCheckAt > t.checkMs * 2) return "inspect"
-  return Math.max(0, now - Math.max(s.lastEventAt, s.lastProgressAt, s.retryUntil)) > t.silentMs ? "inspect" : "continue"
+  return s.transport === "closed" ? "fail_transport" : "continue"
 }

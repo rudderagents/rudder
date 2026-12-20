@@ -1,13 +1,15 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { unavailableCode } from "./agent-error"
 import { CLAUDE_SIGNED_OUT, claudeSignedOut, claudeUsage, createClaudeAdapter, STALE_RESUME_NOTICE, type ClaudeAdapterOptions } from "./claude"
 import { BUILTIN_AGENTS, commandAvailability } from "./index"
+import { NOOP_UPSTREAM_INTERACTION_PROVIDER, routeUpstreamInteraction, type UpstreamInteractionProvider } from "./upstream-interaction"
+import { ProcessLifecycleLog } from "./process-supervisor"
 import { PIZZA } from "../../scripts/record/mcp-elicit-server"
 import { obj } from "./json"
-import type { AdapterContext, AgentAdapter, AgentEvent, PermissionRequest, QuestionAnswers, QuestionRequest } from "./types"
+import { BackgroundListSkipped, type AdapterContext, type AgentAdapter, type AgentEvent, type PermissionRequest, type QuestionAnswers, type QuestionRequest } from "./types"
 
 const FIXTURES = join(import.meta.dir, "fixtures", "claude")
 const FAKE = join(FIXTURES, "fake-claude.ts")
@@ -149,8 +151,9 @@ describe("Claude adapter launch", () => {
     expect((adapter.processes?.() ?? []).flatMap((entry) => entry.sessionIds).sort()).toEqual(["s4", "s5"])
   })
 
-  // perf-1112 round two (R6): a process that ran a turn idled 10 min with no cap, one per chat touched.
-  test("at most three idle processes are kept, used or warm; the least recently used is stopped", async () => {
+  // perf-1112 round two (R6) + warm isolation: browsing unopened chats never evicts a used session; only real turns
+  // rotate the used idle pool past idleLimit.
+  test("at most three idle processes are kept, warm never evicts used, and real turns rotate the oldest used", async () => {
     const { adapter, spawns } = harness(["turn-ok"])
     for (let i = 1; i <= 5; i++) {
       const { error } = await run(adapter, "Reply with exactly: ok", { sessionId: `s${i}` })
@@ -159,11 +162,30 @@ describe("Claude adapter launch", () => {
     expect(spawns).toHaveLength(5)
     await waitUntil(() => (adapter.processes?.() ?? []).length <= 3)
     expect((adapter.processes?.() ?? []).flatMap((entry) => entry.sessionIds).sort()).toEqual(["s3", "s4", "s5"])
-    // Opening a chat again makes it the youngest; a new warm one then stops the oldest other.
+    // Reopening s3 moves it to the youngest slot; warming s6 when all 3 slots hold used sessions does not evict s4.
     adapter.warm?.({ sessionId: "s3", cwd: tmpdir(), permissionMode: "ask" })
     adapter.warm?.({ sessionId: "s6", cwd: tmpdir(), permissionMode: "ask" })
+    expect(spawns).toHaveLength(5)
+    expect((adapter.processes?.() ?? []).flatMap((entry) => entry.sessionIds).sort()).toEqual(["s3", "s4", "s5"])
+    // Running an actual turn on s6 evicts the oldest used session (s4), keeping s3 and s5.
+    const { error } = await run(adapter, "Reply with exactly: ok", { sessionId: "s6" })
+    expect(error).toBeUndefined()
     await waitUntil(() => (adapter.processes?.() ?? []).length <= 3)
     expect((adapter.processes?.() ?? []).flatMap((entry) => entry.sessionIds).sort()).toEqual(["s3", "s5", "s6"])
+  })
+
+  test("browsing unopened chats only evicts older warm processes and never evicts used sessions", async () => {
+    const { adapter, spawns } = harness(["turn-ok"], { idleLimit: 3, warmLimit: 2 })
+    for (const id of ["s1", "s2"]) {
+      const { error } = await run(adapter, "Reply with exactly: ok", { sessionId: id })
+      expect(error).toBeUndefined()
+    }
+    for (const id of ["w1", "w2", "w3"]) {
+      adapter.warm?.({ sessionId: id, cwd: tmpdir(), permissionMode: "ask" })
+    }
+    expect(spawns).toHaveLength(5)
+    await waitUntil(() => (adapter.processes?.() ?? []).length <= 3)
+    expect((adapter.processes?.() ?? []).flatMap((entry) => entry.sessionIds).sort()).toEqual(["s1", "s2", "w3"])
   })
 
   test("a running turn does not count against the idle cap", async () => {
@@ -252,10 +274,86 @@ describe("Claude adapter launch", () => {
     ])
   })
 
+  test("main-turn rate limits emit once before the result and preserve either background completion order", async () => {
+    const { adapter } = harness(["../claude-main-turn-limit"])
+    const isLimit = (event: AgentEvent) => event.type === "usage_limit_observed"
+    for (const order of ["background-first", "result-first"]) {
+      const { events, error } = await run(adapter, order)
+      expect(events.filter(isLimit)).toEqual([
+        ...(order === "background-first" ? [{ type: "usage_limit_observed" as const }] : []),
+        { type: "usage_limit_observed", resetsAt: 1796293800_000 },
+        ...(order === "result-first" ? [{ type: "usage_limit_observed" as const, resetsAt: 1796293900_000 }] : []),
+      ])
+      const observed = events.findIndex(isLimit)
+      const backgroundDone = events.findIndex((event) => event.type === "background" && event.open === 0)
+      expect(backgroundDone).toBeGreaterThan(observed)
+      const paused = events.findIndex((event) => event.type === "background" && event.open > 0 && event.paused)
+      if (order === "result-first") {
+        expect(paused).toBeGreaterThan(observed)
+        expect(paused).toBeLessThan(backgroundDone)
+      } else {
+        expect(paused).toBe(-1)
+      }
+      expect(events.findIndex((event) => event.type === "replyDisposition")).toBeGreaterThan(backgroundDone)
+      expect(error).toMatchObject({ info: { code: "usage_limit", resetsAt: order === "result-first" ? 1796293900_000 : 1796293800_000 } })
+      expect(finalTexts(events)).toEqual([])
+    }
+
+    const { events, error } = await run(adapter, "negative controls")
+    expect(error).toBeUndefined()
+    expect(events.filter(isLimit)).toHaveLength(0)
+    expect(finalTexts(events)).toEqual(["You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"])
+    expect(of(events, "retry")).toHaveLength(1)
+
+    const recovered = await run(adapter, "unknown reset with a successful result")
+    expect(recovered.events.filter(isLimit)).toEqual([{ type: "usage_limit_observed" }])
+    expect(recovered.error).toBeUndefined()
+    expect(finalTexts(recovered.events)).toEqual(["Continuing here."])
+    expect(of(recovered.events, "lifecycle").at(-1)).toMatchObject({ terminalStatus: "completed", confirmedResult: true })
+
+    const late = await run(adapter, "idle before the only successful result")
+    expect(late.error).toBeUndefined()
+    expect(of(late.events, "lifecycle").at(-1)).toMatchObject({ terminalStatus: "completed", confirmedResult: true })
+    const busy = await run(adapter, "running again before the delayed result")
+    expect(busy.error).toBeUndefined()
+    expect(finalTexts(busy.events)).toContain("Still working.")
+    const held = await run(adapter, "background task between idle and delayed result")
+    expect(held.error).toBeUndefined()
+    expect(of(held.events, "background").at(-1)).toMatchObject({ open: 0 })
+    expect(of(held.events, "lifecycle").at(-1)).toMatchObject({ terminalStatus: "completed", confirmedResult: true })
+
+    const owner = { sessionId: "s1", turnId: "legacy", generation: 0, agentId: "claude" }
+    const offers: unknown[] = []
+    adapter.setContinuationSink!((offer) => offers.push(offer) > 0)
+    const legacy = await run(adapter, "legacy result-only limit", { executionIdentity: owner })
+    expect(legacy.events.filter(isLimit)).toHaveLength(0)
+    expect(legacy.error).toMatchObject({ info: { code: "usage_limit", resetsAt: 1796293800_000 } })
+
+    await waitUntil(() => offers.length === 1)
+    const next = await run(adapter, "new user turn", { executionIdentity: { ...owner, turnId: "new" } })
+    expect(next.events.filter(isLimit)).toHaveLength(0)
+    expect(next.error).toBeUndefined()
+    expect(finalTexts(next.events)).toEqual(["You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)", "New turn reply."])
+
+    const noResult = await run(adapter, "stop before Claude sends a result", {}, {
+      onEvent: (event, controller) => {
+        if (event.type === "background" && event.open > 0) controller.abort()
+      },
+    })
+    expect(noResult.events.filter(isLimit)).toEqual([{ type: "usage_limit_observed" }, { type: "usage_limit_observed", resetsAt: 1796293800_000 }])
+    const limit = noResult.events.findIndex(isLimit)
+    const background = noResult.events.findIndex((event) => event.type === "background" && event.open > 0)
+    expect(limit).toBeGreaterThanOrEqual(0)
+    expect(background).toBeGreaterThan(limit)
+    expect(noResult.error).toBeUndefined()
+    expect(of(noResult.events, "lifecycle").at(-1)).toMatchObject({ terminalStatus: "interrupted", confirmedResult: false })
+  })
+
   test("api_retry frames become retry events; a 429 result is a usage limit with the gateway's reset", async () => {
     const { adapter } = harness(["api-retry-429"])
     const before = Date.now()
     const { events, error } = await run(adapter, "hi")
+    expect(events.filter((event) => event.type === "usage_limit_observed")).toHaveLength(0)
     expect(of(events, "retry")).toEqual([
       { type: "retry", attempt: 1, maxAttempts: 10, delayMs: 1200, reason: "rate_limit" },
       { type: "retry", attempt: 2, maxAttempts: 10, delayMs: 2400, reason: "rate_limit" },
@@ -367,6 +465,8 @@ describe("Claude adapter stream mapping", () => {
     expect(texts[0]!.id).not.toBe(reasoning[0]!.id)
     expect(texts[0]!.id).toMatch(/^[0-9a-f-]{36}$/)
     expect(texts[0]!.id).not.toContain("msg_")
+    // The closed text block says the writing stopped, after its last words.
+    expect(events.findLastIndex((event) => event.type === "progress")).toBeGreaterThan(events.findLastIndex((event) => event.type === "text"))
     const usage = of(events, "usage")
     expect(usage).toEqual([
       {
@@ -627,6 +727,30 @@ describe("Claude adapter steer", () => {
     expect(stdin(0).filter((line) => line.type === "user")).toHaveLength(3)
   })
 
+  test("steer sends image attachments as base64 content blocks alongside text", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-steer-img-"))
+    const path = join(dir, "shot.png")
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+    writeFileSync(path, bytes)
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const { adapter, stdin } = harness(["steer"])
+    const steered: boolean[] = []
+    const result = await run(adapter, "hi", {}, {
+      onEvent: (event) => {
+        if (event.type === "text" && event.text === "First") {
+          void adapter.steer!("s1", "and look", [{ path, mediaType: "image/png", bytes: bytes.length }]).then((ok) => steered.push(ok))
+        }
+      },
+    })
+    expect(result.error).toBeUndefined()
+    expect(steered).toEqual([true])
+    const steerFrame = stdin(0).filter((line) => line.type === "user").at(1)
+    expect(steerFrame?.message.content).toEqual([
+      { type: "text", text: "and look" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: bytes.toString("base64") } },
+    ])
+  })
+
   // Claude Code 2.1.312 folds a line written mid-run into that run (it echoes the line, then one result answers both):
   // waiting for a second result left the turn running until the next message pushed it out (owner, 2026-11-18).
   test("a steered line the CLI folds into the running run ends the turn on that run's result", async () => {
@@ -796,6 +920,10 @@ describe("Claude adapter background hold", () => {
     ])
     expect(background.at(-1)?.tasks[0]).toMatchObject({ status: "done", exitCode: 0 })
     const backgroundAt = events.findIndex((event) => event.type === "background" && event.paused)
+    const sampledAt = events.findIndex((event) => event.type === "contextSnapshot")
+    const backgroundDone = events.findIndex((event) => event.type === "background" && event.open === 0)
+    expect(sampledAt).toBeGreaterThan(backgroundAt)
+    expect(sampledAt).toBeLessThan(backgroundDone)
     const resumedAt = events.findIndex((event, index) => index > backgroundAt && event.type === "status" && event.status === "running")
     const followAt = events.findIndex((event) => event.type === "text" && event.text === "输出是 BG_DONE")
     expect(resumedAt).toBeGreaterThan(backgroundAt)
@@ -970,14 +1098,21 @@ describe("Claude adapter background hold", () => {
   // Claude Code 2.1.312 says nothing after a stopped task: no follow-up speech, no result. The turn ends on the stop.
   // Recorded (r66): after stop_task the CLI writes task_updated (killed), task_notification (stopped) and an empty
   // background_tasks_changed, then nothing.
-  test("stopBackground sends stop_task per running task, the task ends cancelled and the turn ends", async () => {
+  test.each([false, true])("stopBackground sends stop_task during drain=%s and the turn ends", async (draining) => {
     const { adapter, stdin } = harness(["recorded/background-stop"])
+    let stopping: Promise<boolean> | undefined
     const { events, error } = await run(adapter, "睡很久", {}, {
       onEvent: (event) => {
-        if (event.type === "background" && event.paused && event.open === 1) void adapter.stopBackground?.("s1")
+        if (event.type !== "background" || !event.paused || event.open !== 1 || stopping) return
+        const pid = adapter.processes!()[0]!.pid
+        stopping = (async () => {
+          if (draining) expect(await adapter.recycleProcess!(pid, "high_memory_soft")).toBe("draining")
+          return adapter.stopBackground!("s1")
+        })()
       },
     })
     expect(error).toBeUndefined()
+    expect(await stopping).toBe(true)
     expect(stdin().filter((frame) => obj(frame.request).subtype === "stop_task").map((frame) => obj(frame.request).task_id)).toEqual(["bzhd92ogs"])
     expect(of(events, "background").at(-1)?.tasks[0]).toMatchObject({ id: "bzhd92ogs", status: "cancelled" })
     expect(finalTexts(events)).toEqual(["started"])
@@ -1108,20 +1243,36 @@ describe("Claude native rewind", () => {
     mkdirSync(join(projects, "-tmp-ws"))
     writeFileSync(join(projects, "-tmp-ws", `${nativeId}.jsonl`), `{"type":"assistant","uuid":"a-0"}\n`)
     expect(await adapter.rewind!("s1", { nativeId, keepThrough: "a-1" })).toBe(false)
-    writeFileSync(join(projects, "-tmp-ws", `${nativeId}.jsonl`), `{"type":"assistant","uuid":"a-1"}\n`)
+    const path = join(projects, "-tmp-ws", `${nativeId}.jsonl`)
+    const kept = `{"type":"assistant","uuid":"a-1"}\n`
+    writeFileSync(path, kept)
     expect(await adapter.rewind!("s1", { nativeId })).toBe(false)
     expect(await adapter.rewind!("s1", { nativeId, keepThrough: "a-1" })).toBe(true)
 
-    await run(adapter, "two", { nativeId })
+    const second = await run(adapter, "two", { nativeId })
     expect(spawns).toHaveLength(2)
     expect(spawns[1]!.slice(spawns[1]!.indexOf("--resume-session-at"), spawns[1]!.indexOf("--resume-session-at") + 2)).toEqual([
       "--resume-session-at",
       "a-1",
     ])
+    expect(of(second.events, "native").some((event) => event.rewindApplied)).toBe(false)
+
     adapter.release!("s1")
-    await run(adapter, "three", { nativeId })
+    const appended = `{"type":"assistant","uuid":"a-2"}\n`
+    const total = kept + appended
+    const third = await run(adapter, "three", { nativeId }, {
+      onEvent: (event) => {
+        if (event.type === "nativeTurn") writeFileSync(path, total + '{"partial": true')
+      },
+    })
     expect(spawns).toHaveLength(3)
-    expect(spawns[2]).not.toContain("--resume-session-at")
+    expect(spawns[2]).toContain("--resume-session-at")
+    expect(of(third.events, "native")).toEqual([{ type: "native", nativeId,
+      rewindApplied: { cut: "a-1", cursor: { path, offset: Buffer.byteLength(total) } } }])
+    adapter.release!("s1")
+    await run(adapter, "four", { nativeId })
+    expect(spawns).toHaveLength(4)
+    expect(spawns[3]).not.toContain("--resume-session-at")
   })
 })
 
@@ -1289,6 +1440,16 @@ describe("Claude adapter lifecycle", () => {
     expect(spawns).toHaveLength(1)
   })
 
+  test("stale resume with requireNativeSession rejects instead of creating a fresh session", async () => {
+    const { adapter, spawns } = harness(["resume-missing", "turn-ok"])
+    const stale = "00000000-0000-4000-8000-000000000000"
+    const { events, error } = await run(adapter, "hi", { nativeId: stale, requireNativeSession: true })
+    expect(error?.message).toContain("No conversation found")
+    expect(spawns).toHaveLength(1)
+    expect(of(events, "native")).toEqual([])
+    expect(finalTexts(events)).not.toContain(STALE_RESUME_NOTICE)
+  })
+
   test("clearing the session (no nativeId) starts a fresh process", async () => {
     const { adapter, spawns } = harness(["turn-ok"])
     await run(adapter, "one")
@@ -1403,6 +1564,14 @@ describe("Claude adapter turn end on the CLI's idle", () => {
     ])
   })
 
+  test("an idle frame ends Claude's turn when a completed task is still in the last task list", async () => {
+    const { adapter } = harness(["state-stale-background"])
+    const { events, error } = await within(1000, run(adapter, "finish"))
+    expect(error).toBeUndefined()
+    expect(of(events, "background").map((event) => event.open)).toEqual([1, 0])
+    expect(terminal(events)).toMatchObject({ terminalStatus: "completed" })
+  })
+
   test("F: a background subagent holds the turn until the CLI is idle after its follow-up", async () => {
     const { adapter } = harness(["recorded/state-background-agent"])
     const { events, error } = await within(5_000, run(adapter, "launch a background subagent"))
@@ -1515,6 +1684,31 @@ describe("native Claude catalogue probes", () => {
     const { adapter, dir } = harness(["catalogue-invalid"])
     await expect(adapter.listCommands?.(dir)).rejects.toThrow("commands")
   })
+  test("concurrentListsForOneFolderShareOneProbe", async () => {
+    const { adapter, spawns, dir } = harness(["catalogue"])
+    const [a, b] = await Promise.all([adapter.listCommands!(dir), adapter.listCommands!(dir)])
+    expect(a).toEqual(b)
+    expect(spawns).toHaveLength(1)
+  })
+  test("aSecondListWithinFiveMinutesReusesTheCatalogue", async () => {
+    const { adapter, spawns, dir } = harness(["catalogue"])
+    const first = await adapter.listCommands!(dir)
+    expect(await adapter.listCommands!(dir)).toEqual(first)
+    expect(spawns).toHaveLength(1)
+  })
+  test("aFailedProbeIsNotCached", async () => {
+    const { adapter, spawns, dir } = harness(["catalogue-invalid", "catalogue"])
+    await expect(adapter.listCommands!(dir)).rejects.toThrow("commands")
+    expect(await adapter.listCommands!(dir)).toHaveLength(3)
+    expect(spawns).toHaveLength(2)
+  })
+  test("aWarmSessionAnswersWithoutAProbe", async () => {
+    const { adapter, spawns, dir } = harness(["turn-ok-catalogue", "catalogue-other"])
+    await run(adapter, "hi", { cwd: dir })
+    await Bun.sleep(50)
+    expect((await adapter.listCommands!(dir))?.map(command => command.name)).toEqual(["parent-skill", "fixture:enabled", "fixture:Agent Cost Report"])
+    expect(spawns).toHaveLength(1)
+  })
 })
 
 
@@ -1528,4 +1722,914 @@ test("MCP URL consent reaches the computer browser through Claude", async () => 
   expect(opened).toEqual(["https://example.com/auth"])
   const reply = stdin().find(frame => frame.type === "control_response" && frame.response?.request_id === "url-fixture")
   expect(reply?.response.response).toEqual({ action: "accept" })
+})
+
+describe("Claude process supervision", () => {
+  test("replaces an idle session on diskVersion/binary upgrade via --resume and supports draining recycleProcess", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-sup-"))
+    const script = join(dir, "mock-claude.ts")
+    const watched = join(dir, "claude-binary")
+    writeFileSync(watched, "binary-v1")
+    utimesSync(watched, 1_000, 1_000)
+    writeFileSync(
+      script,
+      `import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const logFile = ${JSON.stringify(join(dir, "spawns.jsonl"))};
+appendFileSync(logFile, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const resumeIdx = args.indexOf("--resume");
+const sidIdx = args.indexOf("--session-id");
+const sid = (resumeIdx >= 0 ? args[resumeIdx + 1] : args[sidIdx + 1]) || "sid-1";
+const ver = process.env.MOCK_CLAUDE_VER || "2.1.300";
+const dec = new TextDecoder();
+let buf = "";
+let turnReady;
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+write({ type: "system", subtype: "init", session_id: sid, claude_code_version: ver, permissionMode: "default", capabilities: [] });
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request") {
+      if (msg.request?.subtype === "initialize") {
+        write({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { commands: [], session_state: "idle" } } });
+      } else {
+        write({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });
+      }
+    } else if (msg.type === "user") {
+      const text = msg.message?.content?.[0]?.text || msg.message?.content || "";
+      if (text === "hold") {
+        write({ type: "system", subtype: "session_state_changed", state: "running" });
+        write({ type: "control_request", request_id: "perm-1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "echo ok" }, tool_use_id: "tu-1" } });
+      } else {
+        write({ type: "system", subtype: "session_state_changed", state: "running" });
+        write({ type: "assistant", message: { role: "assistant", id: "m-1", content: [{ type: "text", text: "ok-" + ver }] } });
+        write({ type: "result", subtype: "success", is_error: false, result: "ok-" + ver, total_cost_usd: 0.01 });
+        write({ type: "system", subtype: "session_state_changed", state: "idle" });
+      }
+    } else if (msg.type === "control_response" && msg.response?.request_id === "perm-1") {
+      write({ type: "assistant", message: { role: "assistant", id: "m-2", content: [{ type: "text", text: "held-done" }] } });
+      write({ type: "result", subtype: "success", is_error: false, result: "held-done", total_cost_usd: 0.01 });
+      write({ type: "system", subtype: "session_state_changed", state: "idle" });
+    }
+  }
+}
+`,
+    )
+    let diskVer = "2.1.300"
+    process.env.MOCK_CLAUDE_VER = diskVer
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+      watchedBinaryFiles: () => [watched],
+      diskVersion: () => diskVer,
+      lifecycleLog,
+    })
+    cleanups.push(async () => {
+      delete process.env.MOCK_CLAUDE_VER
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const r1 = await run(adapter, "hello", { cwd: dir })
+    expect(r1.events.filter((e) => e.type === "text").map((e) => e.text)).toContain("ok-2.1.300")
+    const pid1 = adapter.processes!()[0]!.pid
+
+    // Binary + version bump while idle -> respawns with --resume.
+    writeFileSync(watched, "binary-v2-longer")
+    diskVer = "2.1.320"
+    process.env.MOCK_CLAUDE_VER = diskVer
+    const nativeEv = r1.events.find((e) => e.type === "native")
+    const nativeId = nativeEv?.type === "native" ? nativeEv.nativeId : undefined
+    const r2 = await run(adapter, "again", { cwd: dir, nativeId })
+    expect(r2.events.filter((e) => e.type === "text").map((e) => e.text)).toContain("ok-2.1.320")
+    const pid2 = adapter.processes!()[0]!.pid
+    expect(pid2).not.toBe(pid1)
+    const spawns = readFileSync(join(dir, "spawns.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { args: string[] })
+    expect(spawns[1]!.args).toContain("--resume")
+    expect(lifecycleLog.recent().some((e) => e.pid === pid1 && e.reason === "cli_upgraded" && e.action === "closed")).toBe(true)
+
+    // Draining recycle on busy session finishes turn before closing.
+    let releasePerm!: (choice: string | null) => void
+    let turnPromise!: Promise<void>
+    await new Promise<void>((resolve) => {
+      const ctx: AdapterContext = {
+        sessionId: "s1",
+        cwd: dir,
+        nativeId,
+        permissionMode: "ask",
+        signal: new AbortController().signal,
+        emit: () => {},
+        askPermission: () => {
+          resolve()
+          return new Promise((r) => {
+            releasePerm = r
+          })
+        },
+        askQuestion: async () => null,
+      }
+      turnPromise = adapter.reply("hold", ctx)
+    })
+    expect(await adapter.recycleProcess!(pid2, "high_memory_soft")).toBe("draining")
+    expect(adapter.processStats!().find((p) => p.pid === pid2)).toMatchObject({ busy: true, draining: true })
+    releasePerm("allow")
+    await turnPromise
+    await waitUntil(() => adapter.processes!().length === 0)
+    expect(lifecycleLog.recent().some((e) => e.pid === pid2 && e.reason === "high_memory_soft" && e.action === "closed")).toBe(true)
+  })
+
+  test("poisons a Claude session on control timeout (set_model) and respawns cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-timeout-"))
+    const script = join(dir, "hang-model.ts")
+    const spawnsFile = join(dir, "spawns.txt")
+    writeFileSync(
+      script,
+      `import { appendFileSync, readFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(spawnsFile)}, process.pid + "\\n");
+const spawnNo = readFileSync(${JSON.stringify(spawnsFile)}, "utf8").trim().split("\\n").length;
+const args = process.argv.slice(2);
+const resumeIdx = args.indexOf("--resume");
+const sidIdx = args.indexOf("--session-id");
+const sid = (resumeIdx >= 0 ? args[resumeIdx + 1] : args[sidIdx + 1]) || "sid-timeout";
+const dec = new TextDecoder();
+let buf = "";
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+write({ type: "system", subtype: "init", session_id: sid, claude_code_version: "2.1.320", permissionMode: "default", capabilities: [] });
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request") {
+      if (spawnNo === 1 && msg.request?.subtype === "set_model") continue; // Hang!
+      write({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: msg.request?.subtype === "initialize" ? { commands: [], session_state: "idle" } : {} } });
+    } else if (msg.type === "user") {
+      write({ type: "system", subtype: "session_state_changed", state: "running" });
+      write({ type: "assistant", message: { role: "assistant", id: "m-" + spawnNo, content: [{ type: "text", text: "spawn-" + spawnNo }] } });
+      write({ type: "result", subtype: "success", is_error: false, result: "spawn-" + spawnNo, total_cost_usd: 0.01 });
+      write({ type: "system", subtype: "session_state_changed", state: "idle" });
+    }
+  }
+}
+`,
+    )
+    const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+      requestTimeoutMs: 120,
+      lifecycleLog,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const r1 = await run(adapter, "one", { cwd: dir, model: "model-a" })
+    expect(r1.events.filter((e) => e.type === "text").map((e) => e.text)).toContain("spawn-1")
+    const pid1 = adapter.processes!()[0]!.pid
+    const nativeEv = r1.events.find((e) => e.type === "native")
+    const nativeId = nativeEv?.type === "native" ? nativeEv.nativeId : undefined
+
+    // Switching model hits set_model timeout on pid1 -> poisoned & replaced by pid2 with --model model-b.
+    const r2 = await run(adapter, "two", { cwd: dir, nativeId, model: "model-b" })
+    expect(r2.events.filter((e) => e.type === "text").map((e) => e.text)).toContain("spawn-2")
+    const pid2 = adapter.processes!()[0]!.pid
+    expect(pid2).not.toBe(pid1)
+    expect(lifecycleLog.recent().some((e) => e.pid === pid1 && e.reason === "control_timeout" && e.action === "poisoned")).toBe(true)
+  })
+
+  test("warm() does not spawn a duplicate process while a session is draining or retiring on upgrade", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-warm-drain-"))
+    const watched = join(dir, "claude-bin")
+    writeFileSync(watched, "v1")
+    const spawns: string[][] = []
+    const script = join(dir, "mock-claude-warm.ts")
+    writeFileSync(
+      script,
+      `import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(join(dir, "spawns.jsonl"))}, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const resumeIdx = args.indexOf("--resume");
+const sidIdx = args.indexOf("--session-id");
+const sid = (resumeIdx >= 0 ? args[resumeIdx + 1] : args[sidIdx + 1]) || "sid-warm";
+const ver = process.env.MOCK_CLAUDE_VER || "2.1.300";
+const dec = new TextDecoder();
+let buf = "";
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+write({ type: "system", subtype: "init", session_id: sid, claude_code_version: ver, permissionMode: "default", capabilities: [] });
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request") {
+      write({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: msg.request?.subtype === "initialize" ? { commands: [], session_state: "idle" } : {} } });
+    } else if (msg.type === "user") {
+      const text = msg.message?.content?.[0]?.text || msg.message?.content || "";
+      if (text === "hold") {
+        write({ type: "system", subtype: "session_state_changed", state: "running" });
+        write({ type: "control_request", request_id: "perm-1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "echo ok" }, tool_use_id: "tu-1" } });
+      } else {
+        write({ type: "system", subtype: "session_state_changed", state: "running" });
+        write({ type: "assistant", message: { role: "assistant", id: "m-1", content: [{ type: "text", text: "ok-" + ver }] } });
+        write({ type: "result", subtype: "success", is_error: false, result: "ok-" + ver, total_cost_usd: 0.01 });
+        write({ type: "system", subtype: "session_state_changed", state: "idle" });
+      }
+    } else if (msg.type === "control_response" && msg.response?.request_id === "perm-1") {
+      write({ type: "assistant", message: { role: "assistant", id: "m-2", content: [{ type: "text", text: "held-done" }] } });
+      write({ type: "result", subtype: "success", is_error: false, result: "held-done", total_cost_usd: 0.01 });
+      write({ type: "system", subtype: "session_state_changed", state: "idle" });
+    }
+  }
+}
+`,
+    )
+    let diskVer = "2.1.300"
+    process.env.MOCK_CLAUDE_VER = diskVer
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => {
+        spawns.push(base)
+        return [script, ...base]
+      },
+      watchedBinaryFiles: () => [watched],
+      diskVersion: () => diskVer,
+    })
+    cleanups.push(async () => {
+      delete process.env.MOCK_CLAUDE_VER
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    // 1. Busy session entering draining: warm() must not spawn a second process.
+    let releasePerm!: (choice: string | null) => void
+    let busyTurn!: Promise<unknown>
+    await new Promise<void>((resolve) => {
+      busyTurn = run(
+        adapter,
+        "hold",
+        { sessionId: "s-busy", cwd: dir },
+        {
+          askPermission: () => {
+            resolve()
+            return new Promise((r) => {
+              releasePerm = r
+            })
+          },
+        },
+      )
+    })
+    try {
+      const busyPid = adapter.processes!()[0]!.pid
+      expect(await adapter.recycleProcess!(busyPid, "high_memory_soft")).toBe("draining")
+      adapter.warm!({ sessionId: "s-busy", cwd: dir, permissionMode: "ask", nativeId: "sess-busy" })
+      await Bun.sleep(40)
+      expect(spawns).toHaveLength(1)
+    } finally {
+      releasePerm("allow")
+      await busyTurn
+    }
+    await waitUntil(() => adapter.processes!().length === 0)
+
+    // 2. Idle session retiring on upgrade during warm(): retires cleanly without immediately spawning a duplicate.
+    const idleTurn = await run(adapter, "hello", { sessionId: "s-idle", cwd: dir })
+    const idleNative = idleTurn.events.find((e) => e.type === "native")
+    const idleNativeId = idleNative?.type === "native" ? idleNative.nativeId : undefined
+    expect(spawns).toHaveLength(2)
+
+    writeFileSync(watched, "v2-upgraded")
+    diskVer = "2.1.320"
+    process.env.MOCK_CLAUDE_VER = diskVer
+    adapter.warm!({ sessionId: "s-idle", cwd: dir, permissionMode: "ask", nativeId: idleNativeId })
+    await waitUntil(() => adapter.processes!().length === 0)
+    await Bun.sleep(40)
+    expect(spawns).toHaveLength(2)
+  })
+})
+
+describe("Claude adapter optional upstreamInteraction slot", () => {
+  const normalizeSessionArgs = (argv: string[]) => {
+    const copy = [...argv]
+    const sidIndex = copy.indexOf("--session-id")
+    if (sidIndex >= 0 && sidIndex + 1 < copy.length) copy[sidIndex + 1] = "<session-id>"
+    return copy
+  }
+
+  test("default launch keeps --mcp-config {\"mcpServers\":{}} untouched", async () => {
+    const defaultRun = harness(["turn-ok"])
+    await defaultRun.adapter.listModels!()
+    await run(defaultRun.adapter, "hello")
+
+    const noopRun = harness(["turn-ok"], { upstreamInteraction: NOOP_UPSTREAM_INTERACTION_PROVIDER })
+    await noopRun.adapter.listModels!()
+    await run(noopRun.adapter, "hello")
+
+    expect(defaultRun.spawns).toHaveLength(2)
+    expect(defaultRun.spawns[0]).toContain("--strict-mcp-config")
+    expect(defaultRun.spawns[0]![defaultRun.spawns[0]!.indexOf("--mcp-config") + 1]).toBe(JSON.stringify({ mcpServers: {} }))
+    expect(defaultRun.spawns[1]).not.toContain("--mcp-config")
+    expect(noopRun.spawns.map(normalizeSessionArgs)).toEqual(defaultRun.spawns.map(normalizeSessionArgs))
+  })
+
+  test("when upstreamInteraction is explicitly attached in test, routes tool calls to askQuestion and disposes attachment on session close", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-upstream-"))
+    const scenarioPath = join(dir, "upstream.jsonl")
+    const logPath = join(dir, "stdin.jsonl")
+    const spawns: string[][] = []
+    writeFileSync(
+      scenarioPath,
+      [
+        JSON.stringify({ await: "user" }),
+        JSON.stringify({ type: "system", subtype: "init", session_id: "$SID" }),
+        JSON.stringify({
+          type: "control_request",
+          request_id: "mcp-1",
+          request: {
+            subtype: "mcp_message",
+            server_name: "test-upstream",
+            message: {
+              jsonrpc: "2.0",
+              id: 101,
+              method: "tools/call",
+              params: {
+                name: "ask_user",
+                arguments: {
+                  questions: [
+                    {
+                      question: "Which branch?",
+                      options: [{ label: "main" }, { label: "dev" }],
+                      allowsOther: false,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+        JSON.stringify({ await: "control_response" }),
+        JSON.stringify({
+          type: "control_request",
+          request_id: "mcp-bad",
+          request: {
+            subtype: "mcp_message",
+            server_name: "test-upstream",
+            message: {
+              jsonrpc: "2.0",
+              id: 102,
+              method: "tools/call",
+              params: { name: "ask_user", arguments: { questions: [] } },
+            },
+          },
+        }),
+        JSON.stringify({ await: "control_response" }),
+        JSON.stringify({ type: "assistant", message: { id: "m1", content: [{ type: "text", text: "Selected." }] } }),
+        JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "$SID", result: "Selected." }),
+      ].join("\n"),
+    )
+
+    const attaches: Array<{ agentId: string; sessionId: string; cwd: string }> = []
+    let disposed = 0
+    const provider: UpstreamInteractionProvider = {
+      id: "test-upstream",
+      attach(ctx) {
+        attaches.push(ctx)
+        return {
+          claudeMcpServer: { type: "sdk", name: "test-upstream" },
+          dispose() {
+            disposed += 1
+          },
+        }
+      },
+      handleToolCall(call, ctx, signal) {
+        return routeUpstreamInteraction(call, ctx, signal)
+      },
+    }
+
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => {
+        spawns.push(base)
+        return [FAKE, base.includes("--no-session-persistence") ? "-" : scenarioPath, logPath, ...base]
+      },
+      upstreamInteraction: provider,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    await adapter.listModels!()
+    expect(attaches).toEqual([])
+    expect(spawns[0]).toContain("--strict-mcp-config")
+    expect(spawns[0]![spawns[0]!.indexOf("--mcp-config") + 1]).toBe(JSON.stringify({ mcpServers: {} }))
+
+    const result = await run(
+      adapter,
+      "ask",
+      { sessionId: "s-up", cwd: dir },
+      { askQuestion: async (req) => ({ [req.questions[0]!.question]: "main" }) },
+    )
+    expect(result.error).toBeUndefined()
+    expect(attaches).toEqual([{ agentId: "claude", sessionId: "s-up", cwd: dir }])
+    const sessionFlags = spawns[1]!
+    expect(sessionFlags).toContain("--mcp-config")
+    expect(JSON.parse(sessionFlags[sessionFlags.indexOf("--mcp-config") + 1]!)).toEqual({
+      mcpServers: { "test-upstream": { type: "sdk", name: "test-upstream" } },
+    })
+    expect(result.questions).toHaveLength(1)
+    expect(result.questions[0]!.origin).toBe("rudder_mcp")
+
+    const stdinLines = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Json)
+    const mcpReplies = controlResponses(stdinLines)
+      .filter((r) => r.request_id === "mcp-1" || r.request_id === "mcp-bad")
+      .map((r) => ({ id: r.request_id, mcp: r.response.mcp_response }))
+    expect(mcpReplies).toEqual([
+      {
+        id: "mcp-1",
+        mcp: {
+          jsonrpc: "2.0",
+          id: 101,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ ok: true, outcome: "accepted", content: { answers: { "Which branch?": "main" } } }) }],
+          },
+        },
+      },
+      {
+        id: "mcp-bad",
+        mcp: {
+          jsonrpc: "2.0",
+          id: 102,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ ok: false, outcome: "invalid" }) }],
+            isError: true,
+          },
+        },
+      },
+    ])
+
+    adapter.forget?.("s-up")
+    await waitUntil(() => disposed === 1)
+    expect(disposed).toBe(1)
+  })
+
+  test("when upstreamInteraction is attached, withdraw and turn abort cancel pending tool calls and dispose attachment", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-upstream-abort-"))
+    const scenarioPath = join(dir, "abort.jsonl")
+    const logPath = join(dir, "stdin.jsonl")
+    writeFileSync(
+      scenarioPath,
+      [
+        JSON.stringify({ await: "user" }),
+        JSON.stringify({ type: "system", subtype: "init", session_id: "$SID" }),
+        JSON.stringify({
+          type: "control_request",
+          request_id: "mcp-withdraw-1",
+          request: {
+            subtype: "mcp_message",
+            server_name: "test-upstream",
+            message: {
+              jsonrpc: "2.0",
+              id: 200,
+              method: "tools/call",
+              params: { name: "ask_user", arguments: { questions: [{ question: "Withdrawn question?" }] } },
+            },
+          },
+        }),
+        JSON.stringify({ sleep: 30 }),
+        JSON.stringify({ type: "control_cancel_request", request_id: "mcp-withdraw-1" }),
+        JSON.stringify({
+          type: "control_request",
+          request_id: "mcp-cancel-1",
+          request: {
+            subtype: "mcp_message",
+            server_name: "test-upstream",
+            message: {
+              jsonrpc: "2.0",
+              id: 201,
+              method: "tools/call",
+              params: { name: "ask_user", arguments: { questions: [{ question: "Hang forever?" }] } },
+            },
+          },
+        }),
+        JSON.stringify({ await: "interrupt" }),
+        JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "$SID", result: "" }),
+      ].join("\n"),
+    )
+
+    let disposed = 0
+    const signals: AbortSignal[] = []
+    const provider: UpstreamInteractionProvider = {
+      id: "test-upstream",
+      attach() {
+        return {
+          claudeMcpServer: { type: "sdk", name: "test-upstream" },
+          dispose() {
+            disposed += 1
+          },
+        }
+      },
+      handleToolCall(call, ctx, signal) {
+        signals.push(signal)
+        return routeUpstreamInteraction(call, ctx, signal)
+      },
+    }
+
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [FAKE, scenarioPath, logPath, ...base],
+      upstreamInteraction: provider,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const controller = new AbortController()
+    let callsStarted = 0
+    const turnPromise = adapter.reply("ask", {
+      sessionId: "s-abort",
+      cwd: dir,
+      permissionMode: "ask",
+      signal: controller.signal,
+      emit: () => {},
+      askPermission: async () => null,
+      askQuestion: () => {
+        callsStarted += 1
+        return new Promise(() => {})
+      },
+    })
+
+    await waitUntil(() => callsStarted === 2)
+    expect(signals[0]?.aborted).toBe(true)
+    expect(signals[1]?.aborted).toBe(false)
+    controller.abort()
+    await turnPromise
+    expect(signals[1]?.aborted).toBe(true)
+
+    const stdinLines = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Json)
+    expect(controlResponses(stdinLines).find((r) => r.request_id === "mcp-withdraw-1")).toBeUndefined()
+    const cancelledReply = controlResponses(stdinLines).find((r) => r.request_id === "mcp-cancel-1")
+    expect(cancelledReply?.response.mcp_response).toEqual({
+      jsonrpc: "2.0",
+      id: 201,
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ ok: false, outcome: "cancelled" }) }],
+        isError: true,
+      },
+    })
+
+    await adapter.dispose?.()
+    expect(disposed).toBe(1)
+  })
+})
+
+describe("Claude effective settings (#3)", () => {
+  const effective = (events: AgentEvent[]) => of(events, "effective")
+
+  test("get_settings `applied` with no flags: the user's own settings (modelSettings effort), the 1M window in the name", async () => {
+    const { adapter, stdin } = harness(["effective"])
+    const first = await run(adapter, "one")
+    expect(first.error).toBeUndefined()
+    await waitUntil(() => effective(first.events).length > 0)
+    // No model list read yet: it is read once, so the report names the picker's alias.
+    expect(effective(first.events)).toEqual([{ type: "effective", model: "opus", modelLabel: "Opus 5.5 (1M)", effort: "medium" }])
+    expect(controlRequests(stdin(0), "get_settings")).toHaveLength(1)
+  })
+
+  test("--model / --effort and a live set_model: each choice is read once, as the list's alias", async () => {
+    const { adapter, stdin } = harness(["-", "effective"])
+    await adapter.listModels!()
+    const first = await run(adapter, "one", { model: "haiku", effort: "high" })
+    await waitUntil(() => effective(first.events).length > 0)
+    expect(effective(first.events)).toEqual([{ type: "effective", model: "haiku", modelLabel: "Haiku 5.5 (1M)", effort: "high" }])
+    const nativeId = nativeOf(first.events)
+    const second = await run(adapter, "two", { model: "opus", effort: "high", nativeId })
+    await waitUntil(() => effective(second.events).length > 0)
+    expect(effective(second.events)).toEqual([{ type: "effective", model: "opus", modelLabel: "Opus 5.5 (1M)", effort: "high" }])
+    expect(controlRequests(stdin(1), "set_model")).toEqual([{ subtype: "set_model", model: "opus" }])
+    expect(controlRequests(stdin(1), "get_settings")).toHaveLength(2)
+  })
+
+  test("a 2.1.312 CLI without get_settings reports the model its system/init names, effort unknown", async () => {
+    const { adapter } = harness(["recorded/turn-ok"])
+    const turn = await run(adapter, "Remember TANGERINE-42", { model: "haiku" })
+    expect(turn.error).toBeUndefined()
+    await waitUntil(() => effective(turn.events).length > 0)
+    expect(effective(turn.events)[0]).toEqual({ type: "effective", model: "claude-haiku-5-5", modelLabel: "Haiku 5.5" })
+  })
+
+  test("a get_settings that does not answer is asked again next turn, and does not mark the CLI as old", async () => {
+    const { adapter, stdin } = harness(["effective-hang"])
+    const first = await run(adapter, "one")
+    await waitUntil(() => controlRequests(stdin(0), "get_settings").length === 1)
+    await Bun.sleep(2_300)
+    expect(effective(first.events)).toEqual([])
+    const second = await run(adapter, "two", { nativeId: nativeOf(first.events) })
+    expect(second.error).toBeUndefined()
+    await waitUntil(() => controlRequests(stdin(0), "get_settings").length === 2)
+    expect(effective(second.events)).toEqual([])
+  }, 15_000)
+
+  test("effectiveSettings probes the folder before any session; an older CLI has nothing to say", async () => {
+    const { adapter } = harness(["effective"])
+    expect(await adapter.effectiveSettings!({ cwd: tmpdir() })).toEqual({ model: "opus", modelLabel: "Opus 5.5 (1M)", effort: "medium", source: "config" })
+    const old = harness(["-"])
+    expect(await old.adapter.effectiveSettings!({ cwd: tmpdir() })).toBeUndefined()
+  })
+
+  test("abort during acquire set_model returns immediately without respawning or losing process", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-abort-acquire-"))
+    const logPath = join(dir, "frames.jsonl")
+    let spawns = 0
+    const script = `const fs=require("fs");
+for await(const line of console){const f=JSON.parse(line);fs.appendFileSync(${JSON.stringify(logPath)},JSON.stringify(f)+"\\n");
+ if(f.type==="control_request"){const s=f.request?.subtype;if(s==="set_model")continue;
+  console.log(JSON.stringify({type:"control_response",response:{subtype:"success",request_id:f.request_id,response:{}}}));continue}
+ if(f.type==="user"){console.log(JSON.stringify({type:"result",subtype:"success",is_error:false,result:"ok"}))}
+}`
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: () => {
+        spawns += 1
+        return ["-e", script]
+      },
+      idleTimeoutMs: 60_000,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const events1: AgentEvent[] = []
+    await adapter.reply("one", {
+      sessionId: "s-abort",
+      cwd: tmpdir(),
+      model: "haiku",
+      permissionMode: "ask",
+      signal: new AbortController().signal,
+      emit: (event) => { events1.push(event) },
+      askPermission: async () => null,
+      askQuestion: async () => null,
+    })
+    expect(spawns).toBe(1)
+
+    const nativeId = nativeOf(events1)
+    const abort = new AbortController()
+    const events2: AgentEvent[] = []
+    const t0 = Date.now()
+    const reply = adapter.reply("two", {
+      sessionId: "s-abort",
+      nativeId,
+      cwd: tmpdir(),
+      model: "opus",
+      permissionMode: "ask",
+      signal: abort.signal,
+      emit: (event) => { events2.push(event) },
+      askPermission: async () => null,
+      askQuestion: async () => null,
+    })
+    await waitUntil(() => {
+      if (!existsSync(logPath)) return false
+      return readFileSync(logPath, "utf8").includes('"subtype":"set_model"')
+    })
+    abort.abort()
+    await reply
+    expect(Date.now() - t0).toBeLessThan(800)
+    expect(spawns).toBe(1)
+    expect(events2.some((event) => event.type === "text" && event.text === "Cancelled.")).toBe(true)
+  })
+
+  test("probePools coalesces detect, listModels, listCommands, and limits onto one CLI, and limits({ noSpawn: true }) skips cold spawn", async () => {
+    const catalogue = harness(["catalogue"])
+    const [avail, models, commands] = await Promise.all([
+      catalogue.adapter.detect!(),
+      catalogue.adapter.listModels!(),
+      catalogue.adapter.listCommands!(tmpdir()),
+    ])
+    expect(avail.available).toBe(true)
+    expect(models.length).toBeGreaterThan(0)
+    expect(commands?.length).toBeGreaterThan(0)
+    expect(catalogue.spawns).toHaveLength(1)
+
+    const { adapter, spawns } = harness(["usage"])
+    await expect(adapter.limits!({ noSpawn: true })).rejects.toBeInstanceOf(BackgroundListSkipped)
+    expect(spawns).toHaveLength(0)
+
+    const [modelsUsage, quota] = await Promise.all([adapter.listModels!(), adapter.limits!()])
+    expect(modelsUsage.length).toBeGreaterThan(0)
+    expect(quota?.plan).toBe("max")
+    expect(spawns).toHaveLength(1)
+
+    // With warm probe entry alive, noSpawn forced read reuses the existing probe without a new spawn.
+    expect((await adapter.limits!({ noSpawn: true, force: true }))?.plan).toBe("max")
+    expect(spawns).toHaveLength(1)
+  })
+
+  test("idle park unrefs timer and session.wake caps buffered frames", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-wake-cap-"))
+    const script = join(dir, "wake-cap-claude.ts")
+    writeFileSync(
+      script,
+      `const dec = new TextDecoder();
+let buf = "";
+const sidIdx = process.argv.indexOf("--session-id");
+const sid = sidIdx >= 0 ? process.argv[sidIdx + 1] : "sid-wake-cap";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+send({ type: "system", subtype: "init", session_id: sid, claude_code_version: "2.1.312", permissionMode: "default", capabilities: [] });
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request") {
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { commands: [] } } });
+    } else if (msg.type === "user") {
+      const content = msg.message?.content;
+      const text = typeof content === "string" ? content : (Array.isArray(content) ? content.map((b) => b.text || "").join("") : "");
+      if (text === "first") {
+        send({ type: "assistant", message: { id: "a1", role: "assistant", content: [{ type: "text", text: "first reply" }] } });
+        send({ type: "result", subtype: "success", is_error: false, result: "first reply" });
+        setTimeout(() => {
+          for (let i = 0; i < 600; i += 1) {
+            send({ type: "assistant", message: { id: "w-" + i, role: "assistant", content: [{ type: "text", text: "wk-" + i + "|" }] } });
+          }
+          send({ type: "result", subtype: "success", is_error: false, result: "done" });
+        }, 20);
+      } else {
+        send({ type: "result", subtype: "success", is_error: false, result: "wake ack" });
+      }
+    }
+  }
+}`,
+    )
+    const timers: Array<{ unrefCalled: boolean }> = []
+    const origSetTimeout = globalThis.setTimeout
+    const spyTimeout = spyOn(globalThis, "setTimeout").mockImplementation(((fn: Parameters<typeof setTimeout>[0], ms?: number, ...rest: unknown[]) => {
+      const handle = origSetTimeout(fn, ms, ...(rest as []))
+      if (ms === 60_000 && typeof handle === "object" && handle !== null && "unref" in handle) {
+        const entry = { unrefCalled: false }
+        const origUnref = handle.unref.bind(handle)
+        handle.unref = () => {
+          entry.unrefCalled = true
+          return origUnref()
+        }
+        timers.push(entry)
+      }
+      return handle
+    }) as typeof setTimeout)
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+      idleTimeoutMs: 60_000,
+    })
+    const offers: Array<{ key: string }> = []
+    adapter.setContinuationSink!((offer) => {
+      offers.push(offer)
+      return true
+    })
+    cleanups.push(async () => {
+      spyTimeout.mockRestore()
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const owner = { sessionId: "s-wc", turnId: "t1", generation: 0, agentId: "claude" }
+    const first = await run(adapter, "first", { sessionId: "s-wc", executionIdentity: owner })
+    expect(timers.some((t) => t.unrefCalled)).toBe(true)
+    await waitUntil(() => offers.length > 0)
+    await Bun.sleep(80)
+
+    const next = await run(adapter, "wake", {
+      sessionId: "s-wc",
+      nativeId: nativeOf(first.events),
+      executionIdentity: { ...owner, turnId: "t2" },
+      continuation: { key: offers[0]!.key, delivery: "buffered" },
+    })
+    const joined = finalTexts(next.events).join("")
+    expect(joined).toContain("wk-599|")
+    // Bounded to MAX_CLAUDE_WAKE_FRAMES (512), dropping oldest frames cleanly.
+    expect(joined).not.toContain("wk-0|")
+  })
+
+  test("steer during pending subagentResultAsync clears pendingStateSettle so turn waits for steered idle", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-pending-state-"))
+    const subagentFile = join(dir, "subagent.jsonl")
+    writeFileSync(
+      subagentFile,
+      `${JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "SUBAGENT DONE" }] } })}\n`,
+    )
+    const script = join(dir, "steer-pending-subagent.ts")
+    writeFileSync(
+      script,
+      `const dec = new TextDecoder();
+let buf = "";
+const sidIdx = process.argv.indexOf("--session-id");
+const sid = sidIdx >= 0 ? process.argv[sidIdx + 1] : "sid-p1-2";
+const subFile = ${JSON.stringify(subagentFile)};
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+send({ type: "system", subtype: "init", session_id: sid, claude_code_version: "2.1.312", permissionMode: "default", capabilities: [] });
+for await (const chunk of Bun.stdin.stream()) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request") {
+      const subtype = msg.request?.subtype;
+      if (subtype === "initialize") {
+        send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { commands: [], session_state: "idle" } } });
+      } else {
+        send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });
+      }
+    } else if (msg.type === "user") {
+      const content = msg.message?.content;
+      const text = typeof content === "string" ? content : (Array.isArray(content) ? content.map((b) => b.text || "").join("") : "");
+      if (text === "go") {
+        send({ type: "system", subtype: "session_state_changed", state: "running" });
+        send({ type: "assistant", message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "tu-agent", name: "Agent", input: { description: "bg", prompt: "bg", run_in_background: true } }] } });
+        send({ type: "system", subtype: "task_started", task_id: "task-p12", tool_use_id: "tu-agent", is_backgrounded: true, task_type: "local_agent", description: "bg" });
+        send({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-agent", content: [{ type: "text", text: "Async agent launched" }] }] } });
+        send({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "task-p12" }] });
+        send({ type: "assistant", message: { id: "m2", role: "assistant", content: [{ type: "text", text: "Launched bg." }] } });
+        send({ type: "result", subtype: "success", is_error: false, result: "Launched bg." });
+        send({ type: "system", subtype: "session_state_changed", state: "idle" });
+        setTimeout(() => {
+          // Deliver task_notification and idle in the same chunk while subagentResultAsync reads subFile asynchronously.
+          process.stdout.write(
+            JSON.stringify({ type: "system", subtype: "background_tasks_changed", tasks: [] }) + "\\n" +
+            JSON.stringify({ type: "system", subtype: "task_notification", task_id: "task-p12", tool_use_id: "tu-agent", status: "completed", output_file: subFile, summary: "Done" }) + "\\n" +
+            JSON.stringify({ type: "system", subtype: "session_state_changed", state: "idle" }) + "\\n"
+          );
+        }, 25);
+      } else if (text === "follow-up steer") {
+        setTimeout(() => {
+          send({ type: "system", subtype: "session_state_changed", state: "running" });
+          send({ type: "assistant", message: { id: "m3", role: "assistant", content: [{ type: "text", text: "STEERED REPLY" }] } });
+          send({ type: "result", subtype: "success", is_error: false, result: "STEERED REPLY" });
+          send({ type: "system", subtype: "session_state_changed", state: "idle" });
+        }, 30);
+      }
+    }
+  }
+}`,
+    )
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+      idleTimeoutMs: 60_000,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    let steered = false
+    const result = await run(adapter, "go", { sessionId: "s-p1-2" }, {
+      onEvent: (event) => {
+        if (!steered && event.type === "background" && event.open === 0) {
+          steered = true
+          // Runs at end of current tick after `idle` sets pendingStateSettle, before libuv completes subagentResultAsync.
+          queueMicrotask(() => {
+            void adapter.steer!("s-p1-2", "follow-up steer")
+          })
+        }
+      },
+    })
+    expect(result.error).toBeUndefined()
+    expect(steered).toBe(true)
+    expect(finalTexts(result.events)).toEqual(["Launched bg.", "STEERED REPLY"])
+    expect(finalTools(result.events).map((t) => [t.tool, t.status, t.output])).toEqual([
+      ["Agent", "completed", "SUBAGENT DONE"],
+    ])
+  })
 })

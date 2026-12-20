@@ -1,4 +1,4 @@
-// The languages the phone app ships (`ios/App/Localizable.xcstrings`). The phone reports the one it reads in; text
+// The languages the phone app ships (`apps/apple/App/Localizable.xcstrings`). The phone reports the one it reads in; text
 // rudderd writes for the phone (the lock-screen card's plain-text fallback) follows it.
 
 export const APP_LOCALES = ["zh-Hans", "zh-Hant", "en", "de", "fr", "ja", "ko", "es-419"] as const

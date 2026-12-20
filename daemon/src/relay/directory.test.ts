@@ -133,4 +133,23 @@ describe("RelayDirectory", () => {
     await Bun.sleep(30)
     expect(calls.length).toBe(seen)
   })
+
+  test("failed initial fetch uses exponential backoff and nudge retries immediately", async () => {
+    const { fetcher, calls } = fakeFetch(new Error("offline"), { relays: [{ base: HK }], ttl: 86400 })
+    const changes: string[][] = []
+    const made = new RelayDirectory({
+      dataDir: dir,
+      fetch: fetcher,
+      now: () => NOW,
+      onChange: (bases) => changes.push(bases),
+      initialRetryMs: 5_000,
+    })
+    directories.push(made)
+    expect(await made.refresh()).toBe(false)
+    expect(calls).toHaveLength(1)
+    made.nudge()
+    await Bun.sleep(10)
+    expect(calls).toHaveLength(2)
+    expect(changes).toEqual([[HK]])
+  })
 })

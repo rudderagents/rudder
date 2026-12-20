@@ -3,6 +3,22 @@ import Foundation
 @testable import RudderProtocol
 
 struct FrameTests {
+    @Test func receiveCostIsIndependentOfWireEncodingAndEquality() throws {
+        let frame = RudderFrame(v: 1, id: "事件", type: .event, method: "test", params: ["p": .bool(true)],
+                                result: .string("result"), error: RudderErrorBody(code: "test", message: "error"),
+                                name: "session.upsert", payload: .object(["id": .string("s")]), eventId: 3, prev: 1, tip: 2)
+        var received = frame
+        received.receivedByteCount = 5_000
+        #expect(received == frame)
+        let bytes = try JSONEncoder().encode(received)
+        let fields = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        #expect(Set(fields.keys) == ["v", "id", "type", "method", "params", "result", "error", "name", "payload", "eventId", "prev", "tip"])
+        for decoded in [try JSONDecoder().decode(RudderFrame.self, from: bytes), try RudderFrame.decodeData(bytes)] {
+            #expect(decoded == received)
+            #expect(decoded.receivedByteCount == nil)
+        }
+    }
+
     /// Second review: the sample session's placeholder title comes as copy and is read through the wording, not `title`.
     @Test func aSessionTitleCopyTakesOverTheStoredTitle() throws {
         let json: RudderJSON = .object([
@@ -529,6 +545,53 @@ struct FrameTests {
         #expect(RudderModel(json: .object(["id": .string("m")]))?.isDefault == false)
     }
 
+    @Test func agentPresentationMetadataAndDirectory() throws {
+        RudderAgentDirectory.resetForTesting()
+        defer { RudderAgentDirectory.resetForTesting() }
+
+        let custom = try #require(RudderAgent(json: .object([
+            "id": .string("custom-acp"),
+            "label": .string("Custom ACP"),
+            "transport": .string("acp"),
+            "monogram": .string("CA"),
+            "brandColorHint": .string("indigo"),
+            "capabilities": .object([
+                "modesNamedByAgent": .bool(true),
+                "historyPaging": .string("whole"),
+                "modes": .array([
+                    .object([
+                        "id": .string("safe"),
+                        "label": .string("Safe"),
+                        "labels": .object(["zh-Hans": .string("安全模式"), "en": .string("Safe"), "empty": .string("")]),
+                        "descriptions": .object(["zh-Hans": .string("每次确认"), "en": .string("Asks first")]),
+                    ]),
+                ]),
+            ]),
+        ])))
+        #expect(custom.monogram == "CA")
+        #expect(custom.brandColorHint == "indigo")
+        #expect(custom.capabilities.modesNamedByAgent == true)
+        #expect(custom.capabilities.historyPaging == "whole")
+        #expect(custom.capabilities.modes[0].localizedLabels == ["zh-Hans": "安全模式", "en": "Safe"])
+        #expect(custom.capabilities.modes[0].localizedDescriptions == ["zh-Hans": "每次确认", "en": "Asks first"])
+
+        let legacy = try #require(RudderAgent(json: .object([
+            "id": .string("legacy-agent"),
+            "monogram": .string("   "),
+            "brandColorHint": .string(""),
+        ])))
+        #expect(legacy.monogram == nil)
+        #expect(legacy.brandColorHint == nil)
+        #expect(legacy.capabilities.modesNamedByAgent == nil)
+        #expect(legacy.capabilities.historyPaging == nil)
+
+        RudderAgentDirectory.register([custom])
+        #expect(RudderAgentDirectory.appearance(for: "custom-acp") == RudderAgentAppearance(label: "Custom ACP", monogram: "CA", brandColorHint: "indigo"))
+        #expect(RudderAgentDirectory.registeredIds.contains("custom-acp"))
+        RudderAgentDirectory.resetForTesting()
+        #expect(RudderAgentDirectory.appearance(for: "custom-acp") == nil)
+    }
+
     @Test func effortLevelsSortByStrengthThenAgentOrder() {
         #expect(RudderEffort.sorted(["xhigh", "high", "medium", "low"]) == ["low", "medium", "high", "xhigh"])
         #expect(RudderEffort.sorted(["ultra", "low", "turbo", "max", "minimal", "custom", "low"]) == ["minimal", "low", "max", "ultra", "turbo", "custom"])
@@ -575,6 +638,12 @@ struct FrameTests {
         ])))
         #expect(legacy.toolId == nil)
         #expect(legacy.cancelReason == nil)
+        #expect(legacy.risk == nil)
+        let risky = try #require(RudderPermission(json: .object([
+            "id": .string("p2"), "tool": .string("Bash"), "title": .string("Run"), "detail": .string("rm -rf x"),
+            "status": .string("pending"), "risk": .string("irreversible"),
+        ])))
+        #expect(risky.risk == "irreversible")
 
         let question = try #require(RudderQuestion(json: .object([
             "id": .string("q1"), "prompt": .string("Go?"), "status": .string("cancelled"), "cancelReason": .string("interrupted"),
@@ -714,5 +783,112 @@ struct FrameForwardCompatDecodingTests {
             "o": .object(["k": .array([.number(1), .string("x"), .null, .bool(false)])]), "a": .array([]), "e": .object([:]),
             "null": .null,
         ]))
+    }
+
+    private struct SplitMix64: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    @Test func batchUpsertEqualsRowByRowUpsert() {
+        for seed in 1...200 {
+            var rng = SplitMix64(state: UInt64(seed))
+            var existing: [RudderChatMessage] = []
+            var seq = 0
+            for index in 0..<Int.random(in: 0...30, using: &rng) {
+                seq += Int.random(in: 0...2, using: &rng)
+                existing.append(RudderChatMessage(id: "e\(index)", sessionId: "s", seq: seq, kind: "text", role: "user", text: "old"))
+            }
+            var batch: [RudderChatMessage] = []
+            for index in 0..<Int.random(in: 0...40, using: &rng) {
+                let id: String
+                switch Int.random(in: 0..<3, using: &rng) {
+                case 0 where !existing.isEmpty: id = "e\(Int.random(in: 0..<existing.count, using: &rng))"
+                case 1: id = "n\(Int.random(in: 0..<8, using: &rng))"
+                default: id = "u\(index)"
+                }
+                batch.append(RudderChatMessage(id: id, sessionId: "s", seq: Int.random(in: 0...(seq + 3), using: &rng), kind: "text", role: "assistant", text: "b\(index)"))
+            }
+            var one = existing, many = existing
+            for row in batch { RudderChatMessage.upsert(row, into: &one) }
+            RudderChatMessage.upsert(contentsOf: batch, into: &many)
+            #expect(one == many, "seed \(seed)")
+        }
+    }
+
+    @Test func batchUpsertOfAnOlderPageIsLinear() {
+        var messages = (0..<20_000).map { RudderChatMessage(id: "e\($0)", sessionId: "s", seq: 10_000 + $0, kind: "text", role: "user", text: "x") }
+        let older = (0..<2_000).map { RudderChatMessage(id: "o\($0)", sessionId: "s", seq: $0, kind: "text", role: "user", text: "x") }
+        let started = ContinuousClock.now
+        RudderChatMessage.upsert(contentsOf: older, into: &messages)
+        #expect(ContinuousClock.now - started < .milliseconds(500))
+        #expect(messages.count == 22_000)
+        #expect(messages.first?.id == "o0")
+    }
+
+    @Test func unguardedDoubleToIntConversionsRejectNonFiniteAndClampOversizedNumbers() {
+        #expect(RudderReasoning(json: .object(["startedAt": .number(.nan)])) == nil)
+        #expect(RudderReasoning(json: .object(["startedAt": .number(.infinity)])) == nil)
+        let badEnd = RudderReasoning(json: .object(["startedAt": .number(1000), "endedAt": .number(.nan)]))
+        #expect(badEnd?.endedAt == nil)
+        #expect(badEnd?.displaySeconds == nil)
+        #expect(RudderReasoning(startedAt: 0, endedAt: 1e30).displaySeconds == Int.max)
+        #expect(RudderReasoning(startedAt: 0, endedAt: .infinity).displaySeconds == nil)
+    }
+
+    @Test func binaryFrameRoundTripAndEmptyPayload() throws {
+        let frame = RudderFrame(id: "rpc-1", type: .result, result: .object(["bytes": .number(4)]))
+        let headerJSON = try JSONEncoder().encode(frame)
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        let encoded = try RudderBinaryFrame.encode(headerJSON: headerJSON, payload: payload)
+        #expect(RudderBinaryFrame.isBinary(encoded))
+        let decoded = try RudderBinaryFrame.decode(encoded)
+        #expect(decoded.id == "rpc-1")
+        #expect(decoded.type == .result)
+        #expect(decoded.result == .object(["bytes": .number(4)]))
+        #expect(decoded.binaryPayload == payload)
+
+        let emptyEncoded = try RudderBinaryFrame.encode(headerJSON: headerJSON, payload: Data())
+        let emptyDecoded = try RudderBinaryFrame.decode(emptyEncoded)
+        #expect(emptyDecoded.binaryPayload == Data())
+    }
+
+    @Test func binaryFrameRejectsNonMagicTruncatedAndOversizedHeaders() throws {
+        let jsonData = Data(#"{"v":1,"id":"1","type":"result"}"#.utf8)
+        #expect(!RudderBinaryFrame.isBinary(jsonData))
+        #expect(RudderBinaryFrame.headerSlice(jsonData) == nil)
+        #expect(throws: RudderBinaryFrameError.invalidMagic) {
+            _ = try RudderBinaryFrame.decode(jsonData)
+        }
+        let short = Data([0x00, 0x52, 0x42, 0x31, 0x00, 0x00, 0x01])
+        #expect(throws: RudderBinaryFrameError.invalidHeaderLength(short.count)) {
+            _ = try RudderBinaryFrame.decode(short)
+        }
+        var truncatedBody = Data([0x00, 0x52, 0x42, 0x31])
+        var len = UInt32(64).bigEndian
+        truncatedBody.append(Data(bytes: &len, count: 4))
+        truncatedBody.append(Data("{\"v\":1}".utf8))
+        #expect(throws: RudderBinaryFrameError.invalidHeaderLength(truncatedBody.count)) {
+            _ = try RudderBinaryFrame.decode(truncatedBody)
+        }
+        var oversized = Data([0x00, 0x52, 0x42, 0x31])
+        var tooBig = UInt32(RudderBinaryFrame.maxHeaderBytes + 1).bigEndian
+        oversized.append(Data(bytes: &tooBig, count: 4))
+        #expect(throws: RudderBinaryFrameError.invalidHeaderLength(oversized.count)) {
+            _ = try RudderBinaryFrame.decode(oversized)
+        }
+    }
+
+    @Test func binaryFrameHeaderSliceRecoversHeaderFromValidBinaryWrapper() throws {
+        let malformedHeader = Data(#"{"id":"bad-1","type":"result","broken":}"#.utf8)
+        let encoded = try RudderBinaryFrame.encode(headerJSON: malformedHeader, payload: Data([1, 2, 3]))
+        #expect(RudderBinaryFrame.isBinary(encoded))
+        #expect(RudderBinaryFrame.headerSlice(encoded) == malformedHeader)
     }
 }

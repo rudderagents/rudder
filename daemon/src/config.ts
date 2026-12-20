@@ -14,7 +14,7 @@ export const DEFAULT_DATA_DIR = defaultDataDir()
 export const DATA_DIR = process.env.RUDDER_HOME ?? DEFAULT_DATA_DIR
 /**
  * The deployed gateway (the push notes), the same one the App registers with (`RUDDER_PUSH_GATEWAY` in
- * ios/Config/Base.xcconfig). The only place the daemon names a service host.
+ * apps/apple/Config/Base.xcconfig). The only place the daemon names a service host.
  */
 export const DEFAULT_PUSH_GATEWAY = "https://push.rudderagents.com"
 /** RUDDER_PUSH_GATEWAY overrides the gateway; `off` means no lock-screen pushes. */
@@ -22,12 +22,32 @@ export const PUSH_GATEWAY =
   process.env.RUDDER_PUSH_GATEWAY === "off" ? null : process.env.RUDDER_PUSH_GATEWAY || DEFAULT_PUSH_GATEWAY
 export const DB_PATH = process.env.RUDDER_DB ?? join(DATA_DIR, "rudder.sqlite")
 export const PROTOCOL_NAME = "rudder"
-export const APP_VERSION = "1.0.0"
+export const RELEASE_VERSION = "1.1.0"
+/**
+ * `RUDDER_TEST_VERSION` lets the update acceptance script (scripts/update-acceptance.ts) make one binary report the version a
+ * fake Homebrew upgrade "installed". Test only: it is read once here and honoured only with RUDDER_TLS=0, the dev/test switch.
+ */
+/** Filled by `bun build --define RUDDER_BAKED_TEST_VERSION='"1.2.0"'` in acceptance builds; absent everywhere else. */
+declare const RUDDER_BAKED_TEST_VERSION: string | undefined
+const BAKED_TEST_VERSION: string | undefined = typeof RUDDER_BAKED_TEST_VERSION === "undefined" ? undefined : RUDDER_BAKED_TEST_VERSION
+const TEST_VERSION_RE = /^[0-9]+(\.[0-9]+)*$/
+export function appVersion(env: Record<string, string | undefined> = process.env, baked: string | undefined = BAKED_TEST_VERSION): string {
+  if (env.RUDDER_TLS !== "0") return RELEASE_VERSION
+  const override = env.RUDDER_TEST_VERSION?.trim()
+  if (override && TEST_VERSION_RE.test(override)) return override
+  const bakedVersion = baked?.trim()
+  return bakedVersion && TEST_VERSION_RE.test(bakedVersion) ? bakedVersion : RELEASE_VERSION
+}
+/** `RUDDER_TEST_CRASH_ON_START=<version>` makes exactly that version exit(70) at start (rollback acceptance); RUDDER_TLS=0 only. */
+export function crashOnStartRequested(env: Record<string, string | undefined>, version: string): boolean {
+  return env.RUDDER_TLS === "0" && env.RUDDER_TEST_CRASH_ON_START?.trim() === version
+}
+export const APP_VERSION = appVersion()
 /** Placeholder until the own domain is named; the one place the daemon's relay address lives. */
 export const DEFAULT_RELAY = "wss://relay.rudderagents.com"
 /**
- * The relay list is live (global Cloudflare, plus Hong Kong for CN) and validated end to end from a phone on
- * cellular (2026-11-09). On by default: with RUDDER_RELAY unset, a daemon
+ * The relay list is live (global Cloudflare plus Hong Kong, which CN phones try first) and validated end to end
+ * from a phone on cellular (2026-11-09). On by default: with RUDDER_RELAY unset, a daemon
  * dials DEFAULT_RELAY and then follows the relay list. `off` still opts out.
  */
 export const RELAY_ON_BY_DEFAULT = true
@@ -38,8 +58,40 @@ export const RELAY_ON_BY_DEFAULT = true
  */
 export const DEFAULT_RELAY_LIST = "https://api.rudderagents.com/v1/relays?scope=computer"
 
+/** The optional account service: `rudder login` and the account mailbox. */
+export const ACCOUNT_API = (process.env.RUDDER_ACCOUNT_API ?? "https://api.rudderagents.com").replace(/\/+$/, "")
 /** r75 blob lane (relay Worker `/v1/blob/:id`): `file.ship` PUTs here, `attachment.fetch` GETs from here. */
 export const BLOB_API = (process.env.RUDDER_BLOB_API ?? "https://api.rudderagents.com").replace(/\/+$/, "")
+export const DEFAULT_BLOB_BASES = [
+  BLOB_API,
+  "https://relay-hk.rudderagents.com",
+  "https://relay.rudderagents.com",
+] as const
+
+export function blobBaseFromRelay(relayBase: string): string | null {
+  try {
+    const parsed = new URL(relayBase)
+    if (parsed.protocol === "wss:") parsed.protocol = "https:"
+    else if (parsed.protocol === "ws:") parsed.protocol = "http:"
+    else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
+export function defaultAllowedBlobBases(value: string | undefined = process.env.RUDDER_RELAY, onByDefault = RELAY_ON_BY_DEFAULT): string[] {
+  const allowed = new Set<string>(DEFAULT_BLOB_BASES)
+  try {
+    for (const relay of relayBases(value, onByDefault)) {
+      const base = blobBaseFromRelay(relay)
+      if (base) allowed.add(base)
+    }
+  } catch {
+    // Ignore malformed RUDDER_RELAY here; config validation reports it elsewhere.
+  }
+  return [...allowed]
+}
 /** Thumbnails and screen-size copies (`file.thumb`, `file.get {variant: "screen"}`), 200 MB LRU. */
 export const THUMBS_DIR = join(DATA_DIR, "thumbs")
 

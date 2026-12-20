@@ -278,7 +278,7 @@ describe("r59 CLI", () => {
     }
     expect(await pair(deps, { json: false })).toBe(1)
     expect(asked).toEqual(["POST /local/pair"])
-    expect(errors[0]).toContain("a rudder answers on https://127.0.0.1:7749 but not on /nonexistent/rudder.sock")
+    expect(errors[0]).toContain("Rudder responded at https://127.0.0.1:7749, but not at /nonexistent/rudder.sock")
     expect("signal" in deps).toBe(false)
 
     // A socket path whose directory another user could write to, or that is not a socket, is refused before connect().

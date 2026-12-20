@@ -1,0 +1,326 @@
+{
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": false,
+        "audio": false,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "resume": {},
+        "close": {}
+      },
+      "auth": {}
+    },
+    "authMethods": [
+      {
+        "id": "cached_token",
+        "name": "cached_token",
+        "description": "Cached token from ~/.grok/auth.json"
+      },
+      {
+        "id": "grok.com",
+        "name": "Grok",
+        "description": "Sign in with Grok"
+      }
+    ],
+    "_meta": {
+      "agentVersion": "1.0.62",
+      "defaultAuthMethodId": "cached_token",
+      "modelState": {
+        "currentModelId": "grok-4.7",
+        "availableModels": [
+          {
+            "modelId": "grok-4.7",
+            "name": "Grok 4.7",
+            "_meta": {
+              "totalContextTokens": 256000,
+              "supportsReasoningEffort": true,
+              "reasoningEfforts": [
+                {
+                  "id": "xhigh",
+                  "value": "xhigh",
+                  "label": "Extra High",
+                  "default": false
+                },
+                {
+                  "id": "high",
+                  "value": "high",
+                  "label": "High",
+                  "default": true
+                },
+                {
+                  "id": "medium",
+                  "value": "medium",
+                  "label": "Medium",
+                  "default": false
+                },
+                {
+                  "id": "low",
+                  "value": "low",
+                  "label": "Low",
+                  "default": false
+                }
+              ],
+              "contextWindows": [
+                256000,
+                500000
+              ]
+            }
+          },
+          {
+            "modelId": "grok-4.5",
+            "name": "Grok 4.5",
+            "_meta": {
+              "totalContextTokens": 256000,
+              "supportsReasoningEffort": true,
+              "reasoningEfforts": [
+                {
+                  "id": "high",
+                  "value": "high",
+                  "label": "High",
+                  "default": true
+                },
+                {
+                  "id": "medium",
+                  "value": "medium",
+                  "label": "Medium",
+                  "default": false
+                },
+                {
+                  "id": "low",
+                  "value": "low",
+                  "label": "Low",
+                  "default": false
+                }
+              ],
+              "contextWindows": [
+                256000,
+                500000
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "newSession": {
+    "configOptions": [
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "grok-4.7",
+        "options": [
+          {
+            "value": "grok-4.7",
+            "name": "Grok 4.7"
+          },
+          {
+            "value": "grok-4.5",
+            "name": "Grok 4.5"
+          }
+        ]
+      },
+      {
+        "id": "reasoning_effort",
+        "name": "Reasoning Effort",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [
+          {
+            "value": "xhigh",
+            "name": "Extra High"
+          },
+          {
+            "value": "high",
+            "name": "High"
+          },
+          {
+            "value": "medium",
+            "name": "Medium"
+          },
+          {
+            "value": "low",
+            "name": "Low"
+          }
+        ]
+      }
+    ],
+    "_meta": {
+      "isGitRepo": false
+    }
+  },
+  "resumeResult": {},
+  "turns": {
+    "form": [
+      {
+        "request": {
+          "method": "elicitation/create",
+          "params": {
+            "mode": "form",
+            "message": "Which branch?",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "branch": {
+                  "type": "string",
+                  "title": "Branch"
+                }
+              },
+              "required": [
+                "branch"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "request": {
+          "method": "session/elicitation",
+          "params": {
+            "mode": "form",
+            "message": "Which branch?",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "branch": {
+                  "type": "string",
+                  "title": "Branch"
+                }
+              },
+              "required": [
+                "branch"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "request": {
+          "method": "_session/elicitation",
+          "params": {
+            "mode": "form",
+            "message": "Which branch?",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "branch": {
+                  "type": "string",
+                  "title": "Branch"
+                }
+              },
+              "required": [
+                "branch"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "result": {
+          "stopReason": "end_turn"
+        }
+      }
+    ],
+    "empty": [
+      {
+        "request": {
+          "method": "elicitation/create",
+          "params": {
+            "mode": "form",
+            "message": "Proceed?",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {}
+            }
+          }
+        }
+      },
+      {
+        "result": {
+          "stopReason": "end_turn"
+        }
+      }
+    ],
+    "url": [
+      {
+        "request": {
+          "method": "elicitation/create",
+          "params": {
+            "mode": "url",
+            "message": "Sign in",
+            "url": "https://example.com/auth"
+          }
+        }
+      },
+      {
+        "result": {
+          "stopReason": "end_turn"
+        }
+      }
+    ],
+    "late": [
+      {
+        "result": {
+          "stopReason": "end_turn"
+        },
+        "continue": true
+      },
+      {
+        "sleep": 50
+      },
+      {
+        "request": {
+          "method": "elicitation/create",
+          "params": {
+            "mode": "form",
+            "message": "Which branch?",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "branch": {
+                  "type": "string",
+                  "title": "Branch"
+                }
+              },
+              "required": [
+                "branch"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "request": {
+          "method": "session/elicitation",
+          "params": {
+            "mode": "form",
+            "message": "Which branch?",
+            "requestedSchema": {
+              "type": "object",
+              "properties": {
+                "branch": {
+                  "type": "string",
+                  "title": "Branch"
+                }
+              },
+              "required": [
+                "branch"
+              ]
+            }
+          }
+        }
+      }
+    ]
+  }
+}

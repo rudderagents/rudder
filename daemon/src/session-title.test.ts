@@ -12,6 +12,7 @@ import {
   shortTitle,
   subagentStep,
   titleFromMessage,
+  titleFromMessages,
   titleUnits,
 } from "./session-title"
 
@@ -70,6 +71,9 @@ describe("v112 short titles", () => {
     expect(commandTitle("requesting-code-review")).toBe("请求代码审查")
     expect(commandTitle("requesting-code-review", "en")).toBe("Code review request")
     expect(commandTitle("requesting-code-review", "zh-Hant")).toBe("請求程式碼審查")
+    expect(commandTitle("requesting-code-review", "de")).toBe("Code-Review anfragen")
+    expect(commandTitle("receiving-code-review", "en")).toBe("Address review comments")
+    expect(commandTitle("test-driven-development", "en")).toBe("Test-driven development")
     expect(commandTitle("deploy-preview")).toBe("运行命令")
     expect(commandTitle("deploy-preview", "en")).toBe("Deploy preview")
     expect(commandTitle("deploy-preview", "de")).toBe("Deploy preview")
@@ -99,5 +103,47 @@ describe("sub-agent steps", () => {
     expect(subagentStep("wait", "wait")).toBe("")
     expect(subagentStep("Subagent", "Agent")).toBe("")
     expect(subagentStep("   ", "Agent")).toBe("")
+  })
+})
+
+// 12-04 on the Mac: every session opened with a screenshot was named 「📎 photo-1.jpg」.
+describe("sessions opened with photos or files", () => {
+  test("the typed words name them, not the attachment lines", () => {
+    expect(titleFromMessage("📎 photo-1.jpg\n📎 photo-2.jpg\n滑不到最后一行")).toBe("滑不到最后一行")
+    expect(titleFromMessage("📎 photo-1.jpg")).toBe("")
+    expect(titleFromMessage("你想先改哪个页面\n→ 登录页")).toBe("")
+  })
+
+  test("a command's words name a session; a bare command or one argument does not", () => {
+    expect(titleFromMessages(["📎 image.png\n/superpowers:brainstorming 侧栏分不清会话"])).toBe("侧栏分不清会话")
+    expect(titleFromMessages(["/review 123", "看看登录页"])).toBe("登录页")
+    expect(titleFromMessages(["📎 image.png", "📎 image.png\n这页点不动"])).toBe("这页点不动")
+    expect(titleFromMessages(["📎 image.png", "/compact"])).toBeUndefined()
+  })
+})
+
+import { bgCommandTitle } from "./adapter/acp/dialects/antigravity"
+import { firstCommandLine } from "./session-title"
+
+describe("shell line continuation unfolding", () => {
+  test("firstCommandLine unfolds backslash continuations and drops dangling lone backslashes", () => {
+    expect(firstCommandLine("cd /path && \\\nmkdir /tmp/lock && xcodebuild test")).toBe("cd /path && mkdir /tmp/lock && xcodebuild test")
+    expect(firstCommandLine("FOO=1 \\\nswift test")).toBe("FOO=1 swift test")
+    expect(firstCommandLine("cd /path && \\")).toBe("cd /path &&")
+    expect(firstCommandLine("\\")).toBe("")
+  })
+
+  test("bgCommandTitle unfolds multiline CommandLine and falls back cleanly on lone backslash", () => {
+    expect(bgCommandTitle({
+      title: "ignored",
+      rawInput: { CommandLine: "cd /path && \\\nmkdir /tmp/lock && xcodebuild test" },
+    })).toBe("cd /path && mkdir /tmp/lock && xcodebuild test")
+    expect(bgCommandTitle({
+      title: "cd /path && \\",
+      rawInput: { CommandLine: "\\" },
+    })).toBe("cd /path &&")
+    expect(bgCommandTitle({
+      rawInput: { CommandLine: "FOO=1 \\\nswift test" },
+    })).toBe("FOO=1 swift test")
   })
 })

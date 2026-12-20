@@ -1,12 +1,135 @@
-import { basename } from "node:path"
 import type { PlanEntry, ToolKind, ToolStatus } from "./adapter/types"
-import { type AppLocale, appLocale } from "./app-locale"
-import { type LiveTurnEnd, RESULT_COPY_CHARS, SWIFT_REFERENCE_UNIX } from "./live-activity"
-import type { PhoneCopy } from "./phone-copy"
+import { appLocale } from "./app-locale"
+import { RESULT_COPY_CHARS, SWIFT_REFERENCE_UNIX, type LiveTurnEnd } from "./live-activity"
 import { AlertLadder, type LiveAlert } from "./live-alerts"
-import { AUTO_TITLE_COMMAND, commandTitle, isSubagentTool, subagentStep } from "./session-title"
-import { BAD_TICKET_REASONS, firstPromptLine, firstSentence, GATEWAY_TIMEOUT_MS, isPushTicket, type PushChanges, type LiveField, type PushReason, sealLive } from "./push"
+import {
+  type CardFsmConfig,
+  type CardFsmEffect,
+  type CardFsmEvent,
+  type CardFsmState,
+  type CardFrame,
+  type CardTimerKind,
+  createCardFsmState,
+  stepCardFsm,
+} from "./live-card/fsm"
+import { LiveCardWatchdog, type WatchdogCardSnapshot } from "./live-card/watchdog"
+import {
+  ACTIVITY_TOKEN,
+  ADOPT_HOLD_MS,
+  type AlertKind,
+  alertKey,
+  alertKind,
+  CARD_HEARTBEAT_MS,
+  CARD_RETRY_MS,
+  CARD_STALE_SECONDS,
+  CARD_SURE_MS,
+  type CardArc,
+  type CardPhase,
+  cardPhaseFor,
+  cardPhaseOf,
+  candidatesForTracks,
+  clip,
+  continueNotice,
+  DEFAULT_KEEP_SECONDS,
+  FOLLOW_HOLD_MS,
+  type Focus,
+  type FocusCandidate,
+  fail,
+  INLINE_RETRY_DELAY_MS,
+  KEEP_CHOICES,
+  LINGER_MS,
+  type LiveCardSyncDiagnostics,
+  type LiveCardSyncReply,
+  type LiveFallbackPayload,
+  type LiveNoticeFallback,
+  mapKind,
+  type OthersWait,
+  othersOf,
+  parseCardMeta,
+  parseLiveStart,
+  type PersistedCardMeta,
+  type PlanProgress,
+  pickFocus,
+  planProgress,
+  positionOf,
+  QUESTION_CHARS,
+  REASSERT_MS,
+  REGISTER_GRACE_MS,
+  RESULT_CHARS,
+  ROTATE_AFTER_MS,
+  readLiveStart,
+  relevance,
+  renderCardState,
+  requestOf,
+  START_DELAY_MS,
+  STEP_CHARS,
+  STOPPED_MS,
+  SUMMARY_CHARS,
+  stayMsForTrack,
+  swiftSeconds,
+  TITLE_CHARS,
+  type Track,
+  type TrackPhase,
+  waitNoticeKey,
+  YIELD_APPROVAL_MS,
+  YIELD_QUESTION_MS,
+} from "./live-card/model"
+import {
+  BAD_TICKET_REASONS,
+  dedupDevicesByEndpoint,
+  firstPromptLine,
+  firstSentence,
+  GATEWAY_TIMEOUT_MS,
+  isAndroidPushDevice,
+  isPushTicket,
+  MAX_TIMER_MS,
+  RETRY_AFTER_MAX_MS,
+  sealLive,
+} from "./push"
+import { isSubagentTool, subagentStep } from "./session-title"
 import type { DeviceRow, LiveCardRow, LiveStart, Store } from "./store"
+
+export {
+  ADOPT_HOLD_MS,
+  CARD_HEARTBEAT_MS,
+  CARD_RETRY_MS,
+  CARD_STALE_SECONDS,
+  CARD_SURE_MS,
+  type CardPhase,
+  continueNotice,
+  FOLLOW_HOLD_MS,
+  type Focus,
+  type FocusCandidate,
+  LINGER_MS,
+  type LiveCardSyncDiagnostics,
+  type LiveCardSyncReply,
+  type LiveFallbackPayload,
+  type LiveNoticeFallback,
+  type OthersWait,
+  othersOf,
+  parseLiveStart,
+  type PlanProgress,
+  pickFocus,
+  planProgress,
+  positionOf,
+  STOPPED_MS,
+  type Track,
+  YIELD_APPROVAL_MS,
+  YIELD_QUESTION_MS,
+}
+
+const DEFAULT_SYNC_PROBE_COOLDOWN_MS = 30_000
+const DEFAULT_PLAIN_RESET_RETRY_DELAY_MS = 150
+
+function isTransientConnectionReset(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.name === "TimeoutError" || error.name === "AbortError") return false
+  const code = (error as { code?: unknown }).code
+  if (code === "ECONNRESET" || code === "ECONNABORTED" || code === "EPIPE") return true
+  const causeCode = (error as { cause?: { code?: unknown } }).cause?.code
+  if (causeCode === "ECONNRESET" || causeCode === "ECONNABORTED" || causeCode === "EPIPE") return true
+  return /ECONNRESET|socket connection was closed|EPIPE|ECONNABORTED/i.test(error.message)
+}
 
 /**
  * One Live Activity per phone for this computer. The phone
@@ -17,258 +140,79 @@ import type { DeviceRow, LiveCardRow, LiveStart, Store } from "./store"
  * shows with its own phone's key at push time.
  */
 
-const KEEP_CHOICES = new Set([300, 900, 3600, 14400])
-const DEFAULT_KEEP_SECONDS = 900
-/**
- * This long without a push and the card says the computer is not responding. Five minutes: plain frames go at APNs
- * priority 5, which the phone may hold back for power, so the window leaves room for a held heartbeat and for one priority-10 frame (`CARD_SURE_MS`).
- */
-export const CARD_STALE_SECONDS = 300
-/** While a session runs or waits, a quiet card is pushed this often, well inside the stale window. */
-export const CARD_HEARTBEAT_MS = 60_000
-/**
- * Priority-5 frames carry no delivery promise. A frame this long after the card's last priority-10 one goes at 10,
- * so a live computer reaches the phone before the stale date even when every priority-5 frame is held. At most one
- * such frame per card every three minutes, which keeps the ActivityKit budget for the alerts.
- */
-export const CARD_SURE_MS = 180_000
-/** A frame lost to the network or a gateway 5xx is tried again this soon, not at the next heartbeat. */
-export const CARD_RETRY_MS = 15_000
-/**
- * v103: the followed session's 做完 (or a failure that took the card) holds this long before the card moves on to a
- * running session.
- */
-export const FOLLOW_HOLD_MS = 5 * 60_000
-/** v103: with everything finished the island keeps 「做完」 this long; the lock screen keeps the card for `keep_seconds`. */
-export const LINGER_MS = 5 * 60_000
-const ROTATE_AFTER_MS = (7 * 60 + 50) * 60 * 1000
-const ACTIVITY_TOKEN = /^[0-9a-fA-F]{32,400}$/
-const STEP_CHARS = 80
-const SUMMARY_CHARS = 120
-const RESULT_CHARS = 90
-const QUESTION_CHARS = 80
-const TITLE_CHARS = 60
-const PROJECT_CHARS = 40
-const PLAN_ITEM_CHARS = 60
-const PLAN_MAX = 999
-const OTHER_TITLES = 2
-const REGISTER_GRACE_MS = 60_000
-/** r70 1.2a: a phone that is open starts its own card when it sends; rudderd starts one only after this long without. */
-const START_DELAY_MS = 5_000
-/** After an approval or question cut a frame's post short, its state goes once more: the aborted post may still land later. */
-const REASSERT_MS = 3_000
-const ACCOUNT_ID = /^[\x21-\x7e]{1,128}$/
-
-type TrackPhase = "running" | "waiting" | "done" | "failed" | "interrupted"
-export type CardPhase = "running" | "waiting" | "done" | "failed" | "interrupted"
-
-export type Track = {
-  sessionId: string
-  phase: TrackPhase
-  prompt?: string
-  /** The turn is a continuation (origin agent_continue): its prompt line is the notice, in each phone's language. */
-  continuation?: boolean
-  turnStartedAt: number
-  lastEventAt: number
-  endedAt?: number
-  stepKind?: string
-  /** 11-19: 「agent」 while the step waits on a sub-agent; the phone words it 「等子 agent」, the description short. */
-  stepTool?: "agent"
-  stepPlain?: string
-  stepStartedAt?: number
-  stepToolId?: string
-  stepToolStatus?: ToolStatus
-  toolCount: number
-  started: Set<string>
-  completed: Set<string>
-  backgroundOpen: number
-  approval?: { requestId: string; tool: string; summary: string }
-  question?: { requestId: string; title: string; count: number }
-  /** When this stretch of waiting began (v79: the card gives way after `yieldAfter`). */
-  waitingSince?: number
-  /** When rudderd first saw the session: the order of the card's 「1/3」. */
-  seenAt: number
-  /** v103: the turn's task list, 「第 3/7 项」. */
-  plan?: PlanProgress
-  result?: string
-  /** A failed turn's result as phone copy; sealed beside `result` so the card words it in the phone's language. */
-  resultCopy?: PhoneCopy
-  reason?: PushReason
-  changes?: PushChanges
-  /**
-   * v115: the user stopped the turn. It stays a finished turn (`done`) for focus and stay, and goes out as
-   * 「已中断」 (`interrupted`) without an alert, as it leaves the notifications quiet.
-   */
-  stopped?: boolean
+async function sleepUntilAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return
+  await new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
-/** What `pickFocus` needs of a session. */
-export type FocusCandidate = {
-  sessionId: string
-  phase: TrackPhase
-  waitingOn?: "approval" | "question"
-  waitingSince?: number
-  lastEventAt: number
-  endedAt?: number
-  /** `Track.seenAt`: the order of the card's 「1/3」. */
-  seenAt?: number
-}
+class TimerMap {
+  private readonly handles = new Map<CardTimerKind, ReturnType<typeof setTimeout>>()
 
-/**
- * v79: how long a waiting session keeps the card's main area once it was told. After that a running session takes it
- * and the waiting one stays counted in the bottom line (「N 个在等你」). An approval blocks the agent, so it holds longer.
- */
-export const YIELD_QUESTION_MS = 5 * 60_000
-export const YIELD_APPROVAL_MS = 15 * 60_000
-
-function yielded(candidate: FocusCandidate, now: number): boolean {
-  if (candidate.phase !== "waiting" || candidate.waitingSince === undefined) return false
-  return now - candidate.waitingSince >= (candidate.waitingOn === "approval" ? YIELD_APPROVAL_MS : YIELD_QUESTION_MS)
-}
-
-export type Focus = { sessionId: string; since: number }
-
-function rank(candidate: FocusCandidate, now: number, holdMs: number): number {
-  // Past its hold it ranks under running, over done: alone it keeps the card, beside running work it gives way.
-  if (yielded(candidate, now)) return 0.5
-  if (candidate.phase === "waiting") return candidate.waitingOn === "question" ? 3 : 4
-  // v103: a failure takes the card for its hold, then it is a finished turn like any other.
-  if (candidate.phase === "failed") return (candidate.endedAt ?? candidate.lastEventAt) + holdMs > now ? 2 : 0
-  if (candidate.phase === "running") return 1
-  if (candidate.phase === "done") return 0
-  return -1
-}
-
-/**
- * Approval > question > failure (for `holdMs`) take the card at once, first come first
- * served, and the one shown keeps it among equals (its buttons stay put; a second goes out as a notification).
- * Otherwise the card follows `follow`, the session the phone last sent to, until its turn ends; its 做完 then holds
- * `holdMs` before the card follows the running session with the latest event. Running sessions never rotate: the one
- * shown stays. `candidates` must already exclude finished sessions past their stay.
- */
-export function pickFocus(
-  candidates: FocusCandidate[],
-  current: Focus | undefined,
-  now: number,
-  follow?: string,
-  holdMs = FOLLOW_HOLD_MS,
-): string | undefined {
-  const live = candidates.filter((candidate) => rank(candidate, now, holdMs) >= 0)
-  if (live.length === 0) return undefined
-  const top = Math.max(...live.map((candidate) => rank(candidate, now, holdMs)))
-  if (top >= 2) {
-    const best = live.filter((candidate) => rank(candidate, now, holdMs) === top)
-    const shown = current ? best.find((candidate) => candidate.sessionId === current.sessionId) : undefined
-    if (shown) return shown.sessionId
-    const since = (candidate: FocusCandidate) => (top === 2 ? candidate.endedAt : candidate.waitingSince) ?? candidate.lastEventAt
-    return best.reduce((a, b) => (since(b) < since(a) ? b : a)).sessionId
+  arm(kind: CardTimerKind, deadlineMs: number, now: () => number, onFire: () => void) {
+    this.clear(kind)
+    const schedule = (remaining: number) => {
+      const safeRemaining = Number.isFinite(remaining) ? remaining : 0
+      const delay = Math.max(0, Math.min(safeRemaining, MAX_TIMER_MS))
+      const timer = setTimeout(() => {
+        if (this.handles.get(kind) !== timer) return
+        if (safeRemaining > MAX_TIMER_MS) {
+          schedule(deadlineMs - now())
+          return
+        }
+        this.handles.delete(kind)
+        onFire()
+      }, delay)
+      timer.unref?.()
+      this.handles.set(kind, timer)
+    }
+    schedule(deadlineMs - now())
   }
-  const followed = follow ? live.find((candidate) => candidate.sessionId === follow) : undefined
-  if (followed?.phase === "running") return followed.sessionId
-  if (followed && (followed.phase === "done" || followed.phase === "failed") && (followed.endedAt ?? 0) + holdMs > now) return followed.sessionId
-  // Running work first; a wait past its v79 hold only when nothing runs.
-  const running = live.filter((candidate) => candidate.phase === "running")
-  const pool = running.length > 0 ? running : live.filter((candidate) => candidate.phase === "waiting")
-  if (pool.length > 0) {
-    const kept = pool.find((candidate) => candidate.sessionId === follow) ?? pool.find((candidate) => candidate.sessionId === current?.sessionId)
-    if (kept) return kept.sessionId
-    return pool.reduce((a, b) => (b.lastEventAt > a.lastEventAt ? b : a)).sessionId
+
+  clear(kind: CardTimerKind) {
+    const timer = this.handles.get(kind)
+    if (timer) clearTimeout(timer)
+    this.handles.delete(kind)
   }
-  if (followed) return followed.sessionId
-  const ended = (candidate: FocusCandidate) => candidate.endedAt ?? candidate.lastEventAt
-  return live.reduce((a, b) => (ended(b) > ended(a) ? b : a)).sessionId
-}
 
-/** v103 「1/3」: where the shown session sits among the card's sessions, in the order rudderd first saw them. */
-export function positionOf(candidates: FocusCandidate[], focus: string): { position: number; total: number } | undefined {
-  const ordered = [...candidates].sort((a, b) => (a.seenAt ?? a.lastEventAt) - (b.seenAt ?? b.lastEventAt) || (a.sessionId < b.sessionId ? -1 : 1))
-  const index = ordered.findIndex((candidate) => candidate.sessionId === focus)
-  return index < 0 ? undefined : { position: index + 1, total: ordered.length }
-}
-
-export type PlanProgress = { index: number; total: number; item?: string }
-
-/**
- * v103 「第 3/7 项 · 补测试」: the item in progress, else the first not yet done, out of all; every item done reads the
- * last. No item text then.
- */
-export function planProgress(entries: PlanEntry[]): PlanProgress | undefined {
-  if (entries.length === 0) return undefined
-  const total = Math.min(PLAN_MAX, entries.length)
-  let index = entries.findIndex((entry) => entry.status === "in_progress")
-  if (index < 0) index = entries.findIndex((entry) => entry.status !== "completed")
-  if (index < 0) return { index: total, total }
-  const item = clip(entries[index]!.content.replace(/\s+/g, " ").trim(), PLAN_ITEM_CHARS)
-  return { index: Math.min(total, index + 1), total, ...(item ? { item } : {}) }
-}
-
-export type OthersWait = { sessionId: string; kind: "question" | "approval" }
-
-/**
- * fB1's 「另外 N 个在跑 · 标题 · 标题」: the other running or waiting sessions, latest event first. v79: `wait` is the
- * one of them that has waited longest — the card's 「N 个在等你 · 最早：…」 line names it and a tap opens it.
- */
-export function othersOf(
-  candidates: FocusCandidate[],
-  focus: string | undefined,
-  withWait = true,
-): { count: number; waiting: number; sessionIds: string[]; wait?: OthersWait } {
-  const rest = candidates
-    .filter((candidate) => candidate.sessionId !== focus && (candidate.phase === "running" || candidate.phase === "waiting"))
-    .sort((a, b) => b.lastEventAt - a.lastEventAt)
-  const waiting = rest.filter((candidate) => candidate.phase === "waiting")
-  const since = (candidate: FocusCandidate) => candidate.waitingSince ?? candidate.lastEventAt
-  const earliest = withWait && waiting.length > 0 ? waiting.reduce((a, b) => (since(b) < since(a) ? b : a)) : undefined
-  // With a 在等你 line the waiting ones are named there; 「另外 N 个在跑」 names only the running ones.
-  const named = earliest ? rest.filter((candidate) => candidate.phase === "running") : rest
-  return {
-    count: rest.length,
-    waiting: waiting.length,
-    sessionIds: named.slice(0, OTHER_TITLES).map((candidate) => candidate.sessionId),
-    ...(earliest ? { wait: { sessionId: earliest.sessionId, kind: earliest.waitingOn ?? "question" } } : {}),
+  clearAll() {
+    for (const timer of this.handles.values()) clearTimeout(timer)
+    this.handles.clear()
   }
+
+  has(kind: CardTimerKind): boolean {
+    return this.handles.has(kind)
+  }
+
+  activeCount(): number {
+    return this.handles.size
+  }
+}
+
+type CardFramePayload = {
+  row: LiveCardRow
+  state: Record<string, unknown>
 }
 
 type Card = {
-  seq: number
-  focus?: Focus
-  /** The last focus key an alert went out for (`session:request` / `session:done:t`). One alert per thing. */
-  alerted?: string
-  timer: ReturnType<typeof setTimeout> | null
-  heartbeat: ReturnType<typeof setTimeout> | null
-  retryTimer?: ReturnType<typeof setTimeout>
-  retryFailures?: number
-  dismiss: ReturnType<typeof setTimeout> | null
-  rotate: ReturnType<typeof setTimeout> | null
-  lastSentAt: number
-  /** Settles once nothing is in flight and nothing waits. */
-  chain: Promise<void>
-  /** The one frame waiting for the post in flight. A newer frame replaces it: each carries the whole state. */
-  pending?: Frame
-  inflight?: { urgent: boolean; abort: AbortController }
-  /** Updates the gateway accepted for this card. */
-  sent?: number
-  reassert?: ReturnType<typeof setTimeout> | null
-  failure?: string
-  /** When the gateway last took a priority-10 frame for this card (or when the card was made). */
-  lastSureAt: number
-  /** The request the phone could still be showing until it receives a clearing frame. */
-  asked?: string
-  gen: number
-}
-
-/** A rendered update. `urgent` (an approval or question on the card) cuts a slower frame's post short. */
-type Frame = {
-  row: LiveCardRow
-  state: Record<string, unknown>
-  forceSure: boolean
-  kind: AlertKind | undefined
-  focus: string
-  gen: number
-  busy: boolean
-  urgent: boolean
-  /** It aborted another frame's post (`enqueue`). */
-  cutShort?: boolean
+  deviceKey: string
+  fsm: CardFsmState<CardFramePayload>
+  arc?: CardArc
+  timers: TimerMap
+  abort?: AbortController
+  previousAlert?: { noticeKey: string; done: Promise<void> }
+  settledWaiters: Array<() => void>
+  endWaiters: Array<{ row: LiveCardRow; resolve: (ended: boolean) => void }>
 }
 
 export type LiveCardOptions = {
@@ -295,9 +239,21 @@ export type LiveCardOptions = {
   /** 7h50: the phone ends this card and starts a new one (ActivityKit's 8-hour cap). */
   onRotate?: (deviceKey: string) => void
   onTicketDropped?: (device: DeviceRow, reason: string) => void
+  /** Delay before one immediate inline retry when a gateway request throws a network error (default 1000ms). */
+  inlineRetryDelayMs?: number
+  /** Notified whenever a Live Activity push response includes an opaque gateway `endpoint`. */
+  onEndpointResolved?: (deviceId: string, ticket: string, endpoint: string) => void
   /** The name hello shows; sealed into a card rudderd starts (r70 1.2a). */
   machineName?: () => string
   startDelayMs?: number
+  /** How often the live-card liveness watchdog sweeps active cards (default 60s; 0 disables). */
+  watchdogIntervalMs?: number
+  /** Threshold after lastPushAt before watchdog flags silent push stall (default >= 90s). */
+  watchdogStaleThresholdMs?: number
+  /** Minimum cooldown between foreground sync APNs recovery probes per card (default 30s). */
+  syncProbeCooldownMs?: number
+  /** Delay before one inline retry on transient ECONNRESET for plain updates (default 150ms). */
+  plainResetRetryDelayMs?: number
 }
 
 type RegisterInput = {
@@ -306,18 +262,46 @@ type RegisterInput = {
   keepSeconds: number
   locale: string
   deviceKey: string | undefined
+  startedAt?: number
 }
 
-/** The fallback notification a card stood in for: sent if a push to the card fails before it is settled. */
-type Fallback = { sessionId: string; send: () => void }
+type SyncInput = {
+  deviceKey: string | undefined
+  activityId: string | null
+  stale: boolean
+  startedAt?: number
+}
+
+type Notice = {
+  sessionId: string
+  result: boolean
+  /** A missing device is routed to a banner, even if it registers or takes focus later. */
+  cards: Map<string, "pending" | "accepted">
+  send?: (deviceKey: string) => void
+  prepareFallback?: (deviceKey: string) => LiveFallbackPayload | null
+  onFallbackDelivered?: (deviceKey: string) => void
+  atomicFallback?: boolean
+  retired?: boolean
+}
+
+type PostOutcome =
+  | { status: "superseded" }
+  | { status: "ok"; phase?: CardPhase; liveGone: boolean }
+  | {
+      status: "failed"
+      error: string
+      retryable: boolean
+      retryAfterMs?: number | null
+      dropCard?: boolean
+      stopPending?: boolean
+      noticeKey?: string
+      skipFallback?: boolean
+      delegated?: boolean
+    }
 
 export class LiveCardNotifier {
   private readonly fetch: typeof fetch
-  private readonly coalesceMs: number
-  private readonly minStepIntervalMs: number
-  private readonly heartbeatMs: number
-  private readonly sureMs: number
-  private readonly retryMs: number
+  private readonly fsmConfig: CardFsmConfig
   private readonly rotateAfterMs: number
   private readonly holdMs: number
   private readonly lingerMs: number
@@ -329,80 +313,324 @@ export class LiveCardNotifier {
   private readonly tracks = new Map<string, Track>()
   private trackPruneTimer?: ReturnType<typeof setTimeout>
   private readonly cards = new Map<string, Card>()
-  private readonly fallbacks = new Map<string, Fallback>()
-  /** Results a card carried (fB3): the done / failed notification is not sent for these. */
-  private readonly carried = new Map<string, "pending" | "ok">()
+  private readonly notices = new Map<string, Notice>()
   /** The deployed gateway may predate the 等你回答 alert (B-4); after one refusal, questions alert without it. */
   private questionAlertRefused = false
   /** The deployed gateway may predate `titleKey` / `bodyKey`; after one refusal, alerts go as the paired language's text. */
   private readonly ladder: AlertLadder
   /** The deployed gateway predates v79's `others.wait`; after one refusal, cards go without it until restart. */
   private waitRefused = false
+  private summaryRefused = false
   /** r70 1.2a: phones whose card rudderd started this busy stretch (no activity token yet), and starts waiting to go. */
   private readonly startSent = new Set<string>()
+  private cachedStartablesRev = -1
+  private cachedDevices: DeviceRow[] = []
+  private cachedStartables = new Map<string, LiveStart | undefined>()
   private readonly startTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Android phones whose start is on its way: a second one would restart the card that start is about to open. */
+  private readonly starting = new Set<string>()
+  /** Counts the session events `touchAll` reported, so a start or an end can tell whether one came during its request. */
+  private touches = 0
+  /** `updatedAt` (ms) of the last frame rendered for an Android phone. */
+  private lastUpdatedAt = 0
   /** The deployed gateway predates push-to-start: stop asking until restart. */
   private startRefused = false
+  /** The deployed gateway rejects `fallback` / `deliveryId` / `scope`; stop attaching until restart. */
+  private fallbackRefused = false
+  private scopeRefused = false
+  private closed = false
+  private readonly inlineRetryDelayMs: number
+  private readonly plainResetRetryDelayMs: number
+  private readonly syncProbeCooldownMs: number
   private readonly startDelayMs: number
-  private readonly reassertMs: number
+  private readonly watchdog: LiveCardWatchdog
 
   constructor(
     private readonly store: Store,
     private readonly options: LiveCardOptions,
   ) {
     this.fetch = options.fetch ?? fetch
-    this.coalesceMs = options.coalesceMs ?? 1000
-    this.minStepIntervalMs = options.minStepIntervalMs ?? 2000
-    this.heartbeatMs = options.heartbeatMs ?? CARD_HEARTBEAT_MS
-    this.sureMs = options.sureMs ?? CARD_SURE_MS
-    this.retryMs = options.retryMs ?? CARD_RETRY_MS
+    this.fsmConfig = {
+      coalesceMs: options.coalesceMs ?? 1000,
+      minStepIntervalMs: options.minStepIntervalMs ?? 2000,
+      heartbeatMs: options.heartbeatMs ?? CARD_HEARTBEAT_MS,
+      sureMs: options.sureMs ?? CARD_SURE_MS,
+      retryMs: options.retryMs ?? CARD_RETRY_MS,
+      reassertMs: options.reassertMs ?? REASSERT_MS,
+    }
     this.rotateAfterMs = options.rotateAfterMs ?? ROTATE_AFTER_MS
     this.holdMs = options.holdMs ?? FOLLOW_HOLD_MS
     this.lingerMs = options.lingerMs ?? LINGER_MS
     this.requestTimeoutMs = options.requestTimeoutMs ?? GATEWAY_TIMEOUT_MS
-    this.reassertMs = options.reassertMs ?? REASSERT_MS
     this.now = options.now ?? Date.now
     this.log = options.log ?? ((line) => console.warn(line))
     this.ladder = new AlertLadder((line) => this.log(`live-card: ${line}`))
+    this.inlineRetryDelayMs = options.inlineRetryDelayMs ?? INLINE_RETRY_DELAY_MS
+    this.plainResetRetryDelayMs = options.plainResetRetryDelayMs ?? DEFAULT_PLAIN_RESET_RETRY_DELAY_MS
+    this.syncProbeCooldownMs = options.syncProbeCooldownMs ?? DEFAULT_SYNC_PROBE_COOLDOWN_MS
     this.startDelayMs = options.startDelayMs ?? START_DELAY_MS
+    this.watchdog = new LiveCardWatchdog({
+      intervalMs: options.watchdogIntervalMs,
+      staleThresholdMs: options.watchdogStaleThresholdMs ?? Math.max(90_000, this.fsmConfig.heartbeatMs + 30_000),
+      now: this.now,
+      log: this.log,
+      audit: () => this.watchdogSnapshots(),
+      onHeal: (deviceKey) => {
+        const card = this.cards.get(deviceKey)
+        if (!card || this.closed) return
+        if (card.fsm.failure !== undefined) card.fsm.failure = undefined
+        this.dispatchCard(card, { type: "WatchdogHeal" })
+      },
+    })
   }
 
   // MARK: phone
 
-  register(input: RegisterInput): { ok: true } {
+  register(input: RegisterInput): LiveCardSyncReply {
     if (!input.deviceKey) fail("device key required", "unauthorized")
     if (!ACTIVITY_TOKEN.test(input.pushToken)) fail("pushToken must be 32–400 hex characters", "invalid")
     if (!input.activityId) fail("activityId required", "invalid")
+    const now = this.now()
     const keep = KEEP_CHOICES.has(input.keepSeconds) ? input.keepSeconds : DEFAULT_KEEP_SECONDS
     const locale = appLocale(input.locale)
-    const previous = this.store.liveCard(input.deviceKey)
-    this.startSent.delete(input.deviceKey)
-    this.cancelStart(input.deviceKey)
-    const same = previous?.push_token === input.pushToken
-    this.store.putLiveCard({
-      device_key: input.deviceKey,
+    const deviceKey = input.deviceKey
+    const previous = this.store.liveCard(deviceKey)
+    const previousAlert = this.outstandingAlert(deviceKey)
+    this.startSent.delete(deviceKey)
+    this.cancelStart(deviceKey)
+    // An Android phone has one card token per computer, so the next card can arrive while the last one's end is under way.
+    const reused = previous?.push_token === input.pushToken
+    const reopened = reused && this.cards.get(deviceKey)?.fsm.phase === "ending" && this.android(deviceKey)
+    const same = reused && !reopened
+    const hydratedMeta = same && previous ? parseCardMeta(previous.state) : null
+    const row: LiveCardRow = {
+      device_key: deviceKey,
       activity_id: input.activityId,
       push_token: input.pushToken,
       keep_seconds: keep,
       locale,
-      started_at: same && previous ? previous.started_at : this.now(),
+      started_at: same && previous ? previous.started_at : Math.max(now, reopened && previous ? previous.started_at + 1 : 0),
       focus_session: same && previous ? previous.focus_session : null,
       state: same && previous ? previous.state : null,
-    })
-    if (previous && !same) void this.postEnd(previous)
-    if (!same) this.resetCard(input.deviceKey)
-    this.armRotate(input.deviceKey)
+    }
+    const existingCard = same ? this.cards.get(deviceKey) : undefined
+    const initialCandidates = this.candidates(row)
+    const initialFocus = pickFocus(initialCandidates, existingCard?.fsm.focus, now, this.follow, this.holdMs)
+    const currentSeq = same ? Math.max(existingCard?.fsm.seq ?? 0, hydratedMeta?.seq ?? 0) : 0
+    const cardStartedAt = input.startedAt ?? row.started_at
+    const pastGrace = now - cardStartedAt >= REGISTER_GRACE_MS || (same && currentSeq > 0)
+    const adopting = same && existingCard?.fsm.phase === "adopting"
+    if (!initialFocus && !adopting && pastGrace) {
+      if (previous && !reused) {
+        if (previousAlert) {
+          void previousAlert.done.then(() => {
+            if (!this.closed) void this.postEnd(previous)
+          })
+        } else {
+          void this.postEnd(previous)
+        }
+      }
+      if (same && previous) {
+        this.drop(previous)
+      } else {
+        this.store.deleteLiveCard(deviceKey)
+        this.retireCard(deviceKey)
+      }
+      const dismissAtMs = this.lockDismissal(row)
+      return {
+        ok: true,
+        action: "end",
+        ...(dismissAtMs !== undefined ? { dismissAtMs } : {}),
+        diagnostics: this.diagnostics(existingCard, initialCandidates.length, null, null),
+      }
+    }
+    this.store.putLiveCard(row)
+    if (!same) this.resetCard(deviceKey)
+    const current = this.card(deviceKey)
+    if (same && hydratedMeta && current.fsm.seq === 0) this.hydrateMeta(current, hydratedMeta)
+    if (!same && previousAlert) {
+      current.previousAlert = previousAlert
+      this.dispatchCard(current, { type: "WaitPreviousAlert", noticeKey: previousAlert.noticeKey })
+    }
+    this.armRotate(deviceKey)
     if (this.trackPruneTimer) this.pruneTracks(this.store.listLiveCards())
-    // A fresh card shows the computer as it is now (the session the phone just sent is already a track).
-    this.schedule(input.deviceKey, !same)
-    return { ok: true }
+    // A token rotation does not cancel an already transmitted alert. Wait for its outcome before retrying it
+    // on the replacement or sending a banner for an event the replacement no longer shows.
+    const refresh = () => {
+      if (this.closed || this.cards.get(deviceKey) !== current) return
+      current.previousAlert = undefined
+      if (current.fsm.phase === "waiting_previous_alert") {
+        this.dispatchCard(current, { type: "PreviousAlertSettled", urgentRefresh: !same })
+      } else if (current.fsm.phase === "ending") {
+        this.dispatchCard(current, { type: "PreviousAlertSettled", urgentRefresh: false })
+        return
+      } else {
+        this.schedule(deviceKey, !same)
+      }
+      if (!same) {
+        const replacement = current.fsm.pending?.noticeKey
+        for (const key of this.notices.keys()) {
+          if (key !== replacement) this.fallback(key, deviceKey)
+        }
+      }
+    }
+    if (!same && previousAlert) void previousAlert.done.then(refresh)
+    else if (!current.previousAlert) refresh()
+    if (previous && !reused) {
+      if (previousAlert) {
+        void previousAlert.done.then(() => {
+          if (!this.closed) void this.postEnd(previous)
+        })
+      } else {
+        void this.postEnd(previous)
+      }
+    }
+    const postRow = this.store.liveCard(deviceKey) ?? row
+    const postCard = this.cards.get(deviceKey) ?? current
+    const postCandidates = this.candidates(postRow)
+    const postFocus = pickFocus(postCandidates, postCard.fsm.focus, this.now(), this.follow, this.holdMs)
+    if (postFocus) {
+      const track = this.tracks.get(postFocus)
+      const phase = track ? cardPhaseFor(track) : null
+      if (!postCard.fsm.focus || postCard.fsm.focus.sessionId !== postFocus) {
+        postCard.fsm.focus = { sessionId: postFocus, since: this.now() }
+      }
+      const state = this.render(postRow, postCard, false, postCandidates)
+      return {
+        ok: true,
+        action: "update",
+        state,
+        diagnostics: this.diagnostics(postCard, postCandidates.length, postFocus, phase),
+      }
+    }
+    return {
+      ok: true,
+      action: "keep",
+      diagnostics: this.diagnostics(postCard, postCandidates.length, null, null),
+    }
+  }
+
+  /**
+   * Bi-directional reconciliation called when the phone comes online / foregrounds or detects a stale card.
+   * Cleans up mismatched or orphaned server rows, ends zombie cards with no active focus, or returns a fresh
+   * rendered frame (and triggers an APNs push when `stale` is true).
+   */
+  sync(input: SyncInput): LiveCardSyncReply {
+    if (!input.deviceKey) fail("device key required", "unauthorized")
+    const deviceKey = input.deviceKey
+    const now = this.now()
+    const row = this.store.liveCard(deviceKey)
+    if (input.activityId === null) {
+      if (row) this.drop(row)
+      const synthetic: LiveCardRow = {
+        device_key: deviceKey,
+        activity_id: "",
+        push_token: "",
+        keep_seconds: DEFAULT_KEEP_SECONDS,
+        locale: "zh-Hans",
+        started_at: now,
+        focus_session: null,
+        state: null,
+      }
+      const candidates = this.candidates(synthetic)
+      const focus = pickFocus(candidates, undefined, now, this.follow, this.holdMs)
+      const track = focus ? this.tracks.get(focus) : undefined
+      return {
+        ok: true,
+        action: "keep",
+        diagnostics: this.diagnostics(undefined, candidates.length, focus ?? null, track ? cardPhaseFor(track) : null),
+      }
+    }
+    if ((row && row.activity_id !== input.activityId) || !row) {
+      const refRow: LiveCardRow = row ?? {
+        device_key: deviceKey,
+        activity_id: input.activityId,
+        push_token: "",
+        keep_seconds: DEFAULT_KEEP_SECONDS,
+        locale: "zh-Hans",
+        started_at: input.startedAt ?? now,
+        focus_session: null,
+        state: null,
+      }
+      if (row) {
+        this.drop(row)
+        if (!this.android(deviceKey)) void this.postEnd(row)
+      }
+      const candidates = this.candidates(refRow)
+      const focus = pickFocus(candidates, undefined, now, this.follow, this.holdMs)
+      const track = focus ? this.tracks.get(focus) : undefined
+      const pastGrace = input.startedAt !== undefined && now - input.startedAt >= REGISTER_GRACE_MS
+      if (!focus && pastGrace) {
+        const dismissAtMs = this.lockDismissal(refRow)
+        return {
+          ok: true,
+          action: "end",
+          ...(dismissAtMs !== undefined ? { dismissAtMs } : {}),
+          diagnostics: this.diagnostics(undefined, candidates.length, null, null),
+        }
+      }
+      return {
+        ok: true,
+        action: "reregister",
+        diagnostics: this.diagnostics(undefined, candidates.length, focus ?? null, track ? cardPhaseFor(track) : null),
+      }
+    }
+    const card = this.card(deviceKey)
+    if (card.fsm.seq === 0) this.hydrateMeta(card, parseCardMeta(row.state))
+    const candidates = this.candidates(row)
+    const focus = pickFocus(candidates, card.fsm.focus, now, this.follow, this.holdMs)
+    if (!focus) {
+      const cardStartedAt = input.startedAt ?? row.started_at
+      const inGrace = card.fsm.seq === 0 && cardStartedAt + REGISTER_GRACE_MS > now
+      if (card.fsm.phase === "adopting" || inGrace) {
+        return {
+          ok: true,
+          action: "keep",
+          diagnostics: this.diagnostics(card, candidates.length, null, null),
+        }
+      }
+      const dismissAtMs = this.lockDismissal(row)
+      this.drop(row)
+      return {
+        ok: true,
+        action: "end",
+        ...(dismissAtMs !== undefined ? { dismissAtMs } : {}),
+        diagnostics: this.diagnostics(card, candidates.length, null, null),
+      }
+    }
+    const track = this.tracks.get(focus)!
+    if (card.fsm.phase === "adopting") {
+      this.dispatchCard(card, { type: "ClearAdopting" })
+    }
+    if (card.fsm.focus?.sessionId !== focus) card.fsm.focus = { sessionId: focus, since: now }
+    const state = this.render(row, card, false, candidates)
+    if (input.stale) {
+      this.schedule(deviceKey, true, true)
+    } else if (card.fsm.phase === "idle" && this.hasValidTicket(deviceKey)) {
+      const hasError = Boolean(card.fsm.lastError)
+      const staleByAge =
+        card.fsm.lastPushAt !== undefined &&
+        now - card.fsm.lastPushAt >= Math.max(this.fsmConfig.heartbeatMs, this.fsmConfig.sureMs)
+      const cooldownElapsed =
+        card.fsm.lastSyncProbeAt === undefined || now - card.fsm.lastSyncProbeAt >= this.syncProbeCooldownMs
+      if ((hasError || staleByAge) && cooldownElapsed) {
+        card.fsm.lastSyncProbeAt = now
+        if (card.fsm.failure !== undefined) card.fsm.failure = undefined
+        this.schedule(deviceKey, true, true)
+      }
+    }
+    return {
+      ok: true,
+      action: "update",
+      state,
+      diagnostics: this.diagnostics(card, candidates.length, focus, cardPhaseFor(track)),
+    }
   }
 
   async end(activityId: string): Promise<{ ok: true }> {
     const row = this.store.liveCardByActivity(activityId)
     if (!row) return { ok: true }
-    await this.postEnd(row)
-    this.drop(row)
+    await this.endAndDrop(row)
     return { ok: true }
   }
 
@@ -417,12 +645,14 @@ export class LiveCardNotifier {
     const track = this.track(sessionId, true)!
     Object.assign(track, {
       phase: "running" as TrackPhase,
+      stalled: undefined,
       // A continuation's text is the agent's own summary (Codex: "Subagent finished: …"), not something the user asked.
       prompt: options.continuation ? undefined : firstPromptLine(prompt),
       continuation: options.continuation === true,
       turnStartedAt: now,
       lastEventAt: now,
       endedAt: undefined,
+      resultNoticeKey: undefined,
       stepKind: undefined,
       stepTool: undefined,
       stepPlain: undefined,
@@ -444,7 +674,7 @@ export class LiveCardNotifier {
     })
     // v103: the card follows what you last sent; an agent's own continuation does not move it.
     if (!options.continuation) this.follow = sessionId
-    this.carried.delete(sessionId)
+    this.clearNotices(sessionId, true)
     this.touchAll(false)
   }
 
@@ -462,7 +692,7 @@ export class LiveCardNotifier {
 
   tool(sessionId: string, event: { id: string; tool?: string; title: string; kind: ToolKind; status: ToolStatus }) {
     const track = this.tracks.get(sessionId)
-    if (!track || track.phase !== "running") return
+    if (track?.phase !== "running") return
     const now = this.now()
     track.lastEventAt = now
     const terminal = event.status === "completed" || event.status === "failed" || event.status === "declined" || event.status === "cancelled"
@@ -502,44 +732,68 @@ export class LiveCardNotifier {
     if (track.phase === "running") this.touchAll(false)
   }
 
-  /**
-   * An approval: true when a card that can be reached now shows it (fB2), so the caller sends no notification. `send`
-   * is that notification; it goes out if the card's push then fails. False: the card shows another approval already,
-   * or there is no reachable card — notify as usual.
-   */
-  armPermission(sessionId: string, request: { id: string; tool: string; detail: string; kind: ToolKind }, send: () => void): boolean {
+  stalled(sessionId: string, stalled: boolean) {
     const track = this.tracks.get(sessionId)
-    if (!track) return false
-    track.approval = { requestId: request.id, tool: request.tool, summary: clip(request.detail, SUMMARY_CHARS) }
+    if (!track || (track.stalled ?? false) === stalled) return
+    track.stalled = stalled || undefined
+    if (track.phase === "running") this.touchAll(false)
+  }
+
+  /**
+   * Returns the devices whose cards will carry the approval. Only those devices defer their banners.
+   * `viewOnly` (v182 2304): the card waits on it without a way to decide it and without an alert of its own; no device
+   * is covered, so the caller's view-only banner goes out as the one signal.
+   */
+  armPermission(
+    sessionId: string,
+    request: { id: string; tool: string; detail: string; kind: ToolKind },
+    send: (deviceKey: string) => void,
+    options: { viewOnly?: boolean; fallback?: LiveNoticeFallback } = {},
+  ): ReadonlySet<string> {
+    const track = this.tracks.get(sessionId)
+    if (!track) return new Set()
+    track.approval = options.viewOnly
+      ? { requestId: request.id, tool: "", summary: "", viewOnly: true }
+      : { requestId: request.id, tool: request.tool, summary: clip(request.detail, SUMMARY_CHARS) }
     track.stepKind = mapKind(request.kind)
     track.stepTool = undefined
     if (track.phase !== "waiting") track.waitingSince = this.now()
     track.phase = "waiting"
     track.lastEventAt = this.now()
-    return this.carry(sessionId, request.id, send)
+    if (options.viewOnly) {
+      this.touchAll(true)
+      return new Set()
+    }
+    return this.carry(track, request.id, send, options.fallback)
   }
 
   /** Same for a question (B-3: the card's 「打开作答 ↗」 stands in for the notification; deviation §1203). */
-  armQuestion(sessionId: string, request: { id: string; questions: { question: string }[] }, send: () => void): boolean {
+  armQuestion(
+    sessionId: string,
+    request: { id: string; questions: { question: string }[] },
+    send: (deviceKey: string) => void,
+    fallback?: LiveNoticeFallback,
+  ): ReadonlySet<string> {
     const track = this.tracks.get(sessionId)
-    if (!track) return false
+    if (!track) return new Set()
     track.question = { requestId: request.id, title: clip(request.questions[0]?.question ?? "", QUESTION_CHARS), count: request.questions.length }
     if (track.phase !== "waiting") track.waitingSince = this.now()
     if (!track.approval) track.phase = "waiting"
     track.lastEventAt = this.now()
-    return this.carry(sessionId, request.id, send)
+    return this.carry(track, request.id, send, fallback)
   }
 
   settle(sessionId: string, requestId: string) {
-    this.fallbacks.delete(requestId)
+    this.notices.delete(waitNoticeKey(sessionId, requestId))
     const track = this.tracks.get(sessionId)
     if (!track) return
+    const matched = track.approval?.requestId === requestId || track.question?.requestId === requestId
     if (track.approval?.requestId === requestId) track.approval = undefined
     if (track.question?.requestId === requestId) track.question = undefined
     // Answered: the agent goes on, so the card shows it running now instead of holding the 等你 rank until the
     // agent's next status (device test 11-08: an answered question kept the card).
-    if (track.phase === "waiting" && !track.approval && !track.question) {
-      track.phase = "running"
+    if (track.phase === "waiting" && matched) {
+      if (!track.approval && !track.question) track.phase = "running"
       track.lastEventAt = this.now()
       this.touchAll(true)
     }
@@ -567,27 +821,46 @@ export class LiveCardNotifier {
     this.touchAll(true)
   }
 
-  /**
-   * After a turn ended: true when the card carries its result (fB3), so no done / failed notification. `send` is that
-   * notification, sent if the card's push fails.
-   */
-  takeResult(sessionId: string, send: () => void): boolean {
-    const state = this.carried.get(sessionId)
-    this.carried.delete(sessionId)
-    if (!state) return false
-    if (state === "pending") this.fallbacks.set(`result:${sessionId}`, { sessionId, send })
-    return true
+  /** Returns the devices covered by this result and arms a banner for each pending card independently. */
+  takeResult(sessionId: string, send: (deviceKey: string) => void, fallback?: LiveNoticeFallback): ReadonlySet<string> {
+    const track = this.tracks.get(sessionId)
+    const key = track && alertKey(track)
+    const notice = key ? this.notices.get(key) : undefined
+    if (!notice?.result) return new Set()
+    notice.send = send
+    if (fallback?.prepare) notice.prepareFallback = fallback.prepare
+    if (fallback?.onDelivered) notice.onFallbackDelivered = fallback.onDelivered
+    return new Set(notice.cards.keys())
   }
 
   forget(sessionId: string) {
     this.tracks.delete(sessionId)
     if (this.follow === sessionId) this.follow = undefined
-    this.carried.delete(sessionId)
-    for (const [key, fallback] of [...this.fallbacks]) if (fallback.sessionId === sessionId) this.fallbacks.delete(key)
+    this.clearNotices(sessionId)
     this.touchAll(true)
   }
 
-  /** A restart cannot resume a turn: every card ends now, and the phone starts a new one with its next message. */
+  /**
+   * Startup: the cards the last process left stay on the phones. A turn the restart cut short is continued a few seconds
+   * later and updates the same activity; a card that still has nothing to show after `holdMs` ends as before.
+   */
+  adoptAll(holdMs = ADOPT_HOLD_MS) {
+    if (this.closed) return
+    const rows = this.store.listLiveCards()
+    if (!this.options.gateway) {
+      for (const row of rows) this.drop(row)
+      return
+    }
+    for (const row of rows) {
+      const key = row.device_key
+      const card = this.card(key)
+      this.hydrateMeta(card, parseCardMeta(row.state))
+      this.dispatchCard(card, { type: "StartAdopting", holdMs })
+      this.armRotate(key)
+    }
+  }
+
+  /** Every card ends now (shutdown in tests, or a card nobody can update any more). */
   async abandonAll() {
     if (this.trackPruneTimer) clearTimeout(this.trackPruneTimer)
     this.trackPruneTimer = undefined
@@ -595,6 +868,65 @@ export class LiveCardNotifier {
     if (rows.length === 0) return
     if (this.options.gateway) await Promise.all(rows.map((row) => this.postEnd(row)))
     for (const row of rows) this.drop(row)
+  }
+
+  /** Cancels all pending timers without ending cards on the phones (for clean shutdown/restart). */
+  close() {
+    this.closed = true
+    this.watchdog.close()
+    if (this.trackPruneTimer) clearTimeout(this.trackPruneTimer)
+    this.trackPruneTimer = undefined
+    for (const key of [...this.startTimers.keys()]) this.cancelStart(key)
+    for (const card of this.cards.values()) {
+      this.dispatchCard(card, { type: "Close" })
+      card.timers.clearAll()
+      card.abort?.abort()
+      card.abort = undefined
+      this.resolveSettledWaiters(card)
+      this.resolveEndWaiters(card, false)
+    }
+  }
+
+  /** Ends and drops any registered card for `deviceKey` (including already-deleted revoked/replaced rows). */
+  dropDeviceCard(deviceKey: string, ticketOverride?: string): void
+  dropDeviceCard(deviceKey: string, rowOverride?: LiveCardRow | null, ticketOverride?: string): void
+  dropDeviceCard(deviceKey: string, rowOrTicket?: LiveCardRow | null | string, ticketOverride?: string) {
+    const rowOverride = typeof rowOrTicket === "string" ? undefined : (rowOrTicket ?? undefined)
+    const ticket = typeof rowOrTicket === "string" ? rowOrTicket : ticketOverride
+    this.startSent.delete(deviceKey)
+    this.cancelStart(deviceKey)
+    const dbRow = this.store.liveCard(deviceKey)
+    const row = rowOverride ?? dbRow
+    const existing = this.cards.get(deviceKey)
+    if (!row) {
+      if (existing && (existing.fsm.phase !== "ending" || !dbRow)) {
+        this.forceRetireCard(deviceKey, existing)
+      }
+      return
+    }
+    const stillInDb = dbRow !== null && dbRow.push_token === row.push_token && dbRow.started_at === row.started_at
+    if (stillInDb) {
+      if (existing?.fsm.phase === "ending" || existing?.fsm.phase === "closed") return
+      void this.endAndDrop(row, undefined, ticket)
+      return
+    }
+    this.forceRetireCard(deviceKey, existing)
+    if (!this.closed && this.options.gateway && ticket && isPushTicket(ticket)) {
+      void this.postEnd(row, undefined, ticket)
+    }
+  }
+
+  /** Resumes pushing when a device whose card failed without a retry timer (e.g. missing/dropped ticket) registers a fresh push ticket. */
+  pushRegistered(deviceKey: string) {
+    if (this.closed) return
+    const row = this.store.liveCard(deviceKey)
+    if (!row) {
+      this.considerStarts(this.store.listLiveCards())
+      return
+    }
+    const card = this.cards.get(deviceKey)
+    if (!card) return
+    this.dispatchCard(card, { type: "PushRegistered" })
   }
 
   /** Test and debug view: what each card would show now. */
@@ -607,30 +939,112 @@ export class LiveCardNotifier {
 
   // MARK: focus
 
-  private carry(sessionId: string, requestId: string, send: () => void): boolean {
+  private carry(track: Track, requestId: string, send: (deviceKey: string) => void, fallback?: LiveNoticeFallback): ReadonlySet<string> {
     const rows = this.store.listLiveCards()
-    let carried = false
-    for (const row of rows) {
-      const card = this.card(row.device_key)
-      if (!this.deliverable(row, card)) continue
-      if (this.focusFor(row, card) === sessionId) carried = true
+    const key = waitNoticeKey(track.sessionId, requestId)
+    const notice = this.planNotice(track, key, rows, false, fallback)
+    notice.send = send
+    const covered = new Set(notice.cards.keys())
+    this.touchAll(true, rows, key)
+    return covered
+  }
+
+  private planNotice(
+    track: Track,
+    key: string,
+    rows: readonly LiveCardRow[],
+    result: boolean,
+    fallback?: LiveNoticeFallback,
+  ): Notice {
+    const atomicFallback = Boolean(fallback?.atomic ?? fallback?.prepare)
+    const notice: Notice = {
+      sessionId: track.sessionId,
+      result,
+      cards: new Map(),
+      ...(fallback?.prepare ? { prepareFallback: fallback.prepare } : {}),
+      ...(fallback?.onDelivered ? { onFallbackDelivered: fallback.onDelivered } : {}),
+      atomicFallback,
     }
-    if (carried) this.fallbacks.set(requestId, { sessionId, send })
-    this.touchAll(true, rows)
-    return carried
+    if (alertKey(track) === key) {
+      for (const row of rows) {
+        const card = this.card(row.device_key)
+        if (this.deliverable(row, card, atomicFallback) && this.focusFor(row, card) === track.sessionId) {
+          notice.cards.set(row.device_key, "pending")
+        }
+      }
+    }
+    this.notices.set(key, notice)
+    return notice
+  }
+
+  private fallback(key: string, deviceKey: string) {
+    const notice = this.notices.get(key)
+    if (notice?.cards.get(deviceKey) !== "pending") return
+    notice.cards.delete(deviceKey)
+    notice.send?.(deviceKey)
+    this.releaseRetiredNotice(key, notice)
+  }
+
+  private releaseRetiredNotice(key: string, notice: Notice) {
+    if (notice.retired && ![...notice.cards.values()].includes("pending")) this.notices.delete(key)
+  }
+
+  private isNoticeHeldByCard(key: string, deviceKey: string): boolean {
+    const card = this.cards.get(deviceKey)
+    if (!card) return false
+    return (
+      card.fsm.pending?.noticeKey === key ||
+      card.fsm.inflight?.frame.noticeKey === key ||
+      card.previousAlert?.noticeKey === key ||
+      (card.fsm.retryDelivery?.noticeKey === key && card.fsm.retryDelivery.delegated === true)
+    )
+  }
+
+  private releaseRetiredNotices(deviceKey?: string) {
+    for (const [key, notice] of [...this.notices]) {
+      if (!notice.retired) continue
+      const targets = deviceKey ? (notice.cards.has(deviceKey) ? [deviceKey] : []) : [...notice.cards.keys()]
+      for (const target of targets) {
+        if (notice.cards.get(target) === "pending" && !this.isNoticeHeldByCard(key, target)) {
+          this.fallback(key, target)
+        }
+      }
+      this.releaseRetiredNotice(key, notice)
+    }
+  }
+
+  private clearNotices(sessionId: string, sendPendingResults = false) {
+    for (const [key, notice] of [...this.notices]) {
+      if (notice.sessionId !== sessionId) continue
+      if (!sendPendingResults || !notice.result) {
+        this.notices.delete(key)
+        continue
+      }
+      notice.retired = true
+      for (const deviceKey of [...notice.cards.keys()]) {
+        // A queued, in-flight, or gateway-delegated result still owns its delivery until it is replaced or responds.
+        if (!this.isNoticeHeldByCard(key, deviceKey)) {
+          this.fallback(key, deviceKey)
+        }
+      }
+      this.releaseRetiredNotice(key, notice)
+    }
   }
 
   private finish(track: Track, end: LiveTurnEnd) {
     const now = this.now()
+    this.clearNotices(track.sessionId, true)
     track.approval = undefined
     track.question = undefined
     track.endedAt = now
     track.backgroundOpen = 0
+    track.stalled = undefined
     // v115 (replaces deviation §1205, where it left the card): a turn the user stopped stays as 「已中断」, quietly.
     const stopped = end.phase === "interrupted" && !end.silent
     const failed = !stopped && (end.silent || end.phase === "failed")
     track.phase = failed ? "failed" : "done"
     track.stopped = stopped || undefined
+    track.resultNoticeKey = stopped ? undefined : `${track.sessionId}:result:${crypto.randomUUID()}`
     track.reason = end.silent ? { code: "agent_silent" } : stopped ? undefined : end.reason
     track.changes = end.changes
     const text = !stopped && end.result ? firstSentence(end.result.replace(/^Error: /, ""), RESULT_CHARS) : ""
@@ -638,48 +1052,28 @@ export class LiveCardNotifier {
     track.resultCopy = failed && !end.silent ? end.copy : undefined
     const rows = this.store.listLiveCards()
     this.pruneTracks(rows)
-    if (stopped) {
-      this.touchAll(true, rows)
-      return
-    }
-    let carried = false
-    for (const row of rows) {
-      const card = this.card(row.device_key)
-      if (this.deliverable(row, card) && this.focusFor(row, card) === track.sessionId) carried = true
-    }
-    if (carried) this.carried.set(track.sessionId, "pending")
-    this.touchAll(true, rows)
+    const key = alertKey(track)
+    if (key) this.planNotice(track, key, rows, true, end.atomicFallback ? { atomic: true } : undefined)
+    this.touchAll(true, rows, key)
   }
 
   private candidates(row: LiveCardRow): FocusCandidate[] {
-    const now = this.now()
-    // v103: the card itself lingers `lingerMs` (at least the phone's shortest choice, 5 minutes); `keep_seconds` is how
-    // long the ended card stays on the lock screen (`endAndDrop`).
-    const stayMs = Math.min(this.lingerMs, row.keep_seconds * 1000)
-    const out: FocusCandidate[] = []
-    for (const track of this.tracks.values()) {
-      if ((track.phase === "done" || track.phase === "failed") && (track.endedAt ?? 0) + stayMs <= now) continue
-      out.push({
-        sessionId: track.sessionId,
-        phase: track.phase,
-        ...(track.phase === "waiting"
-          ? { waitingOn: track.approval ? ("approval" as const) : ("question" as const), waitingSince: track.waitingSince }
-          : {}),
-        lastEventAt: track.lastEventAt,
-        seenAt: track.seenAt,
-        ...(track.endedAt !== undefined ? { endedAt: track.endedAt } : {}),
-      })
-    }
-    return out
+    return candidatesForTracks(this.tracks.values(), row, this.now(), this.lingerMs)
+  }
+
+  /** How long a finished turn keeps the card when nothing else runs. */
+  private stayMs(track: Track, row: LiveCardRow): number {
+    return stayMsForTrack(track, row, this.lingerMs)
   }
 
   private focusFor(row: LiveCardRow, card: Card): string | undefined {
-    return pickFocus(this.candidates(row), card.focus, this.now(), this.follow, this.holdMs)
+    return pickFocus(this.candidates(row), card.fsm.focus, this.now(), this.follow, this.holdMs)
   }
 
   private pruneTracks(rows: readonly LiveCardRow[]) {
     if (this.trackPruneTimer) clearTimeout(this.trackPruneTimer)
     this.trackPruneTimer = undefined
+    if (this.closed) return
     const now = this.now()
     const keep = rows.reduce((longest, row) => Math.max(longest, row.keep_seconds * 1000),
       this.options.trackKeepMs ?? DEFAULT_KEEP_SECONDS * 1000)
@@ -687,18 +1081,31 @@ export class LiveCardNotifier {
     for (const [id, track] of this.tracks) {
       if (track.phase !== "done" && track.phase !== "failed") continue
       const due = (track.endedAt ?? now) + keep
-      if (due <= now) this.tracks.delete(id)
-      else next = Math.min(next, due)
+      if (due <= now) {
+        this.tracks.delete(id)
+        this.clearNotices(id, true)
+      } else next = Math.min(next, due)
     }
     if (next === Infinity) return
-    this.trackPruneTimer = setTimeout(() => this.pruneTracks(this.store.listLiveCards()), next - now)
+    this.trackPruneTimer = setTimeout(() => {
+      if (!this.closed) this.pruneTracks(this.store.listLiveCards())
+    }, next - now)
     this.trackPruneTimer.unref?.()
   }
 
   // MARK: pushing
 
-  private touchAll(urgent: boolean, rows = this.store.listLiveCards()) {
-    for (const row of rows) this.schedule(row.device_key, urgent)
+  private touchAll(urgent: boolean, rows = this.store.listLiveCards(), noticeKey?: string) {
+    this.touches += 1
+    for (const row of rows) {
+      const key = row.device_key
+      this.schedule(key, urgent)
+      if (!noticeKey) continue
+      const card = this.cards.get(key)
+      if (!card?.previousAlert && card?.fsm.pending?.noticeKey !== noticeKey && card?.fsm.inflight?.frame.noticeKey !== noticeKey) {
+        this.fallback(noticeKey, key)
+      }
+    }
     this.considerStarts(rows)
   }
 
@@ -707,19 +1114,44 @@ export class LiveCardNotifier {
   /**
    * Something runs or waits and a phone that allows it has no card from this computer: start one by push, so a turn
    * begun in the terminal or while the app was killed still shows. One start per phone per busy stretch — rudderd cannot
-   * update or end that card until the phone wakes and registers its activity token.
+   * update or end an iPhone's card until the phone wakes and registers its activity token. An Android phone's card takes
+   * updates on the token that started it and is adopted at once (`adoptStarted`).
    */
+  private startableCache(): { devices: DeviceRow[]; startables: Map<string, LiveStart | undefined> } {
+    const rev = this.store.devicesRevision
+    if (rev !== this.cachedStartablesRev) {
+      const devices = dedupDevicesByEndpoint(this.store.listDevices())
+      const startables = new Map<string, LiveStart | undefined>()
+      for (const device of devices) {
+        startables.set(
+          device.session_key,
+          device.push_token && isPushTicket(device.push_token) ? readLiveStart(device.live_start) : undefined,
+        )
+      }
+      this.cachedStartablesRev = rev
+      this.cachedDevices = devices
+      this.cachedStartables = startables
+    }
+    return { devices: this.cachedDevices, startables: this.cachedStartables }
+  }
+
   private considerStarts(rows: readonly LiveCardRow[]) {
-    if (!this.options.gateway || this.startRefused) return
+    if (this.closed || !this.options.gateway || this.startRefused) return
     if (!this.busy(DEFAULT_KEEP_SECONDS)) {
       this.startSent.clear()
       for (const key of [...this.startTimers.keys()]) this.cancelStart(key)
       return
     }
     const registered = new Set(rows.map((row) => row.device_key))
-    for (const device of this.store.listDevices()) {
+    const { devices, startables } = this.startableCache()
+    const registeredEndpoints = new Set<string>()
+    for (const device of devices) {
+      if (registered.has(device.session_key) && device.push_endpoint) registeredEndpoints.add(device.push_endpoint)
+    }
+    for (const device of devices) {
       const key = device.session_key
-      if (registered.has(key) || this.startSent.has(key) || this.startTimers.has(key) || !this.startable(device, false)) continue
+      if (registered.has(key) || (device.push_endpoint && registeredEndpoints.has(device.push_endpoint))) continue
+      if (this.startSent.has(key) || this.startTimers.has(key) || !startables.get(key)) continue
       const timer = setTimeout(() => {
         this.startTimers.delete(key)
         void this.start(key)
@@ -732,7 +1164,7 @@ export class LiveCardNotifier {
   private startable(device: DeviceRow, checkRegistered = true): LiveStart | undefined {
     if (!device.push_token || !isPushTicket(device.push_token)) return undefined
     if (checkRegistered && this.store.liveCard(device.session_key)) return undefined
-    return readLiveStart(device.live_start)
+    return this.startableCache().startables.get(device.session_key) ?? readLiveStart(device.live_start)
   }
 
   private cancelStart(deviceKey: string) {
@@ -749,6 +1181,35 @@ export class LiveCardNotifier {
   }
 
   private async start(deviceKey: string) {
+    if (this.closed) return
+    if (!this.android(deviceKey)) return this.postStart(deviceKey)
+    if (this.starting.has(deviceKey)) return
+    this.starting.add(deviceKey)
+    try {
+      await this.postStart(deviceKey)
+    } finally {
+      this.starting.delete(deviceKey)
+    }
+  }
+
+  private downgradeOthers(status: number, message: string | undefined, others: Record<string, unknown> | undefined): boolean {
+    if (status !== 400 || !others || !message?.includes("contentState.others carries only")) return false
+    if (others.activeTotal !== undefined || others.waitKinds !== undefined) {
+      this.summaryRefused = true
+      delete others.activeTotal
+      delete others.waitKinds
+      return true
+    }
+    if (others.wait !== undefined) {
+      this.waitRefused = true
+      delete others.wait
+      return true
+    }
+    return false
+  }
+
+  private async postStart(deviceKey: string) {
+    if (this.closed) return
     const device = this.store.deviceByKey(deviceKey)
     const start = device ? this.startable(device) : undefined
     if (!device || !start || this.startSent.has(deviceKey) || this.startRefused || !this.busy(start.keepSeconds)) return
@@ -766,9 +1227,13 @@ export class LiveCardNotifier {
     const focus = pickFocus(this.candidates(row), undefined, now, this.follow, this.holdMs)
     const track = focus ? this.tracks.get(focus) : undefined
     if (!focus || !track) return
-    const card: Card = { seq: 0, focus: { sessionId: focus, since: now }, timer: null, heartbeat: null, dismiss: null, rotate: null, lastSentAt: 0, lastSureAt: now, chain: Promise.resolve(), gen: 0 }
+    const card = this.newCard(deviceKey, now, focus)
+    const touches = this.touches
     const contentState = this.render(row, card, true)
-    const kind = alertKind(track) ?? "started"
+    const key = alertKey(track)
+    const notice = key ? this.notices.get(key) : undefined
+    // Push-to-start needs an alert, even when this phone already has a banner for the waiting event.
+    const kind = notice && notice.cards.get(deviceKey) !== "pending" ? "started" : alertKind(track) ?? "started"
     const alert = () => this.alertFor(start.locale, kind) ?? this.alertFor(start.locale, "started")
     // Clear on the lock screen without the app: only the phone's own id for this pairing, its colour, and a date.
     const attributes: Record<string, unknown> = { accountId: start.accountId, startedAt: swiftSeconds(now) }
@@ -788,8 +1253,12 @@ export class LiveCardNotifier {
       relevanceScore: relevance(contentState.phase),
       alert: alert(),
     }
+    if (!this.scopeRefused && device && !device.push_endpoint && this.options.onEndpointResolved !== undefined) {
+      body.scope = this.store.pushScope()
+    }
     this.startSent.add(deviceKey)
     for (let attempt = 1; attempt <= 2; attempt++) {
+      if (this.closed) return
       let response: Response
       try {
         response = await this.fetch(`${this.options.gateway}/v1/push`, {
@@ -799,14 +1268,45 @@ export class LiveCardNotifier {
           signal: AbortSignal.timeout(this.requestTimeoutMs),
         })
       } catch (error) {
+        if (this.closed) return
         if (attempt === 1) continue
         this.startSent.delete(deviceKey)
         this.log(`live-card: device ${deviceKey.slice(0, 8)} start: gateway unreachable: ${error instanceof Error ? error.message : String(error)}`)
         return
       }
-      if (response.ok) return
+      if (this.closed) {
+        void response.body?.cancel().catch(() => undefined)
+        return
+      }
+      if (response.ok) {
+        const okReply = (await response.json().catch(() => ({}))) as { endpoint?: string }
+        if (this.closed) return
+        if (typeof okReply.endpoint === "string" && okReply.endpoint && device.push_token) {
+          this.options.onEndpointResolved?.(device.id, device.push_token, okReply.endpoint)
+        }
+        if (this.android(deviceKey)) {
+          card.fsm.alerted = key
+          card.fsm.asked = requestOf(contentState)
+          this.adoptStarted({ ...row, activity_id: `android:${start.token.slice(0, 16)}`, focus_session: focus }, card, touches !== this.touches)
+        }
+        return
+      }
       if (response.status >= 500 && attempt === 1) continue
-      const reply = (await response.json().catch(() => ({}))) as { error?: string; reason?: string; message?: string }
+      const reply = (await response.json().catch(() => ({}))) as { error?: string; reason?: string; message?: string; detail?: string }
+      if (this.closed) return
+      if (response.status === 400 && body.scope !== undefined && `${reply.error ?? ""} ${reply.message ?? ""} ${reply.detail ?? ""}`.includes("scope")) {
+        if (!this.scopeRefused) {
+          this.log(`live-card: gateway rejected scope (${reply.message ?? reply.error ?? "400"}); endpoint attachment disabled until restart`)
+        }
+        this.scopeRefused = true
+        delete body.scope
+        attempt = 0
+        continue
+      }
+      if (this.downgradeOthers(response.status, reply.message, contentState.others as Record<string, unknown> | undefined)) {
+        attempt = 0
+        continue
+      }
       if (this.ladder.refused(response.status, body.alert, reply.message)) {
         body.alert = alert()
         attempt = 0
@@ -820,11 +1320,18 @@ export class LiveCardNotifier {
       }
       if ((response.status === 410 && reply.reason && BAD_TICKET_REASONS.has(reply.reason)) || (response.status === 400 && reply.error === "bad_ticket")) {
         if (this.store.clearDevicePushToken(device.id, device.push_token!)) this.options.onTicketDropped?.(device, reply.reason ?? reply.error ?? "bad_ticket")
+        this.startSent.delete(deviceKey)
+        return
+      }
+      if (response.status === 410 && this.android(deviceKey)) {
+        // The card token is permanent, so `live_start` stays; `startSent` holds the next try until the next busy stretch.
+        this.log(`live-card: device ${deviceKey.slice(0, 8)} start refused with 410 ${reply.reason ?? ""}`.trimEnd())
         return
       }
       if (response.status === 410) {
         // The push-to-start token is gone; the phone sends its next one with `device.registerPush`.
         this.store.setDeviceLiveStart(deviceKey, null)
+        this.startSent.delete(deviceKey)
         this.log(`live-card: device ${deviceKey.slice(0, 8)} push-to-start token gone`)
         return
       }
@@ -833,327 +1340,401 @@ export class LiveCardNotifier {
     }
   }
 
-  private schedule(deviceKey: string, urgent: boolean) {
-    const card = this.card(deviceKey)
-    if (urgent) {
-      if (card.timer) clearTimeout(card.timer)
-      card.timer = null
-      this.flush(deviceKey)
+  /** Takes over the card an Android phone just opened by push. `outdated`: something changed since its frame was drawn. */
+  private adoptStarted(row: LiveCardRow, card: Card, outdated: boolean) {
+    if (this.closed) return
+    const key = row.device_key
+    if (this.store.liveCard(key)?.push_token === row.push_token) {
+      // The phone registered meanwhile, and the start may have reached it after that card's first update.
+      this.schedule(key, true)
       return
     }
-    if (card.timer) return
-    const since = this.now() - card.lastSentAt
-    const wait = Math.max(this.coalesceMs, this.minStepIntervalMs - since)
-    card.timer = setTimeout(() => {
-      card.timer = null
-      this.flush(deviceKey)
-    }, Math.max(0, wait))
-    card.timer.unref?.()
+    // Unpaired, withdrew `liveStart`, or has another card by now.
+    const device = this.store.deviceByKey(key)
+    if (!device || this.startable(device)?.token !== row.push_token) return
+    this.startSent.delete(key)
+    this.store.putLiveCard(row)
+    this.retireCard(key)
+    this.cards.set(key, card)
+    this.watchdog.syncLifecycle(this.cards.size)
+    if (this.trackPruneTimer) this.pruneTracks(this.store.listLiveCards())
+    this.dispatchCard(card, { type: "ArmHeartbeat", busy: true })
+    if (outdated) this.schedule(key, true)
+  }
+
+  // MARK: FSM shell orchestration
+
+  private schedule(deviceKey: string, urgent: boolean, reassert = false) {
+    if (this.closed) return
+    const card = this.card(deviceKey)
+    this.dispatchCard(card, { type: "Schedule", urgent, reassert })
   }
 
   private flush(deviceKey: string, reassert = false) {
+    if (this.closed) return
     const row = this.store.liveCard(deviceKey)
     const card = this.cards.get(deviceKey)
-    if (!row || !card) return
+    if (!row || !card || card.fsm.phase === "waiting_previous_alert" || card.fsm.phase === "ending" || card.fsm.phase === "closed") return
     const now = this.now()
     const candidates = this.candidates(row)
-    const focus = pickFocus(candidates, card.focus, now, this.follow, this.holdMs)
+    const focus = pickFocus(candidates, card.fsm.focus, now, this.follow, this.holdMs)
     if (!focus) {
-      // A card registered just before its turn starts waits a moment for it instead of ending unseen.
+      if (card.fsm.phase === "adopting") return
       const grace = row.started_at + REGISTER_GRACE_MS - now
-      if (card.seq === 0 && grace > 0) {
-        card.timer = setTimeout(() => {
-          card.timer = null
-          this.flush(deviceKey)
-        }, grace)
-        card.timer.unref?.()
+      if (card.fsm.seq === 0 && grace > 0) {
+        this.dispatchCard(card, { type: "ArmGrace", deadlineMs: now + grace })
         return
       }
-      // Nothing to show: every session finished past its stay, or the shown one was stopped.
       void this.endAndDrop(row, this.lockDismissal(row))
       return
     }
-    if (card.focus?.sessionId !== focus) card.focus = { sessionId: focus, since: now }
+    if (card.fsm.focus?.sessionId !== focus) card.fsm.focus = { sessionId: focus, since: now }
     const busy = candidates.some((candidate) => candidate.phase === "running" || candidate.phase === "waiting")
     const track = this.tracks.get(focus)!
     const key = alertKey(track)
-    const alert = key !== undefined && key !== card.alerted
-    if (alert) card.alerted = key
+    const notice = key ? this.notices.get(key) : undefined
+    // A view-only approval never alerts on the card (its banner is the signal); its first frame still goes at 10.
+    const viewOnly = track.phase === "waiting" && track.approval?.viewOnly === true
+    const reuse = key !== undefined && card.fsm.retryDelivery?.noticeKey === key && notice?.cards.get(deviceKey) === "pending"
+    const fresh = key !== undefined && key !== card.fsm.alerted
+    const alert = !viewOnly && ((fresh && (!notice || notice.cards.get(deviceKey) === "pending")) || reuse)
+    const quietSure = fresh && viewOnly
+    if (alert || quietSure) card.fsm.alerted = key
     const state = this.render(row, card, true, candidates)
-    card.lastSentAt = now
-    this.armDismiss(row, card, track, busy)
-    const kind: AlertKind | undefined = alert ? alertKind(track) : undefined
-    const urgent = state.approval !== undefined || state.question !== undefined
-    void this.enqueue(card, { row, state, forceSure: alert || reassert, kind, focus, gen: card.gen, busy, urgent })
+    card.fsm.lastSentAt = now
+    this.dispatchCard(card, { type: "ArmDismiss", deadlineMs: this.dismissDeadline(row, track, busy) })
+    const kind: AlertKind | undefined = reuse ? card.fsm.retryDelivery!.kind : alert ? alertKind(track) : undefined
+    const deliveryId = kind ? (reuse ? card.fsm.retryDelivery!.deliveryId : crypto.randomUUID()) : undefined
+    const urgent = state.approval !== undefined || state.question !== undefined || state.viewOnly === true
+    this.dispatchCard(card, {
+      type: "EnqueueFrame",
+      frame: {
+        state: { row, state },
+        forceSure: alert || reassert || quietSure,
+        kind,
+        deliveryId,
+        noticeKey: key,
+        focus,
+        gen: card.fsm.gen,
+        busy,
+        urgent,
+        requestId: requestOf(state),
+        breakRetry: fresh || reassert,
+      },
+    })
   }
 
-  /**
-   * fB3 / v103: the shown turn ended. With nothing else running the island's stay (`lingerMs`) ends the card; beside
-   * running work its 做完 (or failure) holds `holdMs`, then the card looks again and follows the running one.
-   */
-  private armDismiss(row: LiveCardRow, card: Card, shown: Track, busy: boolean) {
-    if (card.dismiss) clearTimeout(card.dismiss)
-    card.dismiss = null
-    if (shown.endedAt === undefined || (shown.phase !== "done" && shown.phase !== "failed")) return
-    const stay = busy ? this.holdMs : Math.min(this.lingerMs, row.keep_seconds * 1000)
-    const due = shown.endedAt + stay - this.now()
-    card.dismiss = setTimeout(() => {
-      card.dismiss = null
-      this.schedule(row.device_key, true)
-    }, Math.max(0, due))
-    card.dismiss.unref?.()
+  private dismissDeadline(row: LiveCardRow, shown: Track, busy: boolean): number | null {
+    if (this.closed || shown.endedAt === undefined || (shown.phase !== "done" && shown.phase !== "failed")) return null
+    const stay = busy && !shown.stopped ? this.holdMs : this.stayMs(shown, row)
+    return shown.endedAt + stay
   }
 
-  private armHeartbeat(deviceKey: string, busy: boolean) {
-    const card = this.cards.get(deviceKey)
-    const row = this.store.liveCard(deviceKey)
-    if (!card || !row) return
-    if (card.heartbeat) clearTimeout(card.heartbeat)
-    card.heartbeat = null
-    if (!busy) return
-    card.heartbeat = setTimeout(() => {
-      card.heartbeat = null
-      this.schedule(deviceKey, false)
-    }, this.heartbeatMs)
-    card.heartbeat.unref?.()
+  private dispatchCard(card: Card, event: CardFsmEvent<CardFramePayload>) {
+    if (this.closed && event.type !== "Close") return
+    const result = stepCardFsm(card.fsm, event, {
+      nowMs: this.now(),
+      randomUnit: (this.options.random ?? Math.random)(),
+      config: this.fsmConfig,
+    })
+    card.fsm = result.state
+    for (const eff of result.effects) {
+      this.executeEffect(card, eff)
+    }
+    if (!this.closed) this.releaseRetiredNotices(card.deviceKey)
   }
 
-  private armRetry(row: LiveCardRow, retryAfter: string | null = null) {
-    const card = this.cards.get(row.device_key)
-    if (!card || !this.holds(row)) return
-    if (card.heartbeat) clearTimeout(card.heartbeat)
-    card.heartbeat = null
-    if (card.retryTimer) clearTimeout(card.retryTimer)
-    const failures = (card.retryFailures ?? 0) + 1
-    card.retryFailures = failures
-    const base = Math.min(this.retryMs * 2 ** Math.min(failures - 1, 3), 120_000)
-    const local = Math.ceil(base * (1 + 0.2 * (this.options.random ?? Math.random)()))
-    const after = retryAfter?.trim()
-    const now = this.now()
-    const server = after ? (/^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - now) : 0
-    const due = now + Math.max(local, Number.isFinite(server) ? server : 0)
-    const generation = card.gen
-    const retry = (remaining: number) => {
-      card.retryTimer = setTimeout(() => {
-        card.retryTimer = undefined
-        if (card.gen !== generation || !this.holds(row)) return
-        if (remaining > 2_147_483_647) {
-          retry(due - this.now())
+  private executeEffect(card: Card, eff: CardFsmEffect<CardFramePayload>) {
+    switch (eff.type) {
+      case "ArmTimer":
+        card.timers.arm(eff.kind, eff.deadlineMs, this.now, () => {
+          if (this.closed || card.fsm.phase === "closed") return
+          this.dispatchCard(card, { type: "TimerFired", kind: eff.kind, gen: eff.gen })
+        })
+        return
+      case "ClearTimer":
+        card.timers.clear(eff.kind)
+        return
+      case "ClearAllTimers":
+        card.timers.clearAll()
+        return
+      case "ScheduleDispatch": {
+        const gen = eff.gen
+        queueMicrotask(() => {
+          if (this.closed || card.fsm.phase === "closed") return
+          this.dispatchCard(card, { type: "DispatchReady", gen })
+        })
+        return
+      }
+      case "FlushNeeded":
+        this.flush(card.deviceKey, eff.reassert)
+        return
+      case "SendUpdate":
+        this.launchUpdate(card, eff.frame, eff.priority, eff.gen)
+        return
+      case "AbortInflight":
+        card.abort?.abort()
+        card.abort = undefined
+        return
+      case "SendEnd": {
+        const gen = eff.gen
+        queueMicrotask(() => {
+          if (this.closed || this.cards.get(card.deviceKey) !== card || card.fsm.phase !== "ending" || card.fsm.gen !== gen) return
+          const row = this.store.liveCard(card.deviceKey)
+          if (!row || !this.holds(row)) {
+            this.resolveEndWaiters(card, false)
+            this.dispatchCard(card, { type: "Close" })
+            return
+          }
+          void this.launchEnd(card, row, eff.dismissal, eff.ticketOverride, gen)
+        })
+        return
+      }
+      case "DropCard": {
+        const currentRow = this.store.liveCard(card.deviceKey)
+        if (currentRow && this.cards.get(card.deviceKey) === card) {
+          this.dropRowAndCard(currentRow, card)
+        } else {
+          this.resolveEndWaiters(card, false)
+        }
+        return
+      }
+      case "RotateCard": {
+        const row = this.store.liveCard(card.deviceKey)
+        if (row && !this.android(card.deviceKey)) void this.rotate(row)
+        return
+      }
+      case "FallbackNotice":
+        this.fallback(eff.noticeKey, card.deviceKey)
+        return
+      case "CheckReassert": {
+        if (this.closed || this.cards.get(card.deviceKey) !== card) return
+        const track = this.tracks.get(eff.focus)
+        if (card.fsm.focus?.sessionId !== eff.focus || track?.phase !== "waiting") return
+        if ((track.approval?.requestId ?? track.question?.requestId ?? "") !== eff.requestId) return
+        this.flush(card.deviceKey, true)
+        return
+      }
+      case "InflightSettled":
+        this.resolveSettledWaiters(card)
+        return
+    }
+  }
+
+  private launchUpdate(card: Card, frame: CardFrame<CardFramePayload>, priority: 5 | 10, gen: number) {
+    const { row, state } = frame.state
+    if (this.closed || this.cards.get(row.device_key) !== card || !this.holds(row)) {
+      queueMicrotask(() => {
+        if (this.closed || this.cards.get(row.device_key) !== card) {
+          this.resolveSettledWaiters(card)
           return
         }
-        // Render once again to reflect ongoing work and to give APNs a fresh stale date.
-        const queued = card.pending !== undefined
-        this.flush(row.device_key)
-        if (queued && card.pending && !card.inflight && card.gen === generation) card.chain = this.drain(card)
-      }, Math.max(0, Math.min(remaining, 2_147_483_647)))
-      card.retryTimer.unref?.()
+        if (card.fsm.phase !== "closed") this.dispatchCard(card, { type: "PostSuperseded", gen })
+      })
+      return
     }
-    retry(due - now)
+    const notice = frame.noticeKey ? this.notices.get(frame.noticeKey) : undefined
+    const kind = notice && notice.cards.get(row.device_key) !== "pending" ? undefined : frame.kind
+    const deliveryId = kind ? frame.deliveryId : undefined
+    const abort = new AbortController()
+    card.abort = abort
+    void this.post(row, "update", state, priority, kind, undefined, frame.noticeKey, abort.signal, deliveryId).then((outcome) => {
+      if (card.abort === abort) card.abort = undefined
+      if (this.closed) {
+        this.resolveSettledWaiters(card)
+        return
+      }
+      const sameCard = this.cards.get(row.device_key) === card && this.holds(row)
+      if (outcome.status === "superseded") {
+        if (!sameCard) {
+          this.resolveSettledWaiters(card)
+          return
+        }
+        if (card.fsm.phase !== "closed") this.dispatchCard(card, { type: "PostSuperseded", gen })
+        return
+      }
+      if (outcome.status === "ok") {
+        if (!sameCard) {
+          this.resolveSettledWaiters(card)
+          return
+        }
+        this.dispatchCard(card, {
+          type: "PostSucceeded",
+          gen,
+          event: "update",
+          focus: frame.focus,
+          priority,
+          noticeKey: frame.noticeKey,
+          phase: outcome.phase,
+          liveGone: outcome.liveGone,
+        })
+        if (!outcome.liveGone && this.holds(row)) {
+          this.persistMeta(row, card, frame.focus ?? null, outcome.phase)
+        }
+        return
+      }
+      if (!sameCard) {
+        this.resolveSettledWaiters(card)
+        return
+      }
+      if (card.fsm.lastError !== outcome.error) {
+        this.log(`live-card: device ${row.device_key.slice(0, 8)} ${outcome.error}`)
+      }
+      const focusSnapshot = card.fsm.focus?.sessionId ?? null
+      this.dispatchCard(card, {
+        type: "PostFailed",
+        gen,
+        event: "update",
+        error: outcome.error,
+        retryable: outcome.retryable,
+        retryAfterMs: outcome.retryAfterMs,
+        dropCard: outcome.dropCard,
+        stopPending: outcome.stopPending,
+        noticeKey: outcome.noticeKey,
+        skipFallback: outcome.skipFallback,
+        delegated: outcome.delegated,
+      })
+      if (!outcome.dropCard && this.holds(row)) {
+        this.persistMeta(row, card, focusSnapshot)
+      }
+    })
+  }
+
+  private async launchEnd(card: Card, row: LiveCardRow, dismissal: number | undefined, ticketOverride: string | undefined, gen: number) {
+    const outcome = await this.postEnd(row, dismissal, ticketOverride)
+    if (this.closed) {
+      this.resolveSettledWaiters(card)
+      this.resolveEndWaiters(card, false)
+      return
+    }
+    const stillHolds = this.cards.get(row.device_key) === card && this.holds(row)
+    if (!stillHolds) {
+      this.resolveSettledWaiters(card)
+      this.resolveEndWaiters(card, false)
+      if (this.cards.get(row.device_key) === card && card.fsm.phase === "ending") {
+        this.forceRetireCard(row.device_key, card)
+      }
+      return
+    }
+    if (outcome.status === "ok" || outcome.status === "superseded") {
+      this.dispatchCard(card, { type: "PostSucceeded", gen, event: "end", priority: 10 })
+    } else {
+      if (card.fsm.lastError !== outcome.error) {
+        this.log(`live-card: device ${row.device_key.slice(0, 8)} ${outcome.error}`)
+      }
+      this.dispatchCard(card, {
+        type: "PostFailed",
+        gen,
+        event: "end",
+        error: outcome.error,
+        retryable: false,
+        noticeKey: outcome.noticeKey,
+        skipFallback: outcome.skipFallback,
+      })
+    }
   }
 
   private render(row: LiveCardRow, card: Card, advance: boolean, preparedCandidates?: FocusCandidate[]): Record<string, unknown> {
-    const now = this.now()
-    const focus = card.focus?.sessionId
-    const track = focus ? this.tracks.get(focus) : undefined
-    const state: Record<string, unknown> = { seq: advance ? ++card.seq : card.seq, updatedAt: swiftSeconds(now) }
-    if (!track) return { ...state, phase: "done", sessionId: "", toolCount: 0 }
-    // Bound to the field, the session and the request it describes: the gateway cannot move it to another.
-    const seal = (text: string, field: LiveField, requestId = "", sessionId = track.sessionId) =>
-      sealLive(row.device_key, text, { field, sessionId, requestId })
-    const session = this.store.getSession(track.sessionId)
-    const phase: CardPhase = track.stopped ? "interrupted" : track.phase === "interrupted" ? "done" : track.phase
-    state.sessionId = track.sessionId
-    state.phase = phase
-    state.toolCount = track.toolCount
-    state.turnStartedAt = swiftSeconds(track.turnStartedAt)
-    const label = session ? this.options.agentLabel?.(session.agent) : undefined
-    // Sealed like every other word on the card: the gateway and APNs see only enum words and numbers (r59 F-10).
-    if (label) state.agentSealed = seal(label, "agent")
-    const title = clip(session ? cardTitle(session, row.locale) : "", TITLE_CHARS)
-    if (title) state.titleSealed = seal(title, "title")
-    // v103 line 2: 「项目 · agent · 电脑」. The project is the folder the session runs in.
-    const project = session?.cwd ? clip(basename(session.cwd), PROJECT_CHARS) : ""
-    if (project) state.projectSealed = seal(project, "project")
-    // v103 「1/3」: only with more than one session on the card (older apps read none of these).
-    const candidates = preparedCandidates ?? this.candidates(row)
-    const where = positionOf(candidates, track.sessionId)
-    if (where && where.total > 1) {
-      state.position = where.position
-      state.total = Math.min(50, where.total)
+    const nextSeq = advance ? ++card.fsm.seq : card.fsm.seq
+    const result = renderCardState({
+      row,
+      tracks: this.tracks,
+      focusSessionId: card.fsm.focus?.sessionId,
+      seq: nextSeq,
+      updatedAtSeconds: this.updatedAt(row.device_key),
+      arc: card.arc,
+      heartbeatDue: card.fsm.heartbeatDue,
+      advance,
+      preparedCandidates,
+      nowMs: this.now(),
+      lingerMs: this.lingerMs,
+      waitRefused: this.waitRefused,
+      summaryRefused: this.summaryRefused,
+      getSession: (id) => this.store.getSession(id),
+      agentLabel: this.options.agentLabel,
+      seal: (text, field, requestId = "", sessionId) =>
+        sealLive(row.device_key, text, { field, sessionId: sessionId ?? card.fsm.focus?.sessionId ?? "", requestId }),
+      resultCopyChars: RESULT_COPY_CHARS,
+      swiftRefUnix: SWIFT_REFERENCE_UNIX,
+    })
+    if (advance) {
+      card.arc = result.nextArc
+      card.fsm.heartbeatDue = result.nextHeartbeatDue
     }
-    const prompt = track.continuation ? continueNotice(appLocale(row.locale)) : track.prompt
-    if (prompt) state.promptSealed = seal(prompt, "prompt")
-    if (track.stepKind) state.stepKind = track.stepKind
-    // A word the gateway passes untouched and an older app ignores (it keeps 「正在使用」 with the short description).
-    if (track.stepTool) state.stepTool = track.stepTool
-    if (track.stepPlain) state.stepSealed = seal(track.stepPlain, "step")
-    if (track.stepStartedAt !== undefined) state.stepStartedAt = swiftSeconds(track.stepStartedAt)
-    if (phase === "running" && track.backgroundOpen > 0) state.backgroundOpen = track.backgroundOpen
-    if ((phase === "running" || phase === "waiting") && track.plan) {
-      state.planIndex = track.plan.index
-      state.planTotal = track.plan.total
-      if (track.plan.item) state.planSealed = seal(track.plan.item, "plan")
-    }
-    if (phase === "waiting" && track.approval) {
-      // `toolName` stays "": the name travels sealed (r59 F-10), and the gateway checks it.
-      const approval: Record<string, unknown> = { requestId: track.approval.requestId, toolName: "" }
-      // Always sealed, even empty: the phone shows 批准 only once a field bound to this requestId opens.
-      approval.toolSealed = seal(track.approval.tool, "approval.tool", track.approval.requestId)
-      if (track.approval.summary) approval.summarySealed = seal(track.approval.summary, "approval.summary", track.approval.requestId)
-      state.approval = approval
-    }
-    if (phase === "waiting" && track.question) {
-      const question: Record<string, unknown> = { requestId: track.question.requestId, count: Math.max(1, Math.min(20, track.question.count)) }
-      if (track.question.title) question.titleSealed = seal(track.question.title, "question.title", track.question.requestId)
-      state.question = question
-    }
-    if (phase === "done" || phase === "failed" || phase === "interrupted") {
-      if (track.endedAt !== undefined) {
-        state.endedAt = swiftSeconds(track.endedAt)
-        // When the card leaves the lock screen (the island goes after `lingerMs`).
-        state.dismissAt = swiftSeconds(track.endedAt + Math.max(row.keep_seconds * 1000, this.lingerMs))
-      }
-      if (track.result) state.resultSealed = seal(track.result, "result")
-      // Older apps read only `resultSealed`. A copy too long for the card's push budget stays rudderd's text.
-      const copy = phase === "failed" && track.resultCopy ? JSON.stringify(track.resultCopy) : ""
-      if (copy && copy.length <= RESULT_COPY_CHARS) state.resultCopySealed = seal(copy, "resultCopy")
-      if (track.changes) state.changes = { added: track.changes.added, removed: track.changes.removed, files: track.changes.files }
-      if (phase === "failed" && track.reason) state.reasonSealed = seal(JSON.stringify(track.reason), "reason")
-    }
-    const others = othersOf(candidates, focus, !this.waitRefused)
-    if (others.count > 0) {
-      const titleOf = (id: string) => {
-        const other = this.store.getSession(id)
-        return other ? cardTitle(other, row.locale) : ""
-      }
-      const names = others.sessionIds.map((id) => clip(titleOf(id), 24)).filter((name) => name !== "")
-      const out: Record<string, unknown> = {
-        count: Math.min(50, others.count),
-        waiting: Math.min(50, others.waiting),
-        ...(names.length > 0 ? { titleSealed: seal(names.join(" · "), "others.title") } : {}),
-      }
-      if (others.wait) {
-        const waitTitle = clip(titleOf(others.wait.sessionId), 24)
-        out.wait = { ...others.wait, ...(waitTitle ? { titleSealed: seal(waitTitle, "others.wait.title", "", others.wait.sessionId) } : {}) }
-      }
-      state.others = out
-    }
-    return state
+    return result.state
   }
 
-  /**
-   * One post in flight per card, at most one frame behind it, so a slow gateway costs one wait, not a queue of them.
-   * An approval or question does not wait at all: it aborts a plain frame's post and goes next. Sending it beside
-   * that post instead could let the older frame reach the gateway second, take the newer APNs `timestamp` and
-   * cover the approval on the phone.
-   */
-  private enqueue(card: Card, frame: Frame): Promise<void> {
-    const older = card.pending
-    if (older?.kind && !frame.kind && older.focus === frame.focus && older.state.phase === frame.state.phase) {
-      // The replaced frame was the one to sound; the newer copy of the same moment sounds instead.
-      frame.kind = older.kind
-      frame.forceSure = true
-    }
-    if (older?.cutShort) frame.cutShort = true
-    card.pending = frame
-    if (frame.urgent && card.inflight && !card.inflight.urgent) {
-      card.inflight.abort.abort()
-      frame.cutShort = true
-    }
-    if (!card.inflight && !older && !card.retryTimer) card.chain = this.drain(card)
-    return card.chain
+  private async endAndDrop(row: LiveCardRow, dismissal?: number, ticketOverride?: string): Promise<boolean> {
+    if (!this.holds(row)) return false
+    const existing = this.cards.get(row.device_key)
+    if (existing?.fsm.phase === "ending" || existing?.fsm.phase === "closed") return false
+    const touches = this.touches
+    const card = existing ?? this.card(row.device_key)
+    if (!existing && card.fsm.seq === 0) this.hydrateMeta(card, parseCardMeta(row.state))
+    const done = new Promise<boolean>((resolve) => {
+      card.endWaiters.push({ row, resolve })
+    })
+    this.dispatchCard(card, { type: "BeginEnd", dismissal, ticketOverride })
+    const ended = await done
+    // A session event during the end, such as a new turn, found the card still registered and started none.
+    if (ended && touches !== this.touches && this.android(row.device_key)) this.considerStarts(this.store.listLiveCards())
+    return ended
   }
 
-  private async drain(card: Card) {
-    await undefined
-    for (let frame = card.pending; frame && !card.retryTimer; frame = card.pending) {
-      card.pending = undefined
-      if (card.gen !== frame.gen || !this.holds(frame.row)) continue
-      const abort = new AbortController()
-      card.inflight = { urgent: frame.urgent, abort }
-      const before = card.sent
-      const asked = requestOf(frame.state)
-      const cleared = card.asked !== undefined && card.asked !== asked
-      const priority = frame.forceSure || cleared || this.now() - card.lastSureAt >= this.sureMs ? 10 : 5
-      // An aborted update can still reach the phone, so a subsequent clearing frame must be sure.
-      card.asked ??= asked
-      try {
-        await this.post(frame.row, "update", frame.state, priority, frame.kind, undefined, frame.focus, abort.signal)
-      } catch {
-        // `post` reports its own failures.
-      } finally {
-        card.inflight = undefined
-      }
-      if (card.sent !== before && frame.gen === card.gen) {
-        card.asked = asked
-        this.armHeartbeat(frame.row.device_key, frame.busy)
-        if (frame.cutShort) this.armReassert(card, frame)
-      }
-    }
-  }
-
-  /**
-   * The aborted post may already be on its way and reach the gateway after the approval, taking the newer APNs
-   * timestamp. Send the waiting state once more, unless something newer went out or the wait is over.
-   */
-  private armReassert(card: Card, frame: Frame) {
-    if (card.reassert) clearTimeout(card.reassert)
-    const sent = card.sent
-    const request = requestOf(frame.state)
-    card.reassert = setTimeout(() => {
-      card.reassert = null
-      if (card.gen !== frame.gen || card.sent !== sent || card.pending || card.inflight) return
-      const track = this.tracks.get(frame.focus)
-      if (card.focus?.sessionId !== frame.focus || track?.phase !== "waiting") return
-      if ((track.approval?.requestId ?? track.question?.requestId) !== request) return
-      this.flush(frame.row.device_key, true)
-    }, this.reassertMs)
-    card.reassert.unref?.()
-  }
-
-  private async endAndDrop(row: LiveCardRow, dismissal?: number) {
-    const card = this.cards.get(row.device_key)
-    if (card) {
-      card.gen += 1
-      await card.chain
-    }
-    if (!this.holds(row)) return
-    await this.postEnd(row, dismissal)
-    this.drop(row)
-  }
-
-  /**
-   * v103: the island goes after `lingerMs`, but the last result stays on the lock screen for the phone's 「做完后留在锁屏」
-   * (`keep_seconds`, 15 minutes by default) — unless nothing finished is left to show (a stopped turn).
-   */
   private lockDismissal(row: LiveCardRow): number | undefined {
     const now = this.now()
-    let last: number | undefined
+    let last: Track | undefined
     for (const track of this.tracks.values()) {
-      if ((track.phase === "done" || track.phase === "failed") && track.endedAt !== undefined) last = Math.max(last ?? 0, track.endedAt)
+      if (track.phase !== "done" && track.phase !== "failed") continue
+      if ((track.endedAt ?? 0) > (last?.endedAt ?? 0)) last = track
     }
-    if (last === undefined) return undefined
-    const until = last + row.keep_seconds * 1000
+    // A stopped turn leaves the lock screen with the card.
+    if (last?.endedAt === undefined || last.stopped) return undefined
+    const until = last.endedAt + row.keep_seconds * 1000
     return until > now ? until : undefined
   }
 
-  private async postEnd(row: LiveCardRow, dismissal?: number) {
+  private async postEnd(row: LiveCardRow, dismissal?: number, ticketOverride?: string): Promise<PostOutcome> {
+    if (this.closed) return { status: "superseded" }
     const card = this.cards.get(row.device_key)
-    const state = card && this.holds(row) ? this.render(row, card, true) : { phase: "done", seq: 1_000_000, sessionId: "", toolCount: 0 }
+    const isAndroid = this.android(row.device_key) || row.activity_id.startsWith("android:")
+    const state: Record<string, unknown> =
+      card && this.holds(row)
+        ? this.render(row, card, true)
+        : { phase: "done", seq: 1_000_000, sessionId: "", toolCount: 0, ...(isAndroid ? { updatedAt: this.updatedAt(row.device_key, isAndroid) } : {}) }
     const until = dismissal ?? this.now()
     state.dismissAt = swiftSeconds(until)
-    await this.post(row, "end", state, 10, undefined, Math.floor(until / 1000), undefined)
+    return this.post(row, "end", state, 10, undefined, Math.floor(until / 1000), undefined, undefined, undefined, ticketOverride)
   }
 
+  /** The card `row` describes is still the phone's. Android cards share a token, so `started_at` tells them apart. */
   private holds(row: LiveCardRow): boolean {
-    return this.store.liveCard(row.device_key)?.push_token === row.push_token
+    if (this.closed) return false
+    const live = this.store.liveCard(row.device_key)
+    return live?.push_token === row.push_token && live.started_at === row.started_at
   }
 
-  private deliverable(row: LiveCardRow, card: Card): boolean {
+  private android(deviceKey: string): boolean {
+    const device = this.store.deviceByKey(deviceKey)
+    return device !== null && isAndroidPushDevice(device)
+  }
+
+  /**
+   * When a frame was drawn. The gateway orders an Android phone's cards by it, because they share a token: there it rises
+   * with every frame, also within one millisecond and when this computer's clock steps back.
+   */
+  private updatedAt(deviceKey: string, forceAndroid = false): number {
+    if (!forceAndroid && !this.android(deviceKey)) return swiftSeconds(this.now())
+    this.lastUpdatedAt = Math.max(this.now(), this.lastUpdatedAt + 1)
+    return swiftSeconds(this.lastUpdatedAt)
+  }
+
+  private deliverable(row: LiveCardRow, card: Card, atomicFallback = false): boolean {
     if (!this.options.gateway) return false
     const ticket = this.store.deviceByKey(row.device_key)?.push_token
     if (!ticket || !isPushTicket(ticket)) return false
-    return card.failure === undefined
+    if (card.fsm.phase === "ending" || card.fsm.phase === "closed") return false
+    return card.fsm.failure === undefined || (atomicFallback && !this.fallbackRefused)
   }
 
   private async post(
@@ -1163,19 +1744,32 @@ export class LiveCardNotifier {
     priority: 5 | 10,
     alertKindValue: AlertKind | undefined,
     dismissalDate: number | undefined,
-    focus: string | undefined,
+    noticeKey?: string,
     superseded?: AbortSignal,
-  ) {
-    if (!this.options.gateway) return
+    deliveryId?: string,
+    ticketOverride?: string,
+  ): Promise<PostOutcome> {
+    if (this.closed || !this.options.gateway) return { status: "superseded" }
     const device = this.store.deviceByKey(row.device_key)
-    const ticket = device?.push_token
-    if (!device || !ticket || !isPushTicket(ticket)) {
-      this.failed(row, "has no gateway ticket; not pushed")
-      return
+    const ticket = ticketOverride ?? device?.push_token
+    if ((!device && !ticketOverride) || !ticket || !isPushTicket(ticket)) {
+      return { status: "failed", error: "has no gateway ticket; not pushed", retryable: false, stopPending: true, noticeKey }
     }
     const alert = alertKindValue ? this.alertText(row, alertKindValue) : undefined
+    const notice = noticeKey ? this.notices.get(noticeKey) : undefined
+    const fallbackPayload =
+      alert &&
+      !this.fallbackRefused &&
+      notice?.prepareFallback &&
+      notice.cards.get(row.device_key) === "pending"
+        ? (notice.prepareFallback(row.device_key) ?? undefined)
+        : undefined
     const others = contentState.others as Record<string, unknown> | undefined
     // Frames rendered before the refusal came back are still queued with the line.
+    if (this.summaryRefused && others) {
+      delete others.activeTotal
+      delete others.waitKinds
+    }
     if (this.waitRefused) delete others?.wait
     const body: Record<string, unknown> = {
       ticket,
@@ -1187,12 +1781,17 @@ export class LiveCardNotifier {
       staleDate: Math.floor(this.now() / 1000) + CARD_STALE_SECONDS,
       relevanceScore: relevance(contentState.phase),
     }
+    if (!this.scopeRefused && device && !device.push_endpoint && this.options.onEndpointResolved !== undefined) {
+      body.scope = this.store.pushScope()
+    }
     if (dismissalDate !== undefined) body.dismissalDate = dismissalDate
     if (alert) body.alert = alert
+    if (deliveryId && !this.fallbackRefused) body.deliveryId = deliveryId
+    if (fallbackPayload && deliveryId && !this.fallbackRefused) body.fallback = fallbackPayload
     const timeout = () => AbortSignal.timeout(this.requestTimeoutMs)
     for (let attempt = 1; attempt <= 2; attempt++) {
-      // A newer frame took this one's place (`enqueue`): not a failure, nothing to retry or fall back to.
-      if (superseded?.aborted) return
+      // A newer frame took this one's place: not a failure, nothing to retry or fall back to.
+      if (superseded?.aborted || this.closed) return { status: "superseded" }
       let response: Response
       try {
         response = await this.fetch(`${this.options.gateway}/v1/push`, {
@@ -1202,18 +1801,86 @@ export class LiveCardNotifier {
           signal: superseded ? AbortSignal.any([timeout(), superseded]) : timeout(),
         })
       } catch (error) {
-        if (superseded?.aborted) return
-        if (event === "end" && attempt === 1) continue
-        this.failed(row, `gateway unreachable: ${error instanceof Error ? error.message : String(error)}`)
-        if (event === "update") this.armRetry(row)
-        return
+        if (superseded?.aborted || this.closed) return { status: "superseded" }
+        if (attempt === 1) {
+          if (event === "end") continue
+          if (deliveryId !== undefined) {
+            await sleepUntilAborted(this.inlineRetryDelayMs, superseded)
+            if (superseded?.aborted || this.closed) return { status: "superseded" }
+            continue
+          }
+          if (isTransientConnectionReset(error)) {
+            await sleepUntilAborted(this.plainResetRetryDelayMs, superseded)
+            if (superseded?.aborted || this.closed) return { status: "superseded" }
+            continue
+          }
+        }
+        const delegated = body.fallback !== undefined
+        return {
+          status: "failed",
+          error: `gateway unreachable: ${error instanceof Error ? error.message : String(error)}`,
+          retryable: event === "update",
+          noticeKey,
+          skipFallback: delegated,
+          delegated,
+        }
+      }
+      if (this.closed) {
+        void response.body?.cancel().catch(() => undefined)
+        return { status: "superseded" }
       }
       if (response.ok) {
-        this.posted(row, event, focus, priority)
-        return
+        const okReply = (await response.json().catch(() => ({}))) as {
+          endpoint?: string
+          delivered?: string
+          liveGone?: boolean
+        }
+        if (this.closed) return { status: "superseded" }
+        if (device && typeof okReply.endpoint === "string" && okReply.endpoint) {
+          this.options.onEndpointResolved?.(device.id, ticket, okReply.endpoint)
+        }
+        if (event === "update" && noticeKey && notice) {
+          if (okReply.delivered === "fallback") {
+            if (notice.cards.delete(row.device_key)) {
+              notice.onFallbackDelivered?.(row.device_key)
+              this.releaseRetiredNotice(noticeKey, notice)
+            }
+          } else if (notice.cards.get(row.device_key) === "pending") {
+            notice.cards.set(row.device_key, "accepted")
+            this.releaseRetiredNotice(noticeKey, notice)
+          }
+        }
+        return { status: "ok", phase: cardPhaseOf(contentState.phase), liveGone: Boolean(okReply.liveGone && event === "update") }
       }
       if (event === "end" && response.status >= 500 && attempt === 1) continue
-      const reply = (await response.json().catch(() => ({}))) as { error?: string; reason?: string; message?: string }
+      const reply = (await response.json().catch(() => ({}))) as {
+        error?: string
+        reason?: string
+        message?: string
+        detail?: string
+        fallbackDelivered?: boolean
+      }
+      if (this.closed) return { status: "superseded" }
+      if (
+        response.status === 400 &&
+        (body.fallback !== undefined || body.deliveryId !== undefined) &&
+        `${reply.error ?? ""} ${reply.message ?? ""} ${reply.detail ?? ""}`.match(/fallback|deliveryId/)
+      ) {
+        this.fallbackRefused = true
+        delete body.fallback
+        delete body.deliveryId
+        attempt = 0
+        continue
+      }
+      if (response.status === 400 && body.scope !== undefined && `${reply.error ?? ""} ${reply.message ?? ""} ${reply.detail ?? ""}`.includes("scope")) {
+        if (!this.scopeRefused) {
+          this.log(`live-card: gateway rejected scope (${reply.message ?? reply.error ?? "400"}); endpoint attachment disabled until restart`)
+        }
+        this.scopeRefused = true
+        delete body.scope
+        attempt = 0
+        continue
+      }
       if (alertKindValue && this.ladder.refused(response.status, body.alert, reply.message)) {
         const plain = this.alertText(row, alertKindValue)
         if (plain) body.alert = plain
@@ -1228,59 +1895,91 @@ export class LiveCardNotifier {
         attempt = 0
         continue
       }
-      if (response.status === 400 && others?.wait !== undefined && /others/.test(reply.message ?? "")) {
-        // A gateway older than v79 knows no `others.wait`: the card keeps its counts, only the 在等你 line goes.
-        this.waitRefused = true
-        delete others.wait
+      if (this.downgradeOthers(response.status, reply.message, others)) {
         attempt = 0
         continue
       }
+      const fallbackDelivered = reply.fallbackDelivered === true
+      if (fallbackDelivered && noticeKey) {
+        if (notice?.cards.delete(row.device_key)) {
+          notice.onFallbackDelivered?.(row.device_key)
+          this.releaseRetiredNotice(noticeKey, notice)
+        }
+      }
       if ((response.status === 410 && reply.reason && BAD_TICKET_REASONS.has(reply.reason)) || (response.status === 400 && reply.error === "bad_ticket")) {
-        if (this.store.clearDevicePushToken(device.id, ticket)) this.options.onTicketDropped?.(device, reply.reason ?? reply.error ?? "bad_ticket")
-        this.failed(row, `push failed with ${response.status} ${reply.reason ?? reply.error ?? ""}; ticket dropped`.trimEnd())
-        return
+        if (device && this.store.clearDevicePushToken(device.id, ticket)) this.options.onTicketDropped?.(device, reply.reason ?? reply.error ?? "bad_ticket")
+        return {
+          status: "failed",
+          error: `push failed with ${response.status} ${reply.reason ?? reply.error ?? ""}; ticket dropped`.trimEnd(),
+          retryable: false,
+          stopPending: true,
+          noticeKey: fallbackDelivered ? undefined : noticeKey,
+          skipFallback: fallbackDelivered,
+        }
       }
       if (response.status === 410) {
         // The phone ended the card (or the gateway predates r68 0-4 and says no more): drop the row, stop the beat.
-        this.failed(row, `push failed with 410 ${reply.reason ?? ""}; card gone`.trimEnd())
-        if (event === "update") this.drop(row)
-        return
+        return {
+          status: "failed",
+          error: `push failed with 410 ${reply.reason ?? ""}; card gone`.trimEnd(),
+          retryable: false,
+          dropCard: event === "update",
+          noticeKey: fallbackDelivered ? undefined : noticeKey,
+          skipFallback: fallbackDelivered,
+        }
       }
-      this.failed(row, `push failed with ${response.status} ${reply.error ?? ""}`.trimEnd())
-      if (event === "update" && (response.status === 429 || response.status >= 500)) this.armRetry(row, response.headers.get("Retry-After"))
-      return
+      const retryable = event === "update" && (response.status === 429 || response.status >= 500)
+      const retryAfterMs = this.parseRetryAfterMs(response.headers.get("Retry-After"))
+      return {
+        status: "failed",
+        error: `push failed with ${response.status} ${reply.error ?? ""}`.trimEnd(),
+        retryable,
+        retryAfterMs,
+        noticeKey,
+      }
     }
+    return { status: "superseded" }
   }
 
-  private posted(row: LiveCardRow, event: "update" | "end", focus: string | undefined, priority: 5 | 10) {
-    if (!this.holds(row)) return
-    const card = this.cards.get(row.device_key)
-    if (!card) return
-    card.failure = undefined
-    if (event === "end") return
-    card.retryFailures = 0
-    if (priority === 10) card.lastSureAt = this.now()
-    card.sent = (card.sent ?? 0) + 1
-    this.store.noteLiveCard(row.device_key, row.push_token, focus ?? null, null)
-    for (const [key, fallback] of [...this.fallbacks]) {
-      if (fallback.sessionId === focus) this.fallbacks.delete(key)
-    }
-    if (focus && this.carried.get(focus) === "pending") this.carried.set(focus, "ok")
+  private parseRetryAfterMs(retryAfter: string | null): number | null {
+    const trimmed = retryAfter?.trim()
+    if (!trimmed) return null
+    if (/^\d+$/.test(trimmed)) return Math.min(Math.max(0, Number(trimmed) * 1000), RETRY_AFTER_MAX_MS)
+    const parsed = Date.parse(trimmed) - this.now()
+    return Number.isFinite(parsed) ? Math.min(Math.max(0, parsed), RETRY_AFTER_MAX_MS) : null
   }
 
-  /** Logs on a change only, and sends every notification a card stood in for. */
-  private failed(row: LiveCardRow, what: string) {
-    if (!this.holds(row)) return
-    const card = this.cards.get(row.device_key)
-    if (card) {
-      if (card.failure !== what) this.log(`live-card: device ${row.device_key.slice(0, 8)} ${what}`)
-      card.failure = what
+  private hydrateMeta(card: Card, meta: PersistedCardMeta | null) {
+    if (!meta) return
+    card.fsm.seq = Math.max(card.fsm.seq, meta.seq)
+    if (meta.lastSureAt !== undefined) card.fsm.lastSureAt = meta.lastSureAt
+    if (meta.lastPushAt !== undefined) card.fsm.lastPushAt = meta.lastPushAt
+    if (meta.lastPhase !== undefined) card.fsm.lastPhase = meta.lastPhase
+    if (meta.lastError) card.fsm.lastError = meta.lastError
+  }
+
+  private persistMeta(row: LiveCardRow, card: Card, focus: string | null, phase?: CardPhase) {
+    const meta: PersistedCardMeta = {
+      seq: card.fsm.seq,
+      ...(card.fsm.lastPushAt !== undefined ? { lastPushAt: card.fsm.lastPushAt } : {}),
+      lastSureAt: card.fsm.lastSureAt,
+      ...(phase !== undefined ? { lastPhase: phase } : card.fsm.lastPhase !== undefined ? { lastPhase: card.fsm.lastPhase } : {}),
+      lastFocus: focus,
+      lastError: card.fsm.lastError ?? null,
     }
-    for (const [key, fallback] of [...this.fallbacks]) {
-      this.fallbacks.delete(key)
-      fallback.send()
+    this.store.noteLiveCard(row.device_key, row.push_token, focus, JSON.stringify(meta))
+  }
+
+  private diagnostics(card: Card | undefined, candidateCount: number, focus: string | null, phase: CardPhase | null): LiveCardSyncDiagnostics {
+    return {
+      focusSession: focus,
+      phase,
+      candidateCount,
+      adopting: card?.fsm.phase === "adopting",
+      lastPushAt: card?.fsm.lastPushAt ?? null,
+      lastError: card?.fsm.lastError ?? null,
+      seq: card?.fsm.seq ?? 0,
     }
-    for (const [id, state] of [...this.carried]) if (state === "pending") this.carried.delete(id)
   }
 
   private alertText(row: LiveCardRow, kind: AlertKind): LiveAlert | undefined {
@@ -1309,155 +2008,166 @@ export class LiveCardNotifier {
     return track
   }
 
+  private newCard(deviceKey: string, nowMs: number, focusSessionId?: string): Card {
+    const fsm = createCardFsmState<CardFramePayload>(nowMs)
+    if (focusSessionId) fsm.focus = { sessionId: focusSessionId, since: nowMs }
+    return {
+      deviceKey,
+      fsm,
+      timers: new TimerMap(),
+      settledWaiters: [],
+      endWaiters: [],
+    }
+  }
+
   private card(deviceKey: string): Card {
     let card = this.cards.get(deviceKey)
     if (!card) {
-      card = { seq: 0, timer: null, heartbeat: null, dismiss: null, rotate: null, lastSentAt: 0, lastSureAt: this.now(), chain: Promise.resolve(), gen: 0 }
+      card = this.newCard(deviceKey, this.now())
       this.cards.set(deviceKey, card)
+      this.watchdog.syncLifecycle(this.cards.size)
     }
     return card
   }
 
-  private resetCard(deviceKey: string) {
-    this.clearTimers(deviceKey)
-    this.cards.delete(deviceKey)
-    this.card(deviceKey)
-  }
-
-  private clearTimers(deviceKey: string) {
+  private outstandingAlert(deviceKey: string): Card["previousAlert"] {
     const card = this.cards.get(deviceKey)
-    if (!card) return
-    card.gen += 1
-    for (const timer of [card.timer, card.heartbeat, card.dismiss, card.rotate, card.reassert, card.retryTimer]) if (timer) clearTimeout(timer)
-    card.timer = card.heartbeat = card.dismiss = card.rotate = card.reassert = null
-    card.retryTimer = undefined
+    if (!card) return undefined
+    if (card.previousAlert) return card.previousAlert
+    const inflight = card.fsm.inflight
+    if (!inflight?.alerts || !inflight.frame.noticeKey) return undefined
+    const done = new Promise<void>((resolve) => {
+      card.settledWaiters.push(resolve)
+    })
+    return { noticeKey: inflight.frame.noticeKey, done }
   }
 
-  private drop(row: LiveCardRow) {
-    if (!this.holds(row)) return
-    this.store.deleteLiveCard(row.device_key, row.push_token)
-    this.clearTimers(row.device_key)
-    this.cards.delete(row.device_key)
+  private resolveSettledWaiters(card: Card) {
+    const waiters = card.settledWaiters.splice(0, card.settledWaiters.length)
+    for (const resolve of waiters) resolve()
+  }
+
+  private resolveEndWaiters(card: Card, ended: boolean) {
+    const waiters = card.endWaiters.splice(0, card.endWaiters.length)
+    for (const waiter of waiters) waiter.resolve(ended && this.holds(waiter.row))
+  }
+
+  private forceRetireCard(deviceKey: string, card = this.cards.get(deviceKey)) {
+    if (card) {
+      card.timers.clearAll()
+      card.abort?.abort()
+      card.abort = undefined
+      if (card.fsm.phase !== "closed") {
+        this.dispatchCard(card, { type: "Close" })
+      }
+      this.resolveSettledWaiters(card)
+      this.resolveEndWaiters(card, false)
+      if (this.cards.get(deviceKey) === card) this.cards.delete(deviceKey)
+      this.watchdog.syncLifecycle(this.cards.size)
+    }
+    for (const [key, notice] of [...this.notices]) {
+      notice.cards.delete(deviceKey)
+      this.releaseRetiredNotice(key, notice)
+    }
     if (this.trackPruneTimer) this.pruneTracks(this.store.listLiveCards())
   }
 
+  private retireCard(deviceKey: string) {
+    const card = this.cards.get(deviceKey)
+    if (!card) return
+    card.timers.clearAll()
+    this.resolveEndWaiters(card, false)
+    if (card.fsm.phase !== "closed" && card.fsm.inflight === null) {
+      this.dispatchCard(card, { type: "Close" })
+    }
+    this.cards.delete(deviceKey)
+    this.watchdog.syncLifecycle(this.cards.size)
+  }
+
+  private resetCard(deviceKey: string) {
+    this.retireCard(deviceKey)
+    this.card(deviceKey)
+  }
+
+  private dropRowAndCard(row: LiveCardRow, card: Card | undefined) {
+    if (!this.holds(row)) {
+      if (card) this.resolveEndWaiters(card, false)
+      return
+    }
+    const waiters = card ? card.endWaiters.splice(0, card.endWaiters.length) : []
+    this.store.deleteLiveCard(row.device_key, row.push_token)
+    if (card) {
+      card.timers.clearAll()
+      if (card.fsm.phase !== "closed") {
+        this.dispatchCard(card, { type: "Close" })
+      }
+      this.resolveSettledWaiters(card)
+      if (this.cards.get(row.device_key) === card) this.cards.delete(row.device_key)
+    } else {
+      this.cards.delete(row.device_key)
+    }
+    this.watchdog.syncLifecycle(this.cards.size)
+    for (const waiter of waiters) waiter.resolve(true)
+    for (const key of [...this.notices.keys()]) this.fallback(key, row.device_key)
+    this.releaseRetiredNotices(row.device_key)
+    if (this.trackPruneTimer) this.pruneTracks(this.store.listLiveCards())
+  }
+
+  private drop(row: LiveCardRow) {
+    this.dropRowAndCard(row, this.cards.get(row.device_key))
+  }
+
   private armRotate(deviceKey: string) {
+    if (this.closed) return
     const row = this.store.liveCard(deviceKey)
     const card = this.cards.get(deviceKey)
     if (!row || !card) return
-    if (card.rotate) clearTimeout(card.rotate)
-    card.rotate = setTimeout(() => {
-      card.rotate = null
-      void this.rotate(row)
-    }, Math.max(0, row.started_at + this.rotateAfterMs - this.now()))
-    card.rotate.unref?.()
+    this.dispatchCard(card, { type: "ArmRotate", deadlineMs: row.started_at + this.rotateAfterMs })
   }
 
   private async rotate(row: LiveCardRow) {
-    if (!this.holds(row)) return
-    await this.postEnd(row)
-    this.drop(row)
-    this.options.onRotate?.(row.device_key)
+    if (await this.endAndDrop(row)) this.options.onRotate?.(row.device_key)
   }
-}
 
-type AlertKind = "waiting" | "question" | "done" | "failed"
-
-/** The approval's or question's id a rendered state carries (`render` puts the approval first). */
-function requestOf(state: Record<string, unknown>): string | undefined {
-  const approval = state.approval as { requestId?: string } | undefined
-  const question = state.question as { requestId?: string } | undefined
-  return approval?.requestId ?? question?.requestId
-}
-
-/** `device.registerPush`'s `liveStart`: `{token, accountId, hue?, locale?, keepSeconds?}`. Throws `invalid`. */
-export function parseLiveStart(value: unknown): LiveStart {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) fail("liveStart must be an object or null", "invalid")
-  const input = value as Record<string, unknown>
-  if (typeof input.token !== "string" || !ACTIVITY_TOKEN.test(input.token)) fail("liveStart.token must be 32–400 hex characters", "invalid")
-  if (typeof input.accountId !== "string" || !ACCOUNT_ID.test(input.accountId)) fail("liveStart.accountId must be 1–128 printable ASCII characters", "invalid")
-  const hue = input.hue
-  if (hue !== undefined && hue !== null && (typeof hue !== "number" || !Number.isInteger(hue) || hue < 0 || hue > 359)) {
-    fail("liveStart.hue must be an integer 0–359", "invalid")
+  private hasValidTicket(deviceKey: string): boolean {
+    if (!this.options.gateway) return false
+    const ticket = this.store.deviceByKey(deviceKey)?.push_token
+    return typeof ticket === "string" && isPushTicket(ticket)
   }
-  const keep = typeof input.keepSeconds === "number" && KEEP_CHOICES.has(input.keepSeconds) ? input.keepSeconds : DEFAULT_KEEP_SECONDS
-  return {
-    token: input.token,
-    accountId: input.accountId,
-    ...(typeof hue === "number" ? { hue } : {}),
-    // The app language (`language`, newer phones) before the zh / en pair every phone sends.
-    locale: appLocale(typeof input.language === "string" && input.language ? input.language : input.locale),
-    keepSeconds: keep,
+
+  private watchdogSnapshots(): WatchdogCardSnapshot[] {
+    const snapshots: WatchdogCardSnapshot[] = []
+    for (const [deviceKey, card] of this.cards) {
+      const row = this.store.liveCard(deviceKey)
+      const candidates = row ? this.candidates(row) : []
+      const hasBusyFocus = candidates.some((candidate) => candidate.phase === "running" || candidate.phase === "waiting")
+      snapshots.push({
+        deviceKey,
+        phase: card.fsm.phase,
+        hasBusyFocus,
+        hasValidTicket: this.hasValidTicket(deviceKey),
+        lastPushAt: card.fsm.lastPushAt,
+        timers: { ...card.fsm.timers },
+      })
+    }
+    return snapshots
   }
-}
 
-function readLiveStart(json: string | null | undefined): LiveStart | undefined {
-  if (!json) return undefined
-  try {
-    return parseLiveStart(JSON.parse(json))
-  } catch {
-    return undefined
+  protected runWatchdogSweep(): string[] {
+    return this.watchdog.sweep()
   }
-}
 
-function alertKey(track: Track): string | undefined {
-  if (track.stopped) return undefined
-  if (track.phase === "waiting") return `${track.sessionId}:${track.approval?.requestId ?? track.question?.requestId ?? ""}`
-  if (track.phase === "done" || track.phase === "failed") return `${track.sessionId}:${track.phase}:${track.endedAt ?? 0}`
-  return undefined
-}
+  protected activeTimerCount(): number {
+    let count = (this.trackPruneTimer ? 1 : 0) + this.startTimers.size + (this.watchdog.isActive() ? 1 : 0)
+    for (const card of this.cards.values()) count += card.timers.activeCount()
+    return count
+  }
 
-function alertKind(track: Track): AlertKind | undefined {
-  if (track.stopped) return undefined
-  if (track.phase === "waiting") return track.approval ? "waiting" : "question"
-  if (track.phase === "done" || track.phase === "failed") return track.phase
-  return undefined
-}
-
-function relevance(phase: unknown): number {
-  if (phase === "waiting") return 100
-  if (phase === "failed") return 80
-  if (phase === "running") return 50
-  return 20
-}
-
-function swiftSeconds(ms: number): number {
-  return ms / 1000 - SWIFT_REFERENCE_UNIX
-}
-
-function mapKind(kind: ToolKind): string {
-  if (kind === "execute") return "bash"
-  if (kind === "fetch") return "web"
-  return kind
-}
-
-/** The title the card shows: a command-named session's (v112 ③) in the card's language, else the stored one. */
-function cardTitle(session: { title: string; auto_title?: number; title_command?: string | null }, locale: string): string {
-  if (session.auto_title === AUTO_TITLE_COMMAND && session.title_command) return commandTitle(session.title_command, appLocale(locale))
-  return session.title
-}
-
-function clip(text: string, maxChars: number): string {
-  const chars = [...text]
-  return chars.length <= maxChars ? text : `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`
-}
-
-function fail(message: string, code: string): never {
-  throw Object.assign(new Error(message), { code })
-}
-
-// The phone's v94 notice row 「后台任务做完，Agent 会主动汇报」 (ios/App/Localizable.xcstrings), for the card's prompt line.
-const CONTINUE_NOTICE: Record<AppLocale, string> = {
-  "zh-Hans": "后台任务做完，Agent 会主动汇报",
-  "zh-Hant": "背景任務做完，Agent 會主動回報",
-  en: "Background work done, agent reports back",
-  de: "Hintergrundarbeit erledigt, Agent meldet sich",
-  fr: "Tâche d’arrière-plan terminée, l’agent fait le point",
-  ja: "バックグラウンドの作業が完了、エージェントが報告します",
-  ko: "백그라운드 작업 완료, 에이전트가 알려 드립니다",
-  "es-419": "Trabajo en segundo plano listo, el agente informa",
-}
-
-export function continueNotice(locale: AppLocale): string {
-  return CONTINUE_NOTICE[locale]
+  protected cardPhaseSnapshot(): Array<{ deviceKey: string; fsm: CardFsmState<CardFramePayload>; timerCount: number }> {
+    return [...this.cards.entries()].map(([deviceKey, card]) => ({
+      deviceKey,
+      fsm: card.fsm,
+      timerCount: card.timers.activeCount(),
+    }))
+  }
 }

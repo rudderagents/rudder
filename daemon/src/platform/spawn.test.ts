@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { windowsPowerShellEnv } from "./run"
 import { escapeBatchArgument, escapeBatchCommand, killTree, planSpawn, resolveWindowsCommand, UnsafeArgumentError } from "./spawn"
 
 // A Windows PATH as a typical npm + native-installer machine has it (Path, not PATH: Windows spells it that way).
 const ENV = {
-  Path: "C:\\Users\\tester\\.local\\bin;C:\\Program Files\\nodejs\\;C:\\Users\\tester\\AppData\\Roaming\\npm;\"C:\\Tools\\quoted\";relative\\bin",
+  Path: "C:\\Users\\tester\\.local\\bin;C:\\Program Files\\nodejs\\;C:\\Users\\tester\\AppData\\Roaming\\npm;\"C:\\Tools\\quoted\";relative\\bin;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\",
   PATHEXT: ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC",
   ComSpec: "C:\\Windows\\system32\\cmd.exe",
 }
@@ -18,6 +19,7 @@ const FILES = new Set(
     "C:\\Users\\tester\\AppData\\Roaming\\npm\\pi.ps1",
     "C:\\Users\\tester\\AppData\\Roaming\\npm\\opencode.js",
     "relative\\bin\\kimi.cmd",
+    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
   ].map((path) => path.toLowerCase()),
 )
 const exists = (path: string) => FILES.has(path.toLowerCase())
@@ -103,6 +105,24 @@ describe("planSpawn", () => {
 
   test("Windows, not on PATH: the bare name, so Bun's own not-found error surfaces", () => {
     expect(planSpawn(["kimi", "acp"], ENV, "win32", exists).argv).toEqual(["kimi", "acp"])
+  })
+})
+
+describe("Windows PowerShell under pwsh 7", () => {
+  // pwsh 7 puts its own module folders first in PSModulePath; Windows PowerShell 5.1 inherits them, loads 7's
+  // Microsoft.PowerShell.Security and Get-Acl fails ("rudder pair" from a pwsh window on the NUC, 2026-11-19).
+  const PWSH = { ...ENV, PSModulePath: "C:\\Users\\tester\\Documents\\PowerShell\\Modules;C:\\Program Files\\PowerShell\\7\\Modules" }
+
+  test("the module path is dropped whatever its case, everything else kept", () => {
+    expect(windowsPowerShellEnv({ PSMODULEPATH: "x", psmodulepath: "y", Path: "p" })).toEqual({ Path: "p" })
+    expect(windowsPowerShellEnv(PWSH).Path).toBe(ENV.Path)
+  })
+
+  test("powershell.exe and .ps1 agents start without it; other programs keep the caller's env", () => {
+    expect(planSpawn(["powershell.exe", "-Command", "1"], PWSH, "win32", exists).env).toEqual(ENV)
+    expect(planSpawn(["pi"], PWSH, "win32", exists).env).toEqual(ENV)
+    expect(planSpawn(["claude"], PWSH, "win32", exists).env).toBeUndefined()
+    expect(planSpawn(["codex"], PWSH, "win32", exists).env).toBeUndefined()
   })
 })
 

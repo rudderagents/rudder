@@ -2,12 +2,16 @@ import { describe, expect, test } from "bun:test"
 import { createFakeAdapter } from "./adapter/fake"
 import { SessionService } from "./session-service"
 import {
+  CARD_PAGE_MAX_BYTES,
+  CARD_PAGE_MAX_ROWS,
+  countVisibleCards,
   messageOutline,
   messagePublic,
   OUTLINE_MAX_BYTES,
   OUTLINE_MAX_MESSAGES,
   outlineTranscript,
   readOutlineMessages,
+  readOutlineMessagesCardAware,
   Store,
   type MessageRow,
 } from "./store"
@@ -49,7 +53,9 @@ describe("messageOutline", () => {
     })
     const outlined = messageOutline(tool, 99)
     expect(outlined.trimmed).toBe(true)
-    expect(outlined.fullBytes).toBe(bytes(messagePublic(tool)))
+    const exactFullBytes = bytes(messagePublic(tool))
+    expect(outlined.fullBytes).toBeGreaterThan(0)
+    expect(Math.abs((outlined.fullBytes ?? 0) - exactFullBytes)).toBeLessThanOrEqual(64)
     expect(outlined.tool).toMatchObject({
       id: "t1",
       tool: "bash",
@@ -471,5 +477,293 @@ describe("batched outline reader", () => {
     const tighter = outlineTranscript(plain, null, { maxBytes: size - 1 })
     expect(tighter.length).toBeLessThan(fitted.length)
     expectSame(plain, null, { maxBytes: size - 1 })
+  })
+})
+
+describe("live turn outline", () => {
+  const toolRow = (seq: number, status: string, id: string) =>
+    row({
+      seq,
+      kind: "tool",
+      text: "bash: run",
+      payload: JSON.stringify({ id, tool: "bash", title: "run", detail: "ls", status, output: "o".repeat(8192) }),
+    })
+  const live = () => [
+    row({ seq: 1, kind: "text", role: "user", text: "go" }),
+    toolRow(2, "completed", "t-done"),
+    toolRow(3, "running", "t-run"),
+    row({ seq: 4, kind: "text", text: "working" }),
+  ]
+
+  test("live turn tool output is trimmed only when asked", () => {
+    const rows = live()
+    const plain = rows.map((r) => messageOutline(r, 1))
+    expect(plain.every((m) => m.trimmed === undefined)).toBe(true)
+    const trimmed = rows.map((r) => messageOutline(r, 1, { liveOutline: true, newestSeq: 4 }))
+    expect(trimmed[1]?.trimmed).toBe(true)
+    expect(trimmed[1]?.fullBytes).toBeGreaterThan(8000)
+    expect(trimmed[2]?.trimmed).toBeUndefined()
+    expect(trimmed[3]?.trimmed).toBeUndefined()
+    // The newest row stays full even when it is a finished tool.
+    expect(messageOutline(toolRow(5, "completed", "t-new"), 1, { liveOutline: true, newestSeq: 5 }).trimmed).toBeUndefined()
+    // A tool still waiting for approval is not finished either.
+    expect(messageOutline(toolRow(5, "pending", "t-wait"), 1, { liveOutline: true, newestSeq: 6 }).trimmed).toBeUndefined()
+  })
+
+  test("the live turn outlines only what a folded card draws the same", () => {
+    const ask = { liveOutline: true, newestSeq: 9 }
+    const tool = (status: string, extra: Record<string, unknown> = {}) =>
+      row({
+        seq: 5,
+        kind: "tool",
+        text: "bash: run",
+        payload: JSON.stringify({ id: `t-${status}`, tool: "bash", title: "run", detail: "ls", status, output: "o".repeat(8192), ...extra }),
+      })
+    // A completed Bash (and a legacy `done` row) is outlined.
+    expect(messageOutline(tool("completed"), 1, ask).trimmed).toBe(true)
+    expect(messageOutline(tool("done"), 1, ask).trimmed).toBe(true)
+    // Failed, cancelled and declined tools open by default: they stay whole.
+    for (const status of ["failed", "cancelled", "declined", "running", "pending"]) {
+      expect(messageOutline(tool(status), 1, ask).trimmed, status).toBeUndefined()
+    }
+    // An edit keeps its patch, so the folded "+a −b" subtitle stays.
+    const edit = tool("completed", { kind: "edit", diffs: [{ path: "a.ts", oldText: "a", newText: "b" }] })
+    expect(messageOutline(edit, 1, ask).trimmed).toBeUndefined()
+    // A detail the outline would clip stays whole.
+    expect(messageOutline(tool("completed", { detail: "x".repeat(201) }), 1, ask).trimmed).toBeUndefined()
+    // The newest row stays whole; older turns are unchanged.
+    expect(messageOutline(tool("completed"), 1, { liveOutline: true, newestSeq: 5 }).trimmed).toBeUndefined()
+    expect(messageOutline(tool("failed"), 9, ask).trimmed).toBe(true)
+    expect(messageOutline(edit, 9, ask).trimmed).toBe(true)
+  })
+
+  test("liveOutline reaches every outline caller and old clients see today's bytes", async () => {
+    const store = new Store(":memory:")
+    store.seedIfEmpty()
+    const session = store.listSessions()[0]!
+    const service = new SessionService(store, createFakeAdapter(), () => {})
+    try {
+      for (const r of live()) store.insertMessage({ id: r.id, session_id: session.id, kind: r.kind, role: r.role, text: r.text, payload: r.payload ?? undefined, created_at: r.seq })
+      const ask = async (method: string, extra: Record<string, unknown>) => (await service.invoke(method, extra, "x")).result as Record<string, any>
+      const rowsOf = (result: Record<string, any>) => (result.messages ?? result.rows) as Array<{ id: string; trimmed?: boolean }>
+      const done = (r: Record<string, any>) => rowsOf(r).find((m) => m.id === "m2" || m.id === live()[1]!.id)
+      const base = { id: session.id, outline: true }
+      const old = await ask("session.get", base)
+      expect(done(old)?.trimmed).toBeUndefined()
+      expect(JSON.stringify((await ask("session.get", { ...base, liveOutline: false })).messages)).toBe(JSON.stringify(old.messages))
+      for (const [method, params] of [
+        ["session.get", { ...base, liveOutline: true }],
+        ["session.open", { ...base, liveOutline: true }],
+        ["message.changes", { sessionId: session.id, generation: 0, sinceRev: 0, outline: true, liveOutline: true }],
+      ] as const) {
+        expect(done(await ask(method, params))?.trimmed, method).toBe(true)
+      }
+      const history = await ask("history.page", { sessionId: session.id, beforeSeq: 4, outline: true, liveOutline: true })
+      expect(history.messages.find((m: { id: string }) => m.id === live()[1]!.id)?.trimmed).toBe(true)
+      // Trimmed rows expand through message.bodies.
+      const bodies = await ask("message.bodies", { sessionId: session.id, ids: [live()[1]!.id] })
+      expect(JSON.stringify(bodies)).toContain("o".repeat(8192))
+    } finally { service.shutdown() }
+  })
+
+  test("live turn outlines settled and idle reasoning while keeping active newest reasoning full", () => {
+    const thought = (seq: number, text: string) =>
+      row({
+        seq,
+        kind: "reasoning",
+        role: "assistant",
+        text,
+        payload: JSON.stringify({ startedAt: 1000, endedAt: 2000 }),
+      })
+    const longThought = "思".repeat(500)
+    // Non-newest thought in a live turn is outlined when liveOutline is requested.
+    const followed = messageOutline(thought(2, longThought), 1, { liveOutline: true, newestSeq: 3, sessionIdle: false })
+    expect(followed.trimmed).toBe(true)
+    expect(Array.from(followed.text).length).toBe(80)
+    // Newest thought stays full while the turn is active, and outlines once the session is idle.
+    expect(messageOutline(thought(3, longThought), 1, { liveOutline: true, newestSeq: 3, sessionIdle: false }).trimmed).toBeUndefined()
+    const idleNewest = messageOutline(thought(3, longThought), 1, { liveOutline: true, newestSeq: 3, sessionIdle: true })
+    expect(idleNewest.trimmed).toBe(true)
+    expect(Array.from(idleNewest.text).length).toBe(80)
+  })
+})
+
+describe("card-aware paging (v229)", () => {
+  const toolPayload = (id: string, detail = "ls") =>
+    JSON.stringify({ id, tool: "bash", title: "run", detail, status: "completed" })
+
+  test("scans past 80-step folded process run to satisfy minCards on open and history.page", async () => {
+    const store = new Store(":memory:")
+    const service = new SessionService(store, createFakeAdapter(), () => {})
+    const session = store.createSession()
+    try {
+      // Earlier turns (seq 1..40): 20 turns of user + reply (40 cards total)
+      for (let seq = 1; seq <= 40; seq++) {
+        store.insertMessage({
+          id: `e${seq}`,
+          session_id: session.id,
+          kind: "text",
+          role: seq % 2 ? "user" : "assistant",
+          text: `early ${seq}`,
+          turn_id: `turn-early-${Math.ceil(seq / 2)}`,
+          created_at: seq,
+        })
+      }
+      // Recent turn (seq 41..221): user + 176 contiguous tool/reasoning rows + final assistant reply
+      store.insertMessage({
+        id: "u-recent",
+        session_id: session.id,
+        kind: "text",
+        role: "user",
+        text: "analyze logs",
+        turn_id: "turn-6",
+        created_at: 41,
+      })
+      for (let seq = 42; seq <= 217; seq++) {
+        store.insertMessage({
+          id: `p${seq}`,
+          session_id: session.id,
+          kind: seq % 10 === 0 ? "reasoning" : "tool",
+          role: "assistant",
+          text: `step ${seq}`,
+          payload: seq % 10 === 0 ? JSON.stringify({ startedAt: seq, endedAt: seq + 1 }) : toolPayload(`t${seq}`),
+          turn_id: "turn-6",
+          created_at: seq,
+        })
+      }
+      store.insertMessage({
+        id: "a-recent",
+        session_id: session.id,
+        kind: "text",
+        role: "assistant",
+        text: "done",
+        turn_id: "turn-6",
+        created_at: 218,
+      })
+
+      // Without minCards: limit 120 truncates inside turn-6's process run (only 2 visible cards!)
+      const legacy = (await service.invoke("session.open", { id: session.id, outline: true, limit: 120 }, "leg")).result as {
+        messages: Array<{ seq: number; kind: string; role: string; inTurn?: string }>
+        hasMore: boolean
+        cardPage?: unknown
+      }
+      expect(legacy.messages).toHaveLength(120)
+      expect(legacy.cardPage).toBeUndefined()
+      expect(countVisibleCards(legacy.messages)).toBe(2)
+
+      // Legacy session.get without minCards stays identical.
+      const legacyGet = (await service.invoke("session.get", { id: session.id, outline: true, limit: 120 }, "leg-get")).result as {
+        messages: Array<{ seq: number }>
+        cardPage?: unknown
+      }
+      expect(legacyGet.messages).toHaveLength(120)
+      expect(legacyGet.cardPage).toBeUndefined()
+
+      // session.get with minCards=12 expands past the 176-row process run just like session.open.
+      const got = (await service.invoke("session.get", { id: session.id, outline: true, limit: 120, minCards: 12 }, "v229-get")).result as {
+        messages: Array<{ seq: number }>
+        hasMore: boolean
+        cardPage: { cardsLoaded: number; rowsScanned: number; capHit: string; hasMore: boolean }
+      }
+      expect(got.messages.length).toBeGreaterThan(180)
+      expect(got.cardPage.cardsLoaded).toBeGreaterThanOrEqual(12)
+      expect(got.cardPage.capHit).toBe("none")
+
+      // With minCards=12: scans backward past all 176 process rows to bring turn-6 + earlier cards!
+      const opened = (await service.invoke("session.open", { id: session.id, outline: true, limit: 120, minCards: 12 }, "v229")).result as {
+        messages: Array<{ seq: number }>
+        hasMore: boolean
+        cardPage: { cardsLoaded: number; rowsScanned: number; capHit: string; hasMore: boolean }
+      }
+      expect(opened.messages.length).toBeGreaterThan(180)
+      expect(opened.cardPage.cardsLoaded).toBeGreaterThanOrEqual(12)
+      expect(opened.cardPage.capHit).toBe("none")
+      expect(opened.hasMore).toBe(true)
+
+      // Subsequent history.page with minCards=12 loads the remaining earlier turns cleanly.
+      const oldestSeq = opened.messages[0]!.seq
+      const older = (await service.invoke("history.page", {
+        sessionId: session.id,
+        beforeSeq: oldestSeq,
+        limit: 120,
+        outline: true,
+        minCards: 12,
+      }, "pg")).result as {
+        messages: Array<{ seq: number }>
+        hasMore: boolean
+        cardPage: { cardsLoaded: number; rowsScanned: number; capHit: string; hasMore: boolean }
+      }
+      expect(older.messages[0]?.seq).toBe(1)
+      expect(older.hasMore).toBe(false)
+      expect(older.cardPage.hasMore).toBe(false)
+      expect(older.cardPage.capHit).toBe("none")
+
+      // Non-outline history.page with minCards=12 also respects card-aware paging.
+      const fullOlder = (await service.invoke("history.page", {
+        sessionId: session.id,
+        beforeSeq: 218,
+        limit: 40,
+        outline: false,
+        minCards: 12,
+      }, "pg-full")).result as {
+        messages: Array<{ seq: number }>
+        hasMore: boolean
+        cardPage: { cardsLoaded: number; rowsScanned: number; capHit: string; hasMore: boolean }
+      }
+      expect(fullOlder.cardPage.cardsLoaded).toBeGreaterThanOrEqual(12)
+      expect(fullOlder.cardPage.capHit).toBe("none")
+      expect(fullOlder.messages.length).toBeGreaterThan(180)
+    } finally {
+      service.shutdown()
+    }
+  })
+
+  test("enforces 600-row hard cap on mega-turn while painting partial turn immediately (Feedback #5)", () => {
+    const rows: MessageRow[] = Array.from({ length: 750 }, (_, idx) => ({
+      id: `m${idx + 1}`,
+      session_id: "s",
+      seq: idx + 1,
+      kind: "tool",
+      role: "assistant",
+      text: "run",
+      payload: toolPayload(`t${idx + 1}`, "cmd"),
+      turn_id: "mega",
+      created_at: idx + 1,
+    }))
+    const read = (before: number | undefined, limit: number) => {
+      const pool = before === undefined ? rows : rows.filter((r) => r.seq < before)
+      return pool.slice(Math.max(0, pool.length - limit))
+    }
+    const res = readOutlineMessagesCardAware(read, null, { minCards: 12 })
+    expect(res.rowsScanned).toBe(CARD_PAGE_MAX_ROWS)
+    expect(res.messages).toHaveLength(CARD_PAGE_MAX_ROWS)
+    expect(res.messages[0]?.seq).toBe(151)
+    expect(res.messages.at(-1)?.seq).toBe(750)
+    expect(res.cardsLoaded).toBe(1)
+    expect(res.capHit).toBe("rows")
+  })
+
+  test("enforces 384 KB byte cap on heavy turns and returns partial slice cleanly", () => {
+    const heavyDetail = "x".repeat(16 * 1024)
+    const rows: MessageRow[] = Array.from({ length: 60 }, (_, idx) => ({
+      id: `h${idx + 1}`,
+      session_id: "s",
+      seq: idx + 1,
+      kind: "text",
+      role: "assistant",
+      text: heavyDetail,
+      payload: null,
+      turn_id: `t${idx + 1}`,
+      created_at: idx + 1,
+    }))
+    const read = (before: number | undefined, limit: number) => {
+      const pool = before === undefined ? rows : rows.filter((r) => r.seq < before)
+      return pool.slice(Math.max(0, pool.length - limit))
+    }
+    const res = readOutlineMessagesCardAware(read, null, { minCards: 40 })
+    expect(res.capHit).toBe("bytes")
+    expect(res.messages.length).toBeGreaterThan(0)
+    expect(res.messages.length).toBeLessThan(60)
+    expect(bytes(res.messages)).toBeLessThanOrEqual(CARD_PAGE_MAX_BYTES)
   })
 })

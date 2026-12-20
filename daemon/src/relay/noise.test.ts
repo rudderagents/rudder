@@ -3,8 +3,10 @@ import { describe, expect, test } from "bun:test"
 import { createFakeAdapter } from "../adapter/fake"
 import { SessionService } from "../session-service"
 import { Store } from "../store"
-import { chunkFrame, MAX_FRAME_BYTES, Reassembler, SecureChannel } from "./frame"
-import { NoiseError, NoiseHandshake, pairingPsk, relayPrologue, relayPsk } from "./noise"
+import { inflateRawSync } from "node:zlib"
+import { deflateFrame } from "../ws-send"
+import { chunkFrame, DEFLATE, MAX_FRAME_BYTES, Reassembler, SecureChannel } from "./frame"
+import { CipherState, NoiseError, NoiseHandshake, pairingPsk, relayPrologue, relayPsk } from "./noise"
 
 const hex = (value: string) => Buffer.from(value, "hex")
 
@@ -55,6 +57,11 @@ function pair(options: { psk: Buffer; prologue: Buffer; initEphemeral?: Buffer; 
   const responder = new NoiseHandshake("responder", { psk: options.psk, prologue: options.prologue, ephemeral: options.respEphemeral })
   return { initiator, responder }
 }
+
+test("the shared Noise vectors match the daemon's reference values", async () => {
+  const vector = await Bun.file(new URL("../fixtures/vectors/noise.json", import.meta.url)).json()
+  expect(vector).toEqual({ official: OFFICIAL, relay: RELAY_VECTOR })
+})
 
 describe("Noise NNpsk0 (AESGCM)", () => {
   test("matches the official cacophony vector in both roles", () => {
@@ -145,6 +152,31 @@ describe("relay framing", () => {
   test("refuses unknown flag bits", () => {
     expect(() => new Reassembler().push(Buffer.from([0x02, 0x41]))).toThrow(NoiseError)
   })
+
+  test("chunkFrame sets extra flags on every chunk and FIN only on the last", () => {
+    const chunks = chunkFrame(Buffer.alloc(150_000, 0x61), 65_000, DEFLATE)
+    expect(chunks.map((c) => c[0])).toEqual([DEFLATE, DEFLATE, DEFLATE | 1])
+    expect(chunkFrame(Buffer.alloc(10)).map((c) => c[0])).toEqual([1])
+  })
+
+  test("sealed deflated chunks open to the same bytes", () => {
+    const { initiator, responder } = pair({ psk: Buffer.alloc(32, 9), prologue: Buffer.alloc(0) })
+    responder.readMessage(initiator.writeMessage())
+    initiator.readMessage(responder.writeMessage())
+    const phone = initiator.split(), daemon = responder.split()
+    const sender = new SecureChannel(daemon.send, daemon.receive)
+    const raw = JSON.stringify({ v: 1, id: "c", type: "result", result: { messages: Array.from({ length: 400 }, (_, i) => ({ id: `m${i}`, text: `row ${i} of the window` })) } })
+    const deflated = deflateFrame(raw)!
+    expect(deflated.byteLength).toBeLessThan(Buffer.byteLength(raw))
+    const sealed = sender.seal(deflated, DEFLATE)
+    expect(sealed.length).toBe(1)
+    const plain = phone.receive.decrypt(Buffer.alloc(0), sealed[0]!)
+    expect(plain[0]).toBe(0x03)
+    expect(plain.subarray(1).equals(deflated)).toBe(true)
+    expect(inflateRawSync(plain.subarray(1)).toString("utf8")).toBe(raw)
+    // An unflagged seal is unchanged: FIN only.
+    expect(phone.receive.decrypt(Buffer.alloc(0), sender.seal(raw)[0]!)[0]).toBe(0x01)
+  })
 })
 
 describe("rudder relay vector (shared with RudderKitTests)", () => {
@@ -233,4 +265,14 @@ describe("body page transport", () => {
       expect(oversizedPage).toBe(true)
     } finally { service.shutdown() }
   })
+})
+
+test("TS fallback CipherState.decrypt enforces 2^64-1 nonce exhaustion", () => {
+  const cipher = new CipherState()
+  cipher.initializeKey(Buffer.alloc(32, 3))
+  ;(cipher as unknown as { native: unknown; key: Buffer; nonce: bigint }).native = null
+  ;(cipher as unknown as { native: unknown; key: Buffer; nonce: bigint }).key = Buffer.alloc(32, 3)
+  ;(cipher as unknown as { native: unknown; key: Buffer; nonce: bigint }).nonce = 0xffff_ffff_ffff_ffffn
+  expect(() => cipher.encrypt(Buffer.alloc(0), Buffer.from("x"))).toThrow("nonce exhausted")
+  expect(() => cipher.decrypt(Buffer.alloc(0), Buffer.alloc(32))).toThrow("nonce exhausted")
 })

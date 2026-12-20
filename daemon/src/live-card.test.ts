@@ -23,10 +23,12 @@ import {
   YIELD_APPROVAL_MS,
   YIELD_QUESTION_MS,
 } from "./live-card"
-import { type LiveField, openBytes, openLive } from "./push"
+import { type LiveField, MAX_TIMER_MS, openBytes, openLive, PushNotifier, RETRY_AFTER_MAX_MS } from "./push"
+import { createCardFsmState, stepCardFsm, type CardFsmConfig } from "./live-card/fsm"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 const SESSION_KEY = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 const TICKET = "ticket-one-aaaaaaaaaaaa"
@@ -43,12 +45,16 @@ type Posted = {
   token?: string
   attributesType?: string
   attributes?: Record<string, unknown>
+  deliveryId?: string
+  fallback?: { ciphertext: string; collapseId?: string }
+  scope?: string
+  ticket?: string
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -220,6 +226,17 @@ describe("pickFocus", () => {
     expect(othersOf([ask, run], "run").waiting).toBe(1)
   })
 
+  test("compact summary preserves one hundred active sessions and distinct known waits", () => {
+    const all = Array.from({ length: 100 }, (_, i) => candidate(String(i), "running", i))
+    all[1] = candidate("1", "waiting", 1)
+    all[2] = candidate("2", "waiting", 2, { waitingOn: "question" })
+    all[3] = candidate("3", "waiting", 3, { waitingOn: "approval" })
+    expect(othersOf(all, "0")).toMatchObject({ activeTotal: 100, waitKinds: ["approval", "question"] })
+    expect(othersOf(all, "0").wait).toBeUndefined()
+    const both = candidate("other", "waiting", 2, { waitingOn: "approval", alsoWaitingForReply: true })
+    expect(othersOf([all[0]!, both], "0").waitKinds).toEqual(["approval", "question"])
+  })
+
   test("others counts running and waiting sessions, latest first", () => {
     const all = [
       candidate("focus", "running", 50),
@@ -229,9 +246,9 @@ describe("pickFocus", () => {
       candidate("done", "done", 90, { endedAt: 90 }),
     ]
     // The waiting one is named on its own line, so the running line names only running sessions.
-    expect(othersOf(all, "focus")).toEqual({ count: 3, waiting: 1, sessionIds: ["mid", "old"], wait: { sessionId: "new", kind: "approval" } })
+    expect(othersOf(all, "focus")).toEqual({ activeTotal: 4, waitKinds: ["approval"], count: 3, waiting: 1, sessionIds: ["mid", "old"], wait: { sessionId: "new", kind: "approval" } })
     // Without the line (a gateway that predates it) every other session is named, latest first.
-    expect(othersOf(all, "focus", false)).toEqual({ count: 3, waiting: 1, sessionIds: ["new", "mid"] })
+    expect(othersOf(all, "focus", false)).toEqual({ activeTotal: 4, waitKinds: ["approval"], count: 3, waiting: 1, sessionIds: ["new", "mid"] })
   })
 
   test("v79: others.wait names the session that has waited longest, even when the main area is itself waiting", () => {
@@ -263,7 +280,7 @@ describe("pickFocus", () => {
 
 describe("live card", () => {
   test("a continuation's prompt line is the notice in each phone's language", async () => {
-    for (const [locale, notice] of [["en", "Background work done, agent reports back"], ["ja", "バックグラウンドの作業が完了、エージェントが報告します"], ["zh", "后台任务做完，Agent 会主动汇报"]]) {
+    for (const [locale, notice] of [["en", "Background task finished"], ["ja", "バックグラウンドタスクが完了"], ["zh", "后台任务已完成"]]) {
       const h = harness()
       const id = h.session("迁移")
       h.card.turnStarted(id, "Subagent finished:\nAll 3 files", { continuation: true })
@@ -277,7 +294,7 @@ describe("live card", () => {
     const catalog = JSON.parse(readFileSync(join(import.meta.dir, "./fixtures/app-catalog-alerts.json"), "utf8")) as {
       strings: Record<string, Record<string, string>>
     }
-    const entry = catalog.strings["后台任务做完，Agent 会主动汇报"]
+    const entry = catalog.strings["后台任务已完成"]
     for (const locale of APP_LOCALES) expect(continueNotice(locale)).toBe(entry[locale])
   })
 
@@ -311,7 +328,7 @@ describe("live card", () => {
     await waitFor(() => h.posts.length >= 1)
     let notified = 0
     const carried = h.card.armPermission(a, { id: "req-1", tool: "Bash", detail: "rm -rf build", kind: "execute" }, () => notified++)
-    expect(carried).toBe(true)
+    expect(carried).toEqual(new Set([SESSION_KEY]))
     h.card.status(a, "waiting")
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "waiting"))
     h.card.tool(b, { id: "t1", title: "bun test", kind: "execute", status: "running" })
@@ -324,7 +341,57 @@ describe("live card", () => {
     expect(open((waiting[0]!.contentState.approval as { summarySealed: string }).summarySealed, "approval.summary", a, "req-1")).toBe("rm -rf build")
     expect(notified).toBe(0)
     // A second approval while the card shows the first: no card for it, the caller notifies.
-    expect(h.card.armPermission(b, { id: "req-2", tool: "Bash", detail: "ls", kind: "execute" }, () => {})).toBe(false)
+    expect(h.card.armPermission(b, { id: "req-2", tool: "Bash", detail: "ls", kind: "execute" }, () => {}).size).toBe(0)
+  })
+
+  // v182 2304: an irreversible (or unknown-tier) approval waits on the card as 「等你确认」 with nothing to decide it with.
+  test("a view-only approval waits on the card without an approval object, an alert or its request id", async () => {
+    const h = harness()
+    const a = h.session("A")
+    h.card.turnStarted(a, "a")
+    h.register()
+    await waitFor(() => h.posts.length >= 1)
+    let notified = 0
+    const covered = h.card.armPermission(a, { id: "req-irr", tool: "Bash", detail: "git push --force", kind: "execute" }, () => notified++, { viewOnly: true })
+    // No device is covered: the caller's view-only banner is the signal.
+    expect(covered.size).toBe(0)
+    h.card.status(a, "waiting")
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "waiting"))
+    await Bun.sleep(40)
+    const waiting = h.posts.filter((post) => post.contentState.phase === "waiting")
+    expect(waiting.length).toBeGreaterThanOrEqual(1)
+    for (const post of waiting) {
+      expect(post.contentState.viewOnly).toBe(true)
+      expect(post.contentState.approval).toBeUndefined()
+      expect(post.alert).toBeUndefined()
+      // Not the id, the tool or the command: nothing a card button could release.
+      expect(JSON.stringify(post.contentState)).not.toContain("req-irr")
+    }
+    expect(waiting[0]!.priority).toBe(10)
+    expect(notified).toBe(0)
+    // Answered in the app: the card runs again and the flag goes.
+    h.card.settle(a, "req-irr")
+    await waitFor(() => h.posts.at(-1)!.contentState.phase === "running")
+    expect(h.posts.at(-1)!.contentState.viewOnly).toBeUndefined()
+  })
+
+  test("a view-only approval counts as waiting beside another session's approval", async () => {
+    const h = harness()
+    const a = h.session("A")
+    const b = h.session("B")
+    h.card.turnStarted(a, "a")
+    h.card.turnStarted(b, "b")
+    h.register()
+    await waitFor(() => h.posts.length >= 1)
+    h.card.armPermission(a, { id: "req-a", tool: "Bash", detail: "ls", kind: "execute" }, () => {})
+    h.card.status(a, "waiting")
+    h.card.armPermission(b, { id: "req-b", tool: "Bash", detail: "rm -rf /", kind: "execute" }, () => {}, { viewOnly: true })
+    h.card.status(b, "waiting")
+    await waitFor(() => h.posts.some((post) => (post.contentState.others as { waiting?: number } | undefined)?.waiting === 1))
+    const last = h.posts.at(-1)!
+    expect(last.contentState.sessionId).toBe(a)
+    expect((last.contentState.approval as { requestId: string }).requestId).toBe("req-a")
+    expect((last.contentState.others as { wait?: { sessionId: string; kind: string } }).wait).toMatchObject({ sessionId: b, kind: "approval" })
   })
 
   // Security review 11-11: the requestId rides in the clear, so a gateway could pair an old sealed `ls` with the id of a
@@ -384,12 +451,38 @@ describe("live card", () => {
     h.card.tool(id, { ...tool, status: "completed" })
     await Bun.sleep(25)
     expect(h.posts).toHaveLength(completed)
-    expect(h.card.armPermission(id, { id: "next", tool: "Bash", detail: "next step", kind: "execute" }, () => {})).toBe(true)
+    expect(h.card.armPermission(id, { id: "next", tool: "Bash", detail: "next step", kind: "execute" }, () => {}).size).toBe(1)
     await waitFor(() => h.posts.at(-1)?.contentState.phase === "waiting")
     h.card.settle(id, "next")
     h.card.status(id, "idle", { phase: "done" })
     await waitFor(() => h.posts.at(-1)?.contentState.phase === "done")
     await h.card.abandonAll()
+  })
+
+  test("a restart adopts the card it left: no end, and the resumed turn updates the same activity", async () => {
+    const h = harness()
+    h.store.putLiveCard({ device_key: SESSION_KEY, activity_id: "act-1", push_token: TOKEN, keep_seconds: 300, locale: "zh", started_at: h.now() - 60_000, focus_session: null, state: null })
+    h.card.adoptAll(200)
+    await Bun.sleep(30)
+    expect(h.posts.some((post) => post.event === "end")).toBe(false)
+    const a = h.session("A")
+    h.card.turnStarted(a, "continue", { continuation: true })
+    await waitFor(() => h.posts.some((post) => post.event === "update" && post.contentState.phase === "running"))
+    expect(h.posts.every((post) => post.token === undefined || post.token === TOKEN)).toBe(true)
+    await Bun.sleep(250)
+    expect(h.posts.some((post) => post.event === "end")).toBe(false)
+    expect(h.store.liveCard(SESSION_KEY)?.push_token).toBe(TOKEN)
+    await h.card.abandonAll()
+  })
+
+  test("a restart with nothing resumed ends the adopted card once the hold runs out", async () => {
+    const h = harness()
+    h.store.putLiveCard({ device_key: SESSION_KEY, activity_id: "act-1", push_token: TOKEN, keep_seconds: 300, locale: "zh", started_at: h.now() - 60_000, focus_session: null, state: null })
+    h.card.adoptAll(40)
+    await Bun.sleep(20)
+    expect(h.posts).toHaveLength(0)
+    await waitFor(() => h.posts.some((post) => post.event === "end"))
+    await waitFor(() => h.store.liveCard(SESSION_KEY) === null)
   })
 
   test("done stays on the card, a new turn reuses the token, and the stay's end ends the card", async () => {
@@ -400,7 +493,7 @@ describe("live card", () => {
     await waitFor(() => h.posts.length >= 1)
     h.card.status(a, "idle", { phase: "done", result: "登录后回跳改成读 next 参数。后面", changes: { added: 26, removed: 2, files: 3 } })
     let notified = 0
-    expect(h.card.takeResult(a, () => notified++)).toBe(true)
+    expect(h.card.takeResult(a, () => notified++).size).toBe(1)
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
     const done = h.posts.find((post) => post.contentState.phase === "done")!
     expect(done.event).toBe("update")
@@ -432,7 +525,7 @@ describe("live card", () => {
     h.register()
     await waitFor(() => h.posts.length >= 1)
     h.card.status(a, "idle", { phase: "failed", result: "Error: usage", reason: { code: "usage_limit", resetsAt: 1_800_000_900_000 } })
-    expect(h.card.takeResult(a, () => {})).toBe(true)
+    expect(h.card.takeResult(a, () => {}).size).toBe(1)
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "failed"))
     const failed = h.posts.find((post) => post.contentState.phase === "failed")!
     expect(failed.contentState.sessionId).toBe(a)
@@ -530,7 +623,7 @@ describe("live card", () => {
     h.register()
     await waitFor(() => h.posts.length >= 1)
     h.card.status(a, "idle", { phase: "done" })
-    expect(h.card.takeResult(a, () => {})).toBe(false)
+    expect(h.card.takeResult(a, () => {}).size).toBe(0)
   })
 
   test("a question alerts with 等你回答, and without an alert on a gateway that predates it", async () => {
@@ -544,7 +637,7 @@ describe("live card", () => {
     h.card.turnStarted(a, "a")
     h.register()
     await waitFor(() => h.posts.length >= 1)
-    expect(h.card.armQuestion(a, { id: "q-1", questions: [{ question: "内存还是 Redis？" }] }, () => {})).toBe(true)
+    expect(h.card.armQuestion(a, { id: "q-1", questions: [{ question: "内存还是 Redis？" }] }, () => {}).size).toBe(1)
     h.card.status(a, "waiting")
     await waitFor(() => h.posts.filter((post) => post.contentState.question).length >= 3)
     const asked = h.posts.filter((post) => post.contentState.question)
@@ -576,6 +669,23 @@ describe("live card", () => {
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "done" && post.alert))
     expect(h.posts.find((post) => post.contentState.phase === "done" && post.alert)!.alert).toEqual({ title: "Done", body: "This turn finished" })
     expect(h.posts.filter((post) => post.alert?.titleKey !== undefined)).toHaveLength(1)
+  })
+
+  test("100 concurrent sessions reach the phone and an older gateway retries the capped payload", async () => {
+    const h = harness(body => {
+      const others = body.contentState.others as { activeTotal?: number } | undefined
+      if (others?.activeTotal !== undefined) {
+        return new Response(JSON.stringify({ error: "bad_request", message: "contentState.others carries only count, waiting, titleSealed and wait" }), { status: 400 })
+      }
+      return new Response(JSON.stringify({ ok: true }))
+    })
+    for (let index = 0; index < 100; index++) h.card.turnStarted(h.session(String(index)), "run")
+    h.register()
+    await waitFor(() => h.posts.length >= 2)
+    expect(h.posts[0]!.contentState.arcTick).toBe(0)
+    expect(h.posts[0]!.contentState.others).toMatchObject({ count: 50, activeTotal: 100 })
+    expect(h.posts[1]!.contentState.others).not.toHaveProperty("activeTotal")
+    await h.card.abandonAll()
   })
 
   test("v79: the card names the earliest other wait, and drops it on a gateway that predates it", async () => {
@@ -637,6 +747,7 @@ describe("live card", () => {
     for (let i = 0; i < 2; i++) {
       const frame = await beat()
       expect(frame.priority).toBe(5)
+      expect(frame.contentState.arcTick).toBe(i + 1)
       expect(frame.staleDate).toBe(Math.floor(h.now() / 1000) + CARD_STALE_SECONDS)
       expect(frame.alert).toBeUndefined()
     }
@@ -725,7 +836,7 @@ describe("live card", () => {
     await Bun.sleep(30)
     let notified = 0
     // The register frame already failed: the card is not a channel, the caller notifies.
-    expect(h.card.armPermission(a, { id: "r", tool: "Bash", detail: "x", kind: "execute" }, () => notified++)).toBe(false)
+    expect(h.card.armPermission(a, { id: "r", tool: "Bash", detail: "x", kind: "execute" }, () => notified++).size).toBe(0)
   })
 
   test("superseded frames are not sent: after a slow post only the latest state goes", async () => {
@@ -769,7 +880,7 @@ describe("live card", () => {
     h.card.tool(a, { id: "t1", title: "step one", kind: "execute", status: "running" })
     await waitFor(() => hung === 1)
     let notified = 0
-    expect(h.card.armPermission(a, { id: "req-1", tool: "Bash", detail: "rm -rf build", kind: "execute" }, () => notified++)).toBe(true)
+    expect(h.card.armPermission(a, { id: "req-1", tool: "Bash", detail: "rm -rf build", kind: "execute" }, () => notified++).size).toBe(1)
     const asked = Date.now()
     h.card.status(a, "waiting")
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "waiting"), 500)
@@ -839,6 +950,23 @@ describe("live card", () => {
     h.card.tool(b, { id: "t2", title: "bun test", kind: "execute", status: "running" })
     await Bun.sleep(40)
     expect(h.posts.at(-1)!.contentState.sessionId).toBe(a)
+    await h.card.abandonAll()
+  })
+
+  test("v235: a running card says when its turn stalled, and drops it once the turn moves or ends", async () => {
+    const h = harness()
+    const a = h.session("改")
+    h.card.turnStarted(a, "改")
+    h.card.stalled(a, true)
+    h.register()
+    await waitFor(() => h.posts.at(-1)?.contentState.stalled === true)
+    h.card.stalled(a, false)
+    await waitFor(() => h.posts.at(-1)!.contentState.stalled === undefined)
+    // 停止并继续: the next turn starts before the stalled one reports its end.
+    h.card.stalled(a, true)
+    await waitFor(() => h.posts.at(-1)!.contentState.stalled === true)
+    h.card.turnStarted(a, "continue", { continuation: true })
+    await waitFor(() => h.posts.at(-1)!.contentState.stalled === undefined)
     await h.card.abandonAll()
   })
 
@@ -912,7 +1040,11 @@ describe("live card", () => {
     h.card.armPermission(a, { id: "req", tool: long(40), detail: long(200), kind: "execute" }, () => {})
     h.card.armQuestion(a, { id: "q", questions: [{ question: long(200) }] }, () => {})
     await waitFor(() => h.posts.at(-1)!.contentState.phase === "waiting")
-    for (const post of h.posts) expect(new TextEncoder().encode(JSON.stringify(post)).length).toBeLessThan(3600)
+    for (const post of h.posts) {
+      expect(new TextEncoder().encode(JSON.stringify(post)).length).toBeLessThan(8192)
+      const { deliveryId: _d, fallback: _f, scope: _s, ...apnsPayload } = post
+      expect(new TextEncoder().encode(JSON.stringify(apnsPayload)).length).toBeLessThan(3600)
+    }
     await h.card.abandonAll()
   })
 
@@ -922,6 +1054,19 @@ describe("live card", () => {
     h.card.turnStarted(a, "a")
     h.register()
     await waitFor(() => h.store.listLiveCards().length === 0)
+  })
+
+  test("a 410 activity_bound_elsewhere on update drops the card and keeps the ticket (review 1126 I1)", async () => {
+    const dropped: string[] = []
+    const h = harness(() => new Response(JSON.stringify({ error: "gone", reason: "activity_bound_elsewhere" }), { status: 410 }), {
+      onTicketDropped: (_device, reason) => dropped.push(reason),
+    })
+    h.card.turnStarted(h.session("A"), "a")
+    h.register()
+    await waitFor(() => h.posts.length >= 1)
+    await waitFor(() => h.store.listLiveCards().length === 0)
+    expect(h.store.deviceByKey(SESSION_KEY)?.push_token).toBe(TICKET)
+    expect(dropped).toEqual([])
   })
 
   test("v112 ③: a command-named session's title is worded in the card's language", async () => {
@@ -935,7 +1080,7 @@ describe("live card", () => {
     expect(open(post.contentState.titleSealed, "title", post.contentState.sessionId)).toBe("Deploy preview")
   })
 
-  test("v115: a stopped turn stays on the card as 已中断, without an alert, and clears like a finished one", async () => {
+  test("v115 / v194: a stopped turn goes quietly and leaves within seconds", async () => {
     const h = harness()
     const a = h.session("A")
     h.card.turnStarted(a, "a")
@@ -947,7 +1092,7 @@ describe("live card", () => {
     expect(stopped.event).toBe("update")
     expect(stopped.alert).toBeUndefined()
     expect(stopped.contentState.endedAt).toBeDefined()
-    expect(stopped.contentState.dismissAt).toBeDefined()
+    expect(Number(stopped.contentState.dismissAt) - Number(stopped.contentState.endedAt)).toBeLessThanOrEqual(10)
     expect(stopped.contentState.resultSealed).toBeUndefined()
     expect(stopped.contentState.reasonSealed).toBeUndefined()
     expect(h.posts.some((post) => post.event === "end")).toBe(false)
@@ -959,6 +1104,173 @@ function scripted(id: string, reply: AgentAdapter["reply"]): AgentAdapter {
 }
 
 describe("one channel per thing (B-3)", () => {
+  test("only the phones without a delivered result card receive a completion banner", async () => {
+    const store = new Store(":memory:")
+    const failedKey = "a1".repeat(32)
+    const noCardKey = "b1".repeat(32)
+    const failedToken = "a2".repeat(32)
+    const failedTicket = "ticket-failed-aaaaaaaaaaaa"
+    const noCardTicket = "ticket-no-card-aaaaaaaaaaaa"
+    const banners: string[] = []
+    const successfulResults: string[] = []
+    const fetchGateway = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Posted & { ticket: string; ciphertext?: string }
+      if (body.ciphertext) banners.push(body.ticket)
+      else if (body.event === "update" && body.contentState.phase === "done") {
+        if (body.token === failedToken) return new Response("{}", { status: 410 })
+        await Bun.sleep(20)
+        successfulResults.push(body.ticket)
+      }
+      return new Response("{}")
+    }) as typeof fetch
+    const gateway = "https://push.example"
+    const card = new LiveCardNotifier(store, { gateway, fetch: fetchGateway, log: () => {} })
+    const push = new PushNotifier(store, { gateway, fetch: fetchGateway })
+    store.putDevice({ id: "failed", session_key: failedKey, name: "Second phone", created_at: 1, push_token: failedTicket })
+    store.putDevice({ id: "healthy", session_key: SESSION_KEY, name: "Main phone", created_at: 1, push_token: TICKET })
+    store.putDevice({ id: "no-card", session_key: noCardKey, name: "Third phone", created_at: 1, push_token: noCardTicket })
+    const adapter = scripted("claude", async (_text, ctx) => {
+      ctx.emit({ type: "text", id: "r1", text: "Finished." })
+    })
+    const service = new SessionService(store, adapter, () => {}, { push: (payload, options) => void push.notify(payload, options), card })
+    const created = await service.invoke("session.create", { title: "Result", agent: "claude" }, "c1")
+    const sessionId = (created.result as { session: { id: string } }).session.id
+    card.register({ activityId: "failed", pushToken: failedToken, keepSeconds: 300, locale: "zh", deviceKey: failedKey })
+    card.register({ activityId: "healthy", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    try {
+      await service.invoke("message.send", { sessionId, text: "go" }, "s1")
+      await waitFor(() => successfulResults.includes(TICKET) && banners.length >= 2)
+      expect(banners.sort()).toEqual([failedTicket, noCardTicket].sort())
+    } finally {
+      await card.abandonAll()
+    }
+  })
+
+  test.each(["permission", "question"] as const)("a phone that registers after the %s banner updates quietly", async (kind) => {
+    const h = harness()
+    const session = h.session("Waiting")
+    h.card.turnStarted(session, "go")
+    const covered = kind === "permission"
+      ? h.card.armPermission(session, { id: "req", tool: "Bash", detail: "test", kind: "execute" }, () => {})
+      : h.card.armQuestion(session, { id: "req", questions: [{ question: "Which?" }] }, () => {})
+    expect(covered.size).toBe(0)
+    h.register()
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "waiting"))
+    expect(h.posts.find((post) => post.contentState.phase === "waiting")?.alert).toBeUndefined()
+    await h.card.abandonAll()
+  })
+
+  test("a previous frame for the same session cannot acknowledge a newer result", async () => {
+    const running = Promise.withResolvers<Response>()
+    const h = harness((post) => {
+      if (post.event === "update" && post.contentState.phase === "running") return running.promise
+      if (post.event === "update" && post.contentState.phase === "done") return new Response("{}", { status: 410 })
+      return new Response("{}")
+    })
+    const session = h.session("Result after running")
+    h.card.turnStarted(session, "go")
+    h.register()
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "running"))
+    const banners: string[] = []
+    h.card.status(session, "idle", { phase: "done" })
+    expect(h.card.takeResult(session, (device) => banners.push(device))).toEqual(new Set([SESSION_KEY]))
+    running.resolve(new Response("{}"))
+    await waitFor(() => !h.store.liveCard(SESSION_KEY))
+    expect(banners).toEqual([SESSION_KEY])
+  })
+
+  test("a result already in flight can complete while the next turn starts", async () => {
+    const result = Promise.withResolvers<Response>()
+    const h = harness((post) => post.event === "update" && post.contentState.phase === "done" ? result.promise : new Response("{}"))
+    const session = h.session("Back-to-back turns")
+    h.card.turnStarted(session, "go")
+    h.register()
+    await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
+    const banners: string[] = []
+    h.card.status(session, "idle", { phase: "done" })
+    expect(h.card.takeResult(session, (device) => banners.push(device))).toEqual(new Set([SESSION_KEY]))
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
+    h.card.turnStarted(session, "again")
+    expect(banners).toEqual([])
+    result.resolve(new Response("{}"))
+    await waitFor(() => h.posts.filter((post) => post.contentState.phase === "running").length === 2)
+    expect(banners).toEqual([])
+    await h.card.abandonAll()
+  })
+
+  test.each([false, true])("a replacement token waits for an alert already sent, new turn: %s", async (startNextTurn) => {
+    const result = Promise.withResolvers<Response>()
+    const replacement = "cd".repeat(32)
+    const h = harness((post) => post.event === "update" && post.token === TOKEN && post.contentState.phase === "done"
+      ? result.promise : new Response("{}"))
+    const session = h.session("Token rotation")
+    h.card.turnStarted(session, "go")
+    h.register()
+    await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
+    const banners: string[] = []
+    h.card.status(session, "idle", { phase: "done" })
+    h.card.takeResult(session, (device) => banners.push(device))
+    await waitFor(() => h.posts.some((post) => post.token === TOKEN && post.contentState.phase === "done"))
+    h.card.register({ activityId: "replacement", pushToken: replacement, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    if (startNextTurn) h.card.turnStarted(session, "again")
+    await Bun.sleep(20)
+    expect(h.posts.some((post) => post.token === replacement && post.event === "update")).toBe(false)
+    expect(banners).toEqual([])
+    result.resolve(new Response("{}"))
+    await waitFor(() => h.posts.some((post) => post.token === replacement && post.event === "update"))
+    expect(h.posts.find((post) => post.token === replacement && post.event === "update")?.alert).toBeUndefined()
+    expect(banners).toEqual([])
+    await h.card.abandonAll()
+  })
+
+  test("ending a card waits to settle the alert already sent for it", async () => {
+    const result = Promise.withResolvers<Response>()
+    const h = harness((post) => post.event === "update" && post.contentState.phase === "done" ? result.promise : new Response("{}"))
+    const session = h.session("Closing card")
+    h.card.turnStarted(session, "go")
+    h.register()
+    await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
+    const banners: string[] = []
+    h.card.status(session, "idle", { phase: "done" })
+    h.card.takeResult(session, (device) => banners.push(device))
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
+    const ending = h.card.end("act-1")
+    await Bun.sleep(20)
+    expect(h.posts.some((post) => post.event === "end")).toBe(false)
+    result.resolve(new Response("{}"))
+    await ending
+    expect(banners).toEqual([])
+    expect(h.posts.filter((post) => post.event === "end")).toHaveLength(1)
+  })
+
+  test("an approval does not cancel an alert-bearing result already sent", async () => {
+    const result = Promise.withResolvers<Response>()
+    let resultSignal: AbortSignal | undefined
+    const h = harness((post, signal) => {
+      if (post.event === "update" && post.contentState.phase === "done") {
+        resultSignal = signal
+        return result.promise
+      }
+      return new Response("{}")
+    })
+    const session = h.session("Done")
+    h.card.turnStarted(session, "go")
+    h.register()
+    await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
+    const banners: string[] = []
+    h.card.status(session, "idle", { phase: "done" })
+    h.card.takeResult(session, (device) => banners.push(device))
+    await waitFor(() => resultSignal !== undefined)
+    const waiting = h.session("Waiting")
+    h.card.turnStarted(waiting, "go")
+    h.card.armPermission(waiting, { id: "approval", tool: "Bash", detail: "test", kind: "execute" }, () => {})
+    expect(resultSignal?.aborted).toBe(false)
+    result.resolve(new Response("{}"))
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "waiting"))
+    expect(banners).toEqual([])
+    await h.card.abandonAll()
+  })
+
   test("an approval rides the card instead of a notification; the result too", async () => {
     const store = new Store(":memory:")
     const posts: Posted[] = []
@@ -1072,6 +1384,22 @@ describe("push-to-start (r70 1.2a)", () => {
     expect(h.posts.filter((post) => post.event === "start")).toHaveLength(1)
   })
 
+  test("an older gateway starts the card after dropping extended counts", async () => {
+    const h = harness(body => {
+      const summary = body.contentState.others as { activeTotal?: number } | undefined
+      return summary?.activeTotal !== undefined
+        ? Response.json({ message: "contentState.others carries only count, waiting, titleSealed and wait" }, { status: 400 })
+        : Response.json({ ok: true })
+    })
+    allow(h)
+    for (let index = 0; index < 100; index++) h.card.turnStarted(h.session(String(index)), "run")
+    await waitFor(() => h.posts.length === 2)
+    expect(h.posts.map(p => p.event)).toEqual(["start", "start"])
+    expect(h.posts[0]!.contentState.others).toMatchObject({ activeTotal: 100 })
+    expect(h.posts[1]!.contentState.others).not.toHaveProperty("activeTotal")
+    await h.card.abandonAll()
+  })
+
   test("a phone that registers its own card in time gets no start", async () => {
     const h = harness()
     allow(h)
@@ -1083,7 +1411,7 @@ describe("push-to-start (r70 1.2a)", () => {
     expect(h.posts.every((post) => post.event === "update")).toBe(true)
   })
 
-  test("an approval-first start alerts as one; after the stretch ends the next turn may start again", async () => {
+  test("an approval already routed to a banner uses a quiet start; the next stretch can start again", async () => {
     const h = harness()
     allow(h, { locale: "en" })
     const id = h.session("Ask")
@@ -1091,7 +1419,7 @@ describe("push-to-start (r70 1.2a)", () => {
     h.card.armPermission(id, { id: "req-1", tool: "Bash", detail: "rm -rf build", kind: "execute" }, () => {})
     await waitFor(() => h.posts.length === 1)
     expect(h.posts[0]!.contentState.phase).toBe("waiting")
-    expect(h.posts[0]!.alert).toEqual({ titleKey: "需批准", bodyKey: "有一项操作等你批准" })
+    expect(h.posts[0]!.alert).toEqual({ titleKey: "在跑", bodyKey: "电脑上有一轮开始了" })
     h.card.settle(id, "req-1")
     h.card.status(id, "idle", { phase: "done" })
     h.card.turnStarted(id, "again")
@@ -1116,6 +1444,20 @@ describe("push-to-start (r70 1.2a)", () => {
     await waitFor(() => gone.store.deviceByKey(SESSION_KEY)?.live_start === null)
   })
 
+  test("a 410 activity_bound_elsewhere on start clears live_start and keeps the ticket (review 1126 I1)", async () => {
+    const dropped: string[] = []
+    const h = harness(() => new Response(JSON.stringify({ error: "gone", reason: "activity_bound_elsewhere" }), { status: 410 }), {
+      onTicketDropped: (_device, reason) => dropped.push(reason),
+    })
+    allow(h)
+    h.card.turnStarted(h.session("A"), "x")
+    await waitFor(() => h.posts.length === 1)
+    expect(h.posts[0]!.event).toBe("start")
+    await waitFor(() => h.store.deviceByKey(SESSION_KEY)?.live_start === null)
+    expect(h.store.deviceByKey(SESSION_KEY)?.push_token).toBe(TICKET)
+    expect(dropped).toEqual([])
+  })
+
   test("no liveStart, no start", async () => {
     const h = harness()
     h.card.turnStarted(h.session("A"), "x")
@@ -1131,6 +1473,339 @@ describe("push-to-start (r70 1.2a)", () => {
     // A newer phone names its app language; the zh / en pair is for older rudderd.
     expect(parseLiveStart({ token: START_TOKEN, accountId: "a", language: "de", locale: "en" }).locale).toBe("de")
     expect(parseLiveStart({ token: START_TOKEN, accountId: "a", locale: "en" }).locale).toBe("en")
+  })
+})
+
+// An Android phone has one card token per computer: it starts the card, updates it, and serves every later card.
+describe("android live cards", () => {
+  const CARD_TOKEN = "ef".repeat(32)
+  const ok = () => new Response(JSON.stringify({ ok: true }))
+  const updatedAt = (post: Posted) => Number(post.contentState.updatedAt)
+  const events = (h: ReturnType<typeof harness>) => h.posts.map((post) => post.event)
+
+  function android(reply?: Parameters<typeof harness>[0], extra: Partial<LiveCardOptions> = {}) {
+    const h = harness(reply, extra)
+    h.store.setDevicePushPlatform(SESSION_KEY, "android")
+    h.store.setDeviceLiveStart(SESSION_KEY, parseLiveStart({ token: CARD_TOKEN, accountId: "acct-1", locale: "zh", keepSeconds: 300 }))
+    const registerCard = () => h.card.register({ activityId: "phone-made-id", pushToken: CARD_TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    const step = (id: string, title: string) => h.card.tool(id, { id: title, title, kind: "execute", status: "running" })
+    return { ...h, registerCard, step, row: () => h.store.liveCard(SESSION_KEY) }
+  }
+
+  /** A gateway that holds its answer to the first `event` until `release`. */
+  function holding(event: string, answer: () => Response = ok) {
+    const gate = Promise.withResolvers<void>()
+    let held = false
+    const reply = async (body: Posted) => {
+      if (body.event !== event || held) return ok()
+      held = true
+      await gate.promise
+      return answer()
+    }
+    return { reply, release: gate.resolve }
+  }
+
+  test("an android phone's card is adopted when push-to-start succeeds and the next step pushes an update", async () => {
+    const h = android()
+    const id = h.session("Terminal turn")
+    h.card.turnStarted(id, "fix the build")
+    await waitFor(() => h.row() !== null)
+    expect(h.row()).toEqual({
+      device_key: SESSION_KEY,
+      activity_id: `android:${CARD_TOKEN.slice(0, 16)}`,
+      push_token: CARD_TOKEN,
+      keep_seconds: 300,
+      locale: "zh-Hans",
+      started_at: h.now(),
+      focus_session: id,
+      state: null,
+    })
+    await Bun.sleep(30)
+    expect(events(h)).toEqual(["start"])
+    h.step(id, "bun test")
+    await waitFor(() => h.posts.length === 2)
+    expect(h.posts[1]).toMatchObject({ event: "update", token: CARD_TOKEN })
+    expect(h.posts[1]!.contentState.seq).toBe(2)
+    expect(h.posts[1]!.alert).toBeUndefined()
+  })
+
+  test("an adopted card beats while its turn is quiet", async () => {
+    const h = android(undefined, { heartbeatMs: 30 })
+    h.card.turnStarted(h.session("Quiet"), "think")
+    await waitFor(() => events(h).filter((event) => event === "update").length >= 2)
+  })
+
+  test("an iOS phone's push-to-start still waits for liveActivity.register", async () => {
+    for (const platform of ["ios", "ipados", null]) {
+      const h = android()
+      if (platform) h.store.setDevicePushPlatform(SESSION_KEY, platform)
+      else {
+        h.store.db.query("UPDATE devices SET push_platform = NULL").run()
+        h.store.invalidateDevicesCache()
+      }
+      const id = h.session("Terminal turn")
+      h.card.turnStarted(id, "x")
+      await waitFor(() => h.posts.length === 1)
+      h.step(id, "bun test")
+      await Bun.sleep(40)
+      expect(events(h)).toEqual(["start"])
+      expect(h.row()).toBeNull()
+    }
+  })
+
+  test("an android card never asks the phone to rotate", async () => {
+    const rotated: string[] = []
+    const h = android(undefined, { rotateAfterMs: 20, onRotate: (key) => rotated.push(key) })
+    h.card.turnStarted(h.session("Long"), "x")
+    await waitFor(() => h.row() !== null)
+    h.registerCard()
+    await Bun.sleep(60)
+    expect(rotated).toEqual([])
+    expect(events(h)).not.toContain("end")
+    expect(h.row()).not.toBeNull()
+  })
+
+  test("410 UNREGISTERED on a card push clears the ticket and reports the drop", async () => {
+    for (const reason of ["UNREGISTERED", "SENDER_ID_MISMATCH"]) {
+      const dropped: string[] = []
+      const gone = () => new Response(JSON.stringify({ error: "gone", reason }), { status: 410 })
+      const h = android((body) => (body.event === "update" ? gone() : ok()), { onTicketDropped: (_device, why) => dropped.push(why) })
+      const id = h.session("A")
+      h.card.turnStarted(id, "x")
+      await waitFor(() => h.row() !== null)
+      h.step(id, "bun test")
+      await waitFor(() => dropped.length === 1)
+      expect(dropped).toEqual([reason])
+      expect(h.store.deviceByKey(SESSION_KEY)?.push_token).toBeNull()
+    }
+  })
+
+  test("a 410 that is not about the FCM token keeps the ticket, and the card starts again", async () => {
+    const dropped: string[] = []
+    let refused = false
+    const h = android((body) => {
+      if (body.event !== "update" || refused) return ok()
+      refused = true
+      return new Response(JSON.stringify({ error: "gone", reason: "activity already ended" }), { status: 410 })
+    }, { onTicketDropped: (_device, why) => dropped.push(why) })
+    const id = h.session("A")
+    h.card.turnStarted(id, "x")
+    await waitFor(() => h.row() !== null)
+    h.step(id, "one")
+    await waitFor(() => h.row() === null)
+    expect(h.store.deviceByKey(SESSION_KEY)?.push_token).toBe(TICKET)
+    expect(dropped).toEqual([])
+    h.step(id, "two")
+    await waitFor(() => events(h).filter((event) => event === "start").length === 2)
+    await waitFor(() => h.row() !== null)
+  })
+
+  test("the phone registering the adopted token keeps focus and seq", async () => {
+    const h = android()
+    const id = h.session("A")
+    h.card.turnStarted(id, "x")
+    await waitFor(() => h.row() !== null)
+    const started = h.row()!.started_at
+    h.advance(5000)
+    h.registerCard()
+    expect(h.row()).toMatchObject({ activity_id: "phone-made-id", push_token: CARD_TOKEN, focus_session: id, started_at: started })
+    h.step(id, "bun test")
+    await waitFor(() => h.posts.length >= 2)
+    expect(h.posts[1]!.contentState.seq).toBe(2)
+    expect(events(h)).not.toContain("end")
+    expect(events(h).filter((event) => event === "start")).toHaveLength(1)
+  })
+
+  test("after the first card ended, a later one on the same token starts and updates", async () => {
+    const h = android(undefined, { lingerMs: 30 })
+    const id = h.session("A")
+    h.card.turnStarted(id, "first")
+    await waitFor(() => h.row() !== null)
+    h.card.status(id, "idle", { phase: "done" })
+    h.advance(1000)
+    await waitFor(() => events(h).includes("end") && h.row() === null)
+    const before = h.posts.length
+    h.card.turnStarted(id, "second")
+    await waitFor(() => h.row() !== null)
+    h.step(id, "bun test")
+    await waitFor(() => h.posts.length >= before + 2)
+    expect(events(h).slice(before)).toEqual(["start", "update"])
+    for (let i = 1; i < h.posts.length; i++) expect(updatedAt(h.posts[i]!)).toBeGreaterThan(updatedAt(h.posts[i - 1]!))
+  })
+
+  test("a turn that begins while the last card is ending still gets a card", async () => {
+    const end = holding("end")
+    const h = android(end.reply)
+    const id = h.session("A")
+    h.card.turnStarted(id, "first")
+    await waitFor(() => h.row() !== null)
+    h.card.status(id, "idle", { phase: "done" })
+    const ended = h.card.end(h.row()!.activity_id)
+    await waitFor(() => events(h).includes("end"))
+    h.card.turnStarted(id, "second")
+    end.release()
+    await ended
+    await waitFor(() => events(h).filter((event) => event === "start").length === 2)
+    await waitFor(() => h.row() !== null)
+  })
+
+  test("an ended card stays away while its session waits, until the next session event", async () => {
+    const h = android()
+    const id = h.session("A")
+    h.card.turnStarted(id, "x")
+    await waitFor(() => h.row() !== null)
+    h.card.armPermission(id, { id: "req-1", tool: "Bash", detail: "ls", kind: "execute" }, () => {})
+    await waitFor(() => events(h).includes("update"))
+    await h.card.end(h.row()!.activity_id)
+    await Bun.sleep(80)
+    expect(events(h)).toEqual(["start", "update", "end"])
+    expect(h.row()).toBeNull()
+    h.card.settle(id, "req-1")
+    await waitFor(() => events(h).filter((event) => event === "start").length === 2)
+  })
+
+  test("a start's 410 that is not about the ticket keeps live_start: one try per busy stretch", async () => {
+    const dropped: string[] = []
+    let bound = true
+    const h = android(() => (bound ? new Response(JSON.stringify({ error: "gone", reason: "activity_bound_elsewhere" }), { status: 410 }) : ok()), {
+      onTicketDropped: (_device, reason) => dropped.push(reason),
+    })
+    const id = h.session("A")
+    h.card.turnStarted(id, "first")
+    await waitFor(() => h.posts.length === 1)
+    await Bun.sleep(20)
+    expect(h.store.deviceByKey(SESSION_KEY)?.live_start).toContain(CARD_TOKEN)
+    expect(h.store.deviceByKey(SESSION_KEY)?.push_token).toBe(TICKET)
+    expect(dropped).toEqual([])
+    for (const title of ["one", "two"]) {
+      h.step(id, title)
+      await Bun.sleep(50)
+    }
+    expect(events(h)).toEqual(["start"])
+    bound = false
+    h.card.status(id, "idle", { phase: "done" })
+    h.card.turnStarted(id, "second")
+    await waitFor(() => h.row() !== null)
+    expect(events(h)).toEqual(["start", "start"])
+  })
+
+  test("an end still under way does not take down the card the phone registered on the same token", async () => {
+    for (const answer of [ok, () => new Response(JSON.stringify({ error: "gone", reason: "activity already ended" }), { status: 410 })]) {
+      const end = holding("end", answer)
+      const h = android(end.reply)
+      const id = h.session("A")
+      h.card.turnStarted(id, "first")
+      await waitFor(() => h.row() !== null)
+      const ended = h.card.end(h.row()!.activity_id)
+      await waitFor(() => events(h).includes("end"))
+      h.card.turnStarted(id, "second")
+      h.registerCard()
+      end.release()
+      await ended
+      expect(h.row()?.activity_id).toBe("phone-made-id")
+      h.card.armPermission(id, { id: "req-1", tool: "Bash", detail: "ls", kind: "execute" }, () => {})
+      await waitFor(() => h.posts.some((post) => post.contentState.phase === "waiting" && post.alert !== undefined))
+      expect(events(h).filter((event) => event === "end")).toHaveLength(1)
+      const last = h.posts.findIndex((post) => post.event === "end")
+      for (const post of h.posts.slice(last + 1)) expect(updatedAt(post)).toBeGreaterThan(updatedAt(h.posts[last]!))
+    }
+  })
+
+  test("what happened during the start request reaches the card right after it", async () => {
+    const start = holding("start")
+    const h = android(start.reply)
+    const id = h.session("A")
+    h.card.turnStarted(id, "x")
+    await waitFor(() => h.posts.length === 1)
+    expect(h.card.armPermission(id, { id: "req-1", tool: "Bash", detail: "ls", kind: "execute" }, () => {}).size).toBe(0)
+    start.release()
+    await waitFor(() => h.posts.length === 2)
+    expect(h.posts[1]!.event).toBe("update")
+    expect(h.posts[1]!.contentState.phase).toBe("waiting")
+    // The approval already went out as a notification.
+    expect(h.posts[1]!.alert).toBeUndefined()
+  })
+
+  test("a new busy stretch during the start request does not start a second card", async () => {
+    const start = holding("start")
+    const h = android(start.reply)
+    const id = h.session("A")
+    h.card.turnStarted(id, "first")
+    await waitFor(() => h.posts.length === 1)
+    h.card.status(id, "idle", { phase: "done" })
+    h.card.turnStarted(id, "second")
+    await Bun.sleep(60)
+    expect(events(h)).toEqual(["start"])
+    start.release()
+    await waitFor(() => h.posts.length === 2)
+    expect(events(h)).toEqual(["start", "update"])
+  })
+
+  test("a phone that unpaired, withdrew liveStart or lost its ticket during the request gets no row", async () => {
+    const leave: ((h: ReturnType<typeof android>) => void)[] = [
+      (h) => h.store.deleteDevice("phone"),
+      (h) => h.store.setDeviceLiveStart(SESSION_KEY, null),
+      (h) => h.store.clearDevicePushToken("phone", TICKET),
+    ]
+    for (const change of leave) {
+      const start = holding("start")
+      const h = android(start.reply)
+      h.card.turnStarted(h.session("A"), "x")
+      await waitFor(() => h.posts.length === 1)
+      change(h)
+      start.release()
+      await Bun.sleep(30)
+      expect(h.row()).toBeNull()
+      expect(events(h)).toEqual(["start"])
+    }
+  })
+
+  test("a card the phone registered during the request keeps its row and is sent once more after the start", async () => {
+    const start = holding("start")
+    const h = android(start.reply)
+    h.card.turnStarted(h.session("A"), "x")
+    await waitFor(() => h.posts.length === 1)
+    h.registerCard()
+    await waitFor(() => h.posts.length === 2)
+    const row = h.row()
+    const before = updatedAt(h.posts[1]!)
+    start.release()
+    await waitFor(() => h.posts.length === 3)
+    expect(h.row()).toMatchObject({
+      device_key: row!.device_key,
+      activity_id: row!.activity_id,
+      push_token: row!.push_token,
+      started_at: row!.started_at,
+      focus_session: row!.focus_session,
+    })
+    expect(JSON.parse(h.row()!.state!).seq).toBe(2)
+    expect(events(h)).toEqual(["start", "update", "update"])
+    expect(updatedAt(h.posts[2]!)).toBeGreaterThan(before)
+  })
+
+  test("updatedAt keeps rising when the computer's clock steps back", async () => {
+    const h = android()
+    const id = h.session("A")
+    h.card.turnStarted(id, "x")
+    await waitFor(() => h.row() !== null)
+    h.advance(-60_000)
+    h.step(id, "one")
+    await waitFor(() => h.posts.length === 2)
+    await h.card.end(h.row()!.activity_id)
+    expect(events(h)).toEqual(["start", "update", "end"])
+    expect(updatedAt(h.posts[1]!)).toBeGreaterThan(updatedAt(h.posts[0]!))
+    expect(updatedAt(h.posts[2]!)).toBeGreaterThan(updatedAt(h.posts[1]!))
+  })
+
+  test("an end sent for a row this process never drew carries updatedAt for android only", async () => {
+    for (const platform of ["android", "ios"]) {
+      const h = android()
+      h.store.setDevicePushPlatform(SESSION_KEY, platform)
+      h.store.putLiveCard({ device_key: SESSION_KEY, activity_id: "a", push_token: CARD_TOKEN, keep_seconds: 300, locale: "en", started_at: 1, focus_session: null, state: null })
+      await h.card.abandonAll()
+      expect(events(h)).toEqual(["end"])
+      expect(typeof h.posts[0]!.contentState.updatedAt).toBe(platform === "android" ? "number" : "undefined")
+    }
   })
 })
 
@@ -1316,7 +1991,7 @@ test("a retiring token cannot send a replacement card's approval fallback", asyn
   h.card.register({ activityId: "replacement", pushToken: replacement, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
   let fallbacks = 0
   try {
-    expect(h.card.armPermission(id, { id: "p2", tool: "Bash", detail: "step", kind: "execute" }, () => fallbacks++)).toBe(true)
+    expect(h.card.armPermission(id, { id: "p2", tool: "Bash", detail: "step", kind: "execute" }, () => fallbacks++).size).toBe(1)
     await waitFor(() => h.posts.some((post) => post.token === replacement && post.contentState.phase === "waiting"))
     oldEnd.resolve(new Response("{}", { status: 503 }))
     await waitFor(() => h.posts.filter((post) => post.event === "end" && post.token === TOKEN).length === 2)
@@ -1327,4 +2002,1199 @@ test("a retiring token cannot send a replacement card's approval fallback", asyn
     newWaiting.resolve(new Response("{}"))
     await h.card.abandonAll()
   }
+})
+
+describe("bi-directional sync and metadata persistence", () => {
+  test("live_cards.state persists seq and push metadata across adoptAll", async () => {
+    const store = new Store(":memory:")
+    let clock = 1_800_000_000_000
+    const posts: Posted[] = []
+    const makeCard = () =>
+      new LiveCardNotifier(store, {
+        gateway: "https://push.example",
+        coalesceMs: 10,
+        minStepIntervalMs: 10,
+        now: () => clock,
+        agentLabel: () => "Claude Code",
+        log: () => {},
+        fetch: (async (_url, init) => {
+          posts.push(JSON.parse(String(init?.body)) as Posted)
+          return new Response(JSON.stringify({ ok: true }))
+        }) as typeof fetch,
+      })
+    store.putDevice({ id: "phone", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+    const s1 = store.createSession({ title: "Persist", agent: "claude" }).id
+    const first = makeCard()
+    first.turnStarted(s1, "step one")
+    first.register({ activityId: "act-persist", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    await waitFor(() => posts.length === 1)
+    first.tool(s1, { id: "t1", title: "bun test", kind: "execute", status: "running" })
+    await waitFor(() => posts.length === 2)
+    expect(posts[1]!.contentState.seq).toBe(2)
+
+    const saved = store.liveCard(SESSION_KEY)
+    expect(saved?.state).toBeString()
+    const meta = JSON.parse(saved!.state!) as { seq: number; lastPushAt?: number; lastPhase?: string; lastFocus?: string }
+    expect(meta.seq).toBe(2)
+    expect(meta.lastPushAt).toBe(clock)
+    expect(meta.lastPhase).toBe("running")
+    expect(meta.lastFocus).toBe(s1)
+
+    // Simulated daemon restart: adoptAll restores seq so the next update sends seq=3 instead of resetting to 1.
+    clock += 5000
+    const second = makeCard()
+    second.adoptAll(10_000)
+    const s2 = store.createSession({ title: "Resumed", agent: "claude" }).id
+    second.turnStarted(s2, "after restart")
+    await waitFor(() => posts.length === 3)
+    expect(posts[2]!.contentState.seq).toBe(3)
+    await second.abandonAll()
+  })
+
+  test("register returns update state without double-advancing seq or arcTick, and ends past-grace zombies", async () => {
+    const h = harness()
+    const id = h.session("Live")
+    h.card.turnStarted(id, "go")
+    const reply = h.card.register({
+      activityId: "act-1",
+      pushToken: TOKEN,
+      keepSeconds: 300,
+      locale: "zh",
+      deviceKey: SESSION_KEY,
+      startedAt: h.now(),
+    })
+    expect(reply.ok).toBe(true)
+    expect(reply.action).toBe("update")
+    expect(reply.state?.seq).toBe(1)
+    expect(reply.state?.arcTick).toBe(0)
+    expect(reply.diagnostics).toMatchObject({ focusSession: id, phase: "running", candidateCount: 1, seq: 1 })
+    await waitFor(() => h.posts.length === 1)
+    expect(h.posts[0]!.contentState.seq).toBe(1)
+    expect(h.posts[0]!.contentState.arcTick).toBe(0)
+
+    // Fresh registration with no active session inside grace keeps the card.
+    const fresh = harness()
+    const freshReply = fresh.card.register({
+      activityId: "act-fresh",
+      pushToken: TOKEN,
+      keepSeconds: 300,
+      locale: "zh",
+      deviceKey: SESSION_KEY,
+      startedAt: fresh.now(),
+    })
+    expect(freshReply.action).toBe("keep")
+    expect(fresh.store.liveCard(SESSION_KEY)).not.toBeNull()
+
+    // Old registration past REGISTER_GRACE_MS with nothing to show drops the row and instructs phone to end.
+    const stale = harness()
+    const staleReply = stale.card.register({
+      activityId: "act-old",
+      pushToken: TOKEN,
+      keepSeconds: 300,
+      locale: "zh",
+      deviceKey: SESSION_KEY,
+      startedAt: stale.now() - 120_000,
+    })
+    expect(staleReply.action).toBe("end")
+    expect(stale.store.liveCard(SESSION_KEY)).toBeNull()
+    await fresh.card.abandonAll()
+    await h.card.abandonAll()
+  })
+
+  test("liveActivity.sync reconciles empty phone, mismatched id, stale un-stale, and idle cards", async () => {
+    const h = harness()
+    const id = h.session("Sync")
+    h.card.turnStarted(id, "working")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    // 1. Stale card on phone -> returns fresh state AND triggers a push update to refresh staleDate.
+    const staleSync = h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: true })
+    expect(staleSync.action).toBe("update")
+    expect(staleSync.state?.sessionId).toBe(id)
+    expect(staleSync.diagnostics.focusSession).toBe(id)
+    await waitFor(() => h.posts.length === 2)
+
+    // 2. Mismatched activityId -> drops stale server row and tells phone to re-register active card.
+    const mismatch = h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-phone-new", stale: false })
+    expect(mismatch.action).toBe("reregister")
+    expect(h.store.liveCard(SESSION_KEY)).toBeNull()
+    await waitFor(() => h.posts.some((p) => p.event === "end" && p.token === TOKEN))
+
+    // 3. Re-register, then sync with activityId=null (phone has 0 cards) -> drops orphaned server row.
+    h.register()
+    await waitFor(() => h.store.liveCard(SESSION_KEY) !== null)
+    const emptySync = h.card.sync({ deviceKey: SESSION_KEY, activityId: null, stale: false })
+    expect(emptySync.action).toBe("keep")
+    expect(h.store.liveCard(SESSION_KEY)).toBeNull()
+
+    // 4. Matching card when turn ended past linger -> sync drops row and tells phone to end.
+    h.register()
+    await waitFor(() => h.posts.some((p) => p.contentState.sessionId === id && p.contentState.seq === 1))
+    h.card.status(id, "idle", { phase: "interrupted" })
+    h.advance(LINGER_MS + 1000)
+    const activeRowIdleSync = h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: true })
+    expect(activeRowIdleSync.action).toBe("end")
+    expect(h.store.liveCard(SESSION_KEY)).toBeNull()
+    // Missing row when card is within grace (or still has focus) tells phone to re-register; past grace & idle ends it.
+    const missingGraceSync = h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-grace", stale: false, startedAt: h.now() - 1000 })
+    expect(missingGraceSync.action).toBe("reregister")
+    const idleSync = h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-idle", stale: true, startedAt: h.now() - 120_000 })
+    expect(idleSync.action).toBe("end")
+    // Mismatched row past grace with nothing active also drops stale server row and instructs phone to end.
+    const idleMismatchH = harness()
+    idleMismatchH.register()
+    idleMismatchH.advance(120_000)
+    const idleMismatch = idleMismatchH.card.sync({
+      deviceKey: SESSION_KEY,
+      activityId: "act-phone-old",
+      stale: false,
+      startedAt: idleMismatchH.now() - 120_000,
+    })
+    expect(idleMismatch.action).toBe("end")
+    expect(idleMismatchH.store.liveCard(SESSION_KEY)).toBeNull()
+    await idleMismatchH.card.abandonAll()
+
+    // 5. Over RPC (`SessionService`): liveActivity.sync works end-to-end.
+    const store = new Store(":memory:")
+    const posts: Posted[] = []
+    const card = new LiveCardNotifier(store, {
+      gateway: "https://push.example",
+      coalesceMs: 10,
+      minStepIntervalMs: 10,
+      fetch: (async (_url, init) => {
+        posts.push(JSON.parse(String(init?.body)) as Posted)
+        return new Response(JSON.stringify({ ok: true }))
+      }) as typeof fetch,
+    })
+    store.putDevice({ id: "phone", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+    const service = new SessionService(store, {
+      spec: { id: "claude", label: "Claude", transport: "fake", experimental: false, capabilities: FAKE_SPEC.capabilities },
+      reply: async () => {},
+    }, () => {}, { card })
+    const rpcRes = await service.invoke("liveActivity.sync", { activityId: null, stale: false }, "sync-1", { deviceKey: SESSION_KEY })
+    expect(rpcRes.type).toBe("result")
+    expect((rpcRes.result as { ok: boolean; action: string }).ok).toBe(true)
+    expect((rpcRes.result as { action: string }).action).toBe("keep")
+    await h.card.abandonAll()
+    await card.abandonAll()
+  })
+})
+
+describe("push-endpoint dedup and atomic fallback", () => {
+  test("410 fallbackDelivered and 200 delivered=fallback invoke onFallbackDelivered without firing duplicate local banner", async () => {
+    const localFallbacks: string[] = []
+    const deliveredCallbacks: string[] = []
+    let mode: "410" | "200" = "410"
+
+    const h = harness(() => {
+      if (mode === "410") {
+        return new Response(JSON.stringify({ error: "gone", reason: "Unregistered", fallbackDelivered: true }), {
+          status: 410,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return new Response(JSON.stringify({ ok: true, delivered: "fallback", liveGone: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    })
+    const sid = h.session("Atomic")
+    h.card.turnStarted(sid, "go")
+    h.register()
+
+    h.card.armPermission(
+      sid,
+      { id: "p-410", tool: "Bash", detail: "ls", kind: "execute" },
+      (key) => localFallbacks.push(key),
+      {
+        fallback: {
+          prepare: () => ({ ciphertext: "c2VhbGVkLWZhbGxiYWNr", collapseId: "p-410" }),
+          onDelivered: (key) => deliveredCallbacks.push(key),
+        },
+      },
+    )
+    await waitFor(() => deliveredCallbacks.length === 1 && h.store.listLiveCards().length === 0)
+    expect(localFallbacks).toEqual([])
+    expect(h.posts[0]?.deliveryId).toBeString()
+    expect(h.posts[0]?.fallback).toEqual({ ciphertext: "c2VhbGVkLWZhbGxiYWNr", collapseId: "p-410" })
+
+    // Second scenario: 200 { delivered: "fallback", liveGone: true }
+    mode = "200"
+    h.register()
+    h.card.settle(sid, "p-410")
+    h.card.armQuestion(
+      sid,
+      { id: "q-200", questions: [{ question: "Confirm?" }] },
+      (key) => localFallbacks.push(key),
+      {
+        prepare: () => ({ ciphertext: "c2VhbGVkLXF1ZXN0aW9u", collapseId: "q-200" }),
+        onDelivered: (key) => deliveredCallbacks.push(key),
+      },
+    )
+    await waitFor(() => deliveredCallbacks.length === 2 && h.store.listLiveCards().length === 0)
+    expect(localFallbacks).toEqual([])
+  })
+
+  test("network failure reuses the same deliveryId on inline retry and armRetry without blind fallback; urgent frame cancels retryTimer", async () => {
+    const localFallbacks: string[] = []
+    let failCount = 2
+    const seenIds: string[] = []
+
+    const h = harness(
+      (body) => {
+        if (typeof body.deliveryId === "string") seenIds.push(body.deliveryId)
+        if (failCount > 0) {
+          failCount--
+          throw new Error("ECONNRESET")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { inlineRetryDelayMs: 5, retryMs: 25 },
+    )
+    const sid = h.session("Retry")
+    h.card.turnStarted(sid, "go")
+    h.register()
+
+    h.card.armPermission(
+      sid,
+      { id: "p-net", tool: "Bash", detail: "pwd", kind: "execute" },
+      (key) => localFallbacks.push(key),
+      {
+        fallback: {
+          prepare: () => ({ ciphertext: "c2VhbGVkLXJldHJ5", collapseId: "p-net" }),
+        },
+      },
+    )
+    // Attempts 1 & 2 throw during post (2 inline tries); attempt 3 fires from armRetry and succeeds with the same deliveryId.
+    await waitFor(() => seenIds.length === 3 && h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError === null)
+    expect(new Set(seenIds).size).toBe(1)
+    expect(localFallbacks).toEqual([])
+
+    // Separate harness: inline retry succeeds on 2nd inline attempt without hitting armRetry.
+    const inlineIds: string[] = []
+    let inlineFails = 1
+    const hInline = harness(
+      (body) => {
+        if (typeof body.deliveryId === "string") inlineIds.push(body.deliveryId)
+        if (inlineFails > 0) {
+          inlineFails--
+          throw new Error("ECONNRESET")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { inlineRetryDelayMs: 5, retryMs: 30_000 },
+    )
+    const sidInline = hInline.session("InlineOk")
+    hInline.card.turnStarted(sidInline, "go")
+    hInline.register()
+    hInline.card.armQuestion(
+      sidInline,
+      { id: "q-inline", questions: [{ question: "Go?" }] },
+      (key) => localFallbacks.push(key),
+      { prepare: () => ({ ciphertext: "c2VhbGVkLWlubGluZQ==", collapseId: "q-inline" }) },
+    )
+    await waitFor(() => inlineIds.length === 2)
+    expect(inlineIds[0]).toBe(inlineIds[1])
+    expect(localFallbacks).toEqual([])
+
+    // Urgent approval cuts an active 30s retryTimer short immediately instead of waiting for backoff.
+    let quietCall = 0
+    const hTimer = harness(
+      () => {
+        quietCall++
+        if (quietCall === 1) return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Retry-After": "30" } })
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { inlineRetryDelayMs: 5, retryMs: 30_000 },
+    )
+    const sid2 = hTimer.session("TimerCancel")
+    hTimer.card.turnStarted(sid2, "run")
+    hTimer.register()
+    await waitFor(() => hTimer.posts.length >= 1)
+    await Bun.sleep(25)
+    const t0 = Date.now()
+    hTimer.card.armPermission(sid2, { id: "p-urgent", tool: "Bash", detail: "id", kind: "execute" }, () => {})
+    await waitFor(() => hTimer.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "p-urgent"))
+    expect(Date.now() - t0).toBeLessThan(2000)
+
+    await h.card.abandonAll()
+    await hInline.card.abandonAll()
+    await hTimer.card.abandonAll()
+  })
+
+  test("400 rejecting fallback or deliveryId downgrades fallbackRefused and retries without fallback", async () => {
+    let calls = 0
+    const h = harness(() => {
+      calls++
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: "invalid_request", message: "unknown field deliveryId" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    const sid = h.session("LegacyGw")
+    h.card.turnStarted(sid, "go")
+    h.register()
+
+    h.card.armPermission(
+      sid,
+      { id: "p-legacy", tool: "Bash", detail: "ls", kind: "execute" },
+      () => {},
+      { fallback: { prepare: () => ({ ciphertext: "c2VhbGVk", collapseId: "p-legacy" }) } },
+    )
+    await waitFor(() => calls === 2)
+    expect(h.posts[0]?.deliveryId).toBeString()
+    expect(h.posts[0]?.fallback).toBeDefined()
+    expect(h.posts[1]?.deliveryId).toBeUndefined()
+    expect(h.posts[1]?.fallback).toBeUndefined()
+    await h.card.abandonAll()
+  })
+
+  test("hydrateMeta keeps lastError for diagnostics without poisoning deliverable, and dropDeviceCard sends end using ticketOverride", async () => {
+    const store = new Store(":memory:")
+    const ends: Array<Record<string, unknown>> = []
+    store.putDevice({ id: "d1", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+    store.putLiveCard({
+      device_key: SESSION_KEY,
+      activity_id: "act-hyd",
+      push_token: TOKEN,
+      keep_seconds: 900,
+      locale: "zh-Hans",
+      started_at: 1000,
+      focus_session: null,
+      state: JSON.stringify({ seq: 4, lastSureAt: 1000, lastError: "old ECONNRESET" }),
+    })
+    const card = new LiveCardNotifier(store, {
+      gateway: "https://push.example",
+      fetch: (async (_url, init) => {
+        ends.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as typeof fetch,
+    })
+    card.adoptAll(60_000)
+    const sid = store.createSession({ title: "Resume", agent: "fake" }).id
+    card.turnStarted(sid, "go")
+    const covered = card.armPermission(sid, { id: "p-hyd", tool: "Bash", detail: "ls", kind: "execute" }, () => {})
+    expect(covered.has(SESSION_KEY)).toBe(true)
+    expect(card.sync({ deviceKey: SESSION_KEY, activityId: "act-hyd", stale: false }).diagnostics.lastError).toBe("old ECONNRESET")
+
+    // Simulate store clearing push_token when endpoint moved, then dropDeviceCard using ticketOverride.
+    store.clearDevicePushToken("d1", TICKET)
+    card.dropDeviceCard(SESSION_KEY, TICKET)
+    await waitFor(() => ends.some((e) => e.event === "end") && store.listLiveCards().length === 0)
+    expect(ends.find((e) => e.event === "end")?.ticket).toBe(TICKET)
+    await card.abandonAll()
+    store.db.close()
+  })
+})
+
+describe("retryTimer and drain recovery", () => {
+  test("urgent/done frame breaking retryTimer while a non-urgent frame is already pending still drains and never stalls subsequent turns", async () => {
+    let failNext = false
+    const h = harness(
+      () => {
+        if (failNext) {
+          failNext = false
+          throw new Error("The operation timed out.")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30_000, heartbeatMs: 40 },
+    )
+    const sid = h.session("Deadlock")
+    h.card.turnStarted(sid, "first turn")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    // Next non-urgent tool update times out -> arms 30s retryTimer and clears heartbeat.
+    failNext = true
+    h.card.tool(sid, { id: "t1", title: "ls", kind: "execute", status: "running" })
+    await waitFor(() => h.posts.length === 2)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toContain("timed out")
+
+    // Another non-urgent tool update arrives during retry backoff and populates card.pending.
+    await Bun.sleep(25)
+    h.card.tool(sid, { id: "t2", title: "pwd", kind: "execute", status: "running" })
+    await Bun.sleep(25)
+
+    // Turn finishes (forceSure/breakRetry) while older non-urgent frame sits in card.pending.
+    const t0 = Date.now()
+    h.card.status(sid, "idle", { phase: "done", result: "All done." })
+    await waitFor(() => h.posts.some((p) => p.contentState.phase === "done"))
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toBeNull()
+
+    // Subsequent turn + heartbeat keep draining normally.
+    const sid2 = h.session("FollowUp")
+    h.card.turnStarted(sid2, "second turn")
+    await waitFor(() => h.posts.some((p) => p.contentState.sessionId === sid2 && p.contentState.phase === "running"))
+    const beforeBeat = h.posts.length
+    h.advance(CARD_HEARTBEAT_MS)
+    await waitFor(() => h.posts.length > beforeBeat)
+
+    // Same deadlock check with armPermission breaking retryTimer over a queued non-urgent frame.
+    failNext = true
+    h.card.tool(sid2, { id: "t3", title: "cat", kind: "read", status: "running" })
+    await waitFor(() => h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError !== null)
+    await Bun.sleep(25)
+    h.card.tool(sid2, { id: "t4", title: "grep", kind: "search", status: "running" })
+    await Bun.sleep(25)
+    const t1 = Date.now()
+    h.card.armPermission(sid2, { id: "p-after-pending", tool: "Bash", detail: "echo hi", kind: "execute" }, () => {})
+    await waitFor(() => h.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "p-after-pending"))
+    expect(Date.now() - t1).toBeLessThan(2000)
+
+    await h.card.abandonAll()
+  })
+
+  test("queued pending frame during a failing in-flight post resumes draining when retryTimer fires", async () => {
+    let releaseFirst!: () => void
+    let call = 0
+    const h = harness(
+      async () => {
+        call++
+        if (call === 2) {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve
+          })
+          throw new Error("ECONNRESET")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30 },
+    )
+    const sid = h.session("InflightFail")
+    h.card.turnStarted(sid, "go")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    // Start in-flight call #2 and hold it open while queueing a newer step into card.pending.
+    h.card.tool(sid, { id: "t1", title: "step-1", kind: "execute", status: "running" })
+    await waitFor(() => call === 2)
+    await Bun.sleep(20)
+    h.card.tool(sid, { id: "t2", title: "step-2", kind: "read", status: "running" })
+    await Bun.sleep(25)
+
+    // Fail call #2; retryTimer fires after 30ms and must drain the queued update.
+    releaseFirst()
+    await waitFor(() => h.posts.length >= 3 && h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError === null)
+    await h.card.abandonAll()
+  })
+
+  test("sync(stale: true) immediately breaks an active retryTimer backoff at priority 10", async () => {
+    let calls = 0
+    const h = harness(
+      () => {
+        calls++
+        if (calls === 2) throw new Error("timeout")
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30_000 },
+    )
+    const sid = h.session("StalePreempt")
+    h.card.turnStarted(sid, "work")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    h.card.tool(sid, { id: "t1", title: "step", kind: "execute", status: "running" })
+    await waitFor(() => h.posts.length === 2)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toContain("timeout")
+
+    const t0 = Date.now()
+    const reply = h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: true })
+    expect(reply.action).toBe("update")
+    await waitFor(() => h.posts.length === 3)
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(h.posts[2]?.priority).toBe(10)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toBeNull()
+    await h.card.abandonAll()
+  })
+
+  test("background session tool updates do not break 429 retry backoff, while a new request breaks it", async () => {
+    let calls = 0
+    const h = harness(
+      () => {
+        calls++
+        if (calls === 2) {
+          return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Retry-After": "30" } })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30_000 },
+    )
+    const sidA = h.session("WaitA")
+    const sidB = h.session("BgB")
+    h.card.turnStarted(sidA, "a")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    h.card.armQuestion(sidA, { id: "q-a", questions: [{ question: "Continue?" }] }, () => {})
+    await waitFor(() => h.posts.length === 2)
+
+    // Background session B emits tool updates past coalesceMs/minStepIntervalMs; must NOT cancel the 30s 429 retryTimer.
+    h.card.turnStarted(sidB, "b")
+    await Bun.sleep(25)
+    h.card.tool(sidB, { id: "tb-1", title: "rg", kind: "search", status: "running" })
+    await Bun.sleep(50)
+    expect(h.posts.length).toBe(2)
+
+    // A higher-rank permission request DOES take focus and break the backoff immediately.
+    const t0 = Date.now()
+    h.card.armPermission(sidB, { id: "p-b", tool: "Bash", detail: "pwd", kind: "execute" }, () => {})
+    await waitFor(() => h.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "p-b"))
+    expect(Date.now() - t0).toBeLessThan(2000)
+    await h.card.abandonAll()
+  })
+
+  test("pushRegistered resumes a card paused after BadDeviceToken cleared its ticket", async () => {
+    let dropTicket = true
+    const h = harness(() => {
+      if (dropTicket) {
+        dropTicket = false
+        return new Response(JSON.stringify({ error: "gone", reason: "BadDeviceToken" }), { status: 410 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    const sid = h.session("TicketRecover")
+    h.card.turnStarted(sid, "go")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+    await waitFor(() => h.store.deviceByKey(SESSION_KEY)?.push_token === null)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toContain("ticket dropped")
+
+    // Phone receives device.push(registered: false) and re-registers a fresh push ticket.
+    const freshTicket = "ticket-two-bbbbbbbbbbbb"
+    h.store.setDevicePushToken(SESSION_KEY, freshTicket)
+    h.card.pushRegistered(SESSION_KEY)
+    await waitFor(() => h.posts.length === 2)
+    expect(h.posts[1]?.ticket).toBe(freshTicket)
+    expect(h.posts[1]?.priority).toBe(10)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toBeNull()
+    await h.card.abandonAll()
+  })
+
+  test("close() cancels armed timers before db.close(), and same-tick urgent plain frame after sync(stale: true) preserves priority 10", async () => {
+    let failSecond = true
+    const h = harness(
+      () => {
+        if (failSecond && h.posts.length === 2) {
+          failSecond = false
+          throw new Error("timeout")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30_000, heartbeatMs: 25, lingerMs: 25 },
+    )
+    const sid = h.session("CloseAndForceSure")
+    const sidOther = h.session("Other")
+    h.card.turnStarted(sid, "go")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    // Tool push fails -> arms retryTimer. Then sync(stale: true) sets forceSure/breakRetry, and same-tick
+    // forget(sidOther) triggers a plain flush (noticeKey === undefined) before drain() wakes.
+    h.card.tool(sid, { id: "t1", title: "ls", kind: "execute", status: "running" })
+    await waitFor(() => h.posts.length === 2)
+    h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: true })
+    h.card.forget(sidOther)
+    await waitFor(() => h.posts.length >= 3)
+    expect(h.posts[2]?.priority).toBe(10)
+
+    // Finish turn so dismiss timer is armed, then close() and immediately close db without timer crashes.
+    h.card.status(sid, "idle", { phase: "done" })
+    await waitFor(() => h.posts.some((p) => p.contentState.phase === "done"))
+    h.card.close()
+    h.store.db.close()
+
+    // Also verify close() cancels an active retryTimer before db.close().
+    const hRetry = harness(
+      () => {
+        throw new Error("ECONNRESET")
+      },
+      { retryMs: 25 },
+    )
+    const rsid = hRetry.session("RetryClose")
+    hRetry.card.turnStarted(rsid, "go")
+    hRetry.register()
+    await waitFor(() => hRetry.posts.length === 1)
+    hRetry.card.close()
+    hRetry.store.db.close()
+    await Bun.sleep(60)
+  })
+
+  test("breakRetry frame queued during an in-flight post that fails with 429 cuts retryTimer and drains immediately", async () => {
+    let releaseInflight!: () => void
+    let call = 0
+    const h = harness(
+      async () => {
+        call++
+        if (call === 2) {
+          await new Promise<void>((resolve) => {
+            releaseInflight = resolve
+          })
+          return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Retry-After": "30" } })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30_000 },
+    )
+    const sidA = h.session("InflightAlertA")
+    const sidB = h.session("BreakRetryB")
+    h.card.turnStarted(sidA, "a")
+    h.card.turnStarted(sidB, "b")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    // Hold alerting question post #2 in flight (unabortable because alerts === true).
+    h.card.armQuestion(sidA, { id: "q-inflight", questions: [{ question: "Proceed?" }] }, () => {})
+    await waitFor(() => call === 2)
+
+    // Higher-rank permission arrives while #2 is in flight -> sets card.pending with breakRetry: true.
+    h.card.armPermission(sidB, { id: "p-break", tool: "Bash", detail: "ls", kind: "execute" }, () => {})
+    await Bun.sleep(20)
+
+    // Failing #2 arms a 30s retryTimer; drain() must break it immediately for the pending breakRetry frame.
+    const t0 = Date.now()
+    releaseInflight()
+    await waitFor(() => h.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "p-break"))
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toBeNull()
+    await h.card.abandonAll()
+  })
+
+  test("close() guards in-flight post() and postStart() across fetch and response.json() without touching closed db", async () => {
+    // 1. In-flight post() whose response resolves with 200 { endpoint } after close() + db.close().
+    let releasePostJson!: (v: string) => void
+    let postCall = 0
+    let endpointCallbacks = 0
+    const store1 = new Store(":memory:")
+    const card1 = new LiveCardNotifier(store1, {
+      gateway: "https://push.example",
+      coalesceMs: 10,
+      minStepIntervalMs: 10,
+      onEndpointResolved: () => {
+        endpointCallbacks++
+      },
+      fetch: (async () => {
+        postCall++
+        if (postCall === 1) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: () =>
+              new Promise((resolve) => {
+                releasePostJson = (ep) => resolve({ endpoint: ep })
+              }),
+          } as unknown as Response
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    store1.putDevice({ id: "phone", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+    const s1 = store1.createSession({ title: "CloseInflightPost", agent: "claude" }).id
+    card1.turnStarted(s1, "go")
+    card1.register({ activityId: "act-1", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    await waitFor(() => postCall === 1)
+    card1.close()
+    store1.db.close()
+    releasePostJson("ep-after-close")
+    await Bun.sleep(30)
+    expect(endpointCallbacks).toBe(0)
+
+    // 2. In-flight postStart() whose fetch resolves with 410 BadDeviceToken after close() + db.close().
+    let releaseStart!: () => void
+    let startCalled = 0
+    let droppedCallbacks = 0
+    const store2 = new Store(":memory:")
+    const card2 = new LiveCardNotifier(store2, {
+      gateway: "https://push.example",
+      startDelayMs: 5,
+      onTicketDropped: () => {
+        droppedCallbacks++
+      },
+      fetch: (async () => {
+        startCalled++
+        await new Promise<void>((resolve) => {
+          releaseStart = resolve
+        })
+        return new Response(JSON.stringify({ error: "gone", reason: "BadDeviceToken" }), { status: 410 })
+      }) as unknown as typeof fetch,
+    })
+    store2.putDevice({ id: "phone", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+    store2.setDeviceLiveStart(SESSION_KEY, { token: "cd".repeat(32), accountId: "acct-1", locale: "zh-Hans", keepSeconds: 900 })
+    const s2 = store2.createSession({ title: "CloseInflightStart", agent: "claude" }).id
+    card2.turnStarted(s2, "go")
+    await waitFor(() => startCalled === 1)
+    card2.close()
+    store2.db.close()
+    releaseStart()
+    await Bun.sleep(30)
+    expect(droppedCallbacks).toBe(0)
+  })
+
+  test("pushRegistered retries push-to-start after postStart dropped a bad ticket", async () => {
+    let dropTicket = true
+    const h = harness(
+      () => {
+        if (dropTicket) {
+          dropTicket = false
+          return new Response(JSON.stringify({ error: "gone", reason: "BadDeviceToken" }), { status: 410 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { startDelayMs: 5 },
+    )
+    h.store.setDeviceLiveStart(SESSION_KEY, { token: "cd".repeat(32), accountId: "acct-1", locale: "zh-Hans", keepSeconds: 900 })
+    const sid = h.session("StartRecover")
+    h.card.turnStarted(sid, "go")
+
+    await waitFor(() => h.posts.length === 1 && h.store.deviceByKey(SESSION_KEY)?.push_token === null)
+    expect(h.posts[0]?.event).toBe("start")
+
+    const freshTicket = "ticket-start-recover-bbbb"
+    h.store.setDevicePushToken(SESSION_KEY, freshTicket)
+    h.card.pushRegistered(SESSION_KEY)
+    await waitFor(() => h.posts.length === 2)
+    expect(h.posts[1]?.event).toBe("start")
+    expect(h.posts[1]?.ticket).toBe(freshTicket)
+    await h.card.abandonAll()
+  })
+})
+
+describe("Phase A liveness watchdog, foreground sync probe, and transient ECONNRESET retry", () => {
+  test("60s watchdog heals an idle busy card with missing timers and skips invalid-ticket / paused / idle-done cards", async () => {
+    const logs: string[] = []
+    let postsSeen = 0
+    const store = new Store(":memory:")
+    let clock = 1_800_000_000_000
+    const card = new LiveCardNotifier(store, {
+      gateway: "https://push.example",
+      coalesceMs: 5,
+      minStepIntervalMs: 5,
+      heartbeatMs: 20,
+      retryMs: 20,
+      watchdogIntervalMs: 0, // sweep explicitly in test to keep wall timing deterministic
+      watchdogStaleThresholdMs: 50,
+      now: () => clock,
+      log: (line) => logs.push(line),
+      fetch: (async () => {
+        postsSeen++
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    store.putDevice({ id: "phone", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+    const sid = store.createSession({ title: "Watchdog", agent: "claude" }).id
+    card.turnStarted(sid, "work")
+    card.register({ activityId: "act-wd", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    await waitFor(() => postsSeen === 1)
+
+    // Healthy card right after push has active heartbeat -> watchdog sweep does nothing.
+    const internal = card as unknown as {
+      cards: Map<string, { timers: { clearAll: () => void }; fsm: { timers: Record<string, number | null>; phase: string } }>
+      runWatchdogSweep: () => string[]
+    }
+    expect(internal.runWatchdogSweep()).toEqual([])
+
+    // Simulate a dropped heartbeat / missing driver while busy turn is still running and clock passes stale threshold.
+    const liveEntry = internal.cards.get(SESSION_KEY)!
+    liveEntry.timers.clearAll()
+    liveEntry.fsm.timers.heartbeat = null
+    clock += 100
+
+    const healed = internal.runWatchdogSweep()
+    expect(healed).toEqual([SESSION_KEY])
+    expect(logs.some((line) => line.includes("watchdog healed device"))).toBe(true)
+    await waitFor(() => postsSeen === 2)
+    expect(card.sync({ deviceKey: SESSION_KEY, activityId: "act-wd", stale: false }).diagnostics.lastError).toBeNull()
+
+    // Watchdog must NOT heal when device lacks a valid push ticket.
+    store.clearDevicePushToken("phone", TICKET)
+    liveEntry.timers.clearAll()
+    liveEntry.fsm.timers.heartbeat = null
+    clock += 100_000
+    expect(internal.runWatchdogSweep()).toEqual([])
+
+    // Watchdog must skip paused (backoff) and idle-done cards even with valid ticket and elapsed clock.
+    store.setDevicePushToken(SESSION_KEY, TICKET)
+    liveEntry.fsm.phase = "backoff"
+    clock += 100_000
+    expect(internal.runWatchdogSweep()).toEqual([])
+
+    liveEntry.fsm.phase = "idle"
+    card.status(sid, "idle")
+    await waitFor(() => postsSeen === 3)
+    liveEntry.timers.clearAll()
+    liveEntry.fsm.timers.heartbeat = null
+    clock += 100_000
+    expect(internal.runWatchdogSweep()).toEqual([])
+
+    card.close()
+    store.db.close()
+  })
+
+  test("foreground sync(stale: false) probes APNs at priority 10 when card is idle with lastError or stale lastPushAt, obeying cooldown", async () => {
+    let failCount = 0
+    const h = harness(
+      () => {
+        if (failCount > 0) {
+          failCount--
+          return new Response(JSON.stringify({ error: "bad_gateway" }), { status: 400 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { heartbeatMs: 60_000, sureMs: 120_000, syncProbeCooldownMs: 30_000 },
+    )
+    const sid = h.session("ForegroundProbe")
+    h.card.turnStarted(sid, "work")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    // Force a non-retryable failure on a step so card sits in idle with lastError !== null.
+    failCount = 1
+    h.advance(100)
+    h.card.tool(sid, { id: "t1", title: "step", kind: "execute", status: "running" })
+    await waitFor(() => h.posts.length === 2)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).action).toBe("update")
+    await waitFor(() => h.posts.length === 3)
+    expect(h.posts[2]?.priority).toBe(10)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toBeNull()
+
+    // Now card is healthy; immediate sync(stale: false) does NOT probe.
+    await Bun.sleep(25)
+    expect(h.posts.length).toBe(3)
+
+    // Advance past sureMs without a successful push -> foreground sync(stale: false) triggers recovery probe.
+    h.advance(125_000)
+    h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false })
+    await waitFor(() => h.posts.length === 4)
+    expect(h.posts[3]?.priority).toBe(10)
+
+    // Immediate second sync(stale: false) within cooldown is throttled (no extra probe).
+    h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false })
+    await Bun.sleep(25)
+    expect(h.posts.length).toBe(4)
+
+    await h.card.abandonAll()
+  })
+
+  test("plain update recovers from transient ECONNRESET via 1 short abortable inline retry without backoff, and aborts immediately on urgent or close", async () => {
+    // 1. Plain tool update fails once with ECONNRESET and succeeds on inline retry without hitting backoff.
+    let resetOnce = true
+    const h = harness(
+      () => {
+        if (h.posts.length === 2 && resetOnce) {
+          resetOnce = false
+          throw new Error("ECONNRESET: The socket connection was closed unexpectedly")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { retryMs: 30_000, plainResetRetryDelayMs: 10 },
+    )
+    const sid = h.session("PlainInlineReset")
+    h.card.turnStarted(sid, "go")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    const t0 = Date.now()
+    h.card.tool(sid, { id: "t1", title: "step", kind: "execute", status: "running" })
+    await waitFor(() => h.posts.length === 3)
+    expect(Date.now() - t0).toBeLessThan(1500)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: "act-1", stale: false }).diagnostics.lastError).toBeNull()
+    await h.card.abandonAll()
+
+    // 2. Urgent approval preempts during plainResetRetryDelayMs sleep immediately.
+    let resetPreempt = true
+    const hp = harness(
+      () => {
+        if (hp.posts.length === 2 && resetPreempt) {
+          resetPreempt = false
+          throw new Error("ECONNRESET")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { plainResetRetryDelayMs: 10_000, retryMs: 30_000 },
+    )
+    const psid = hp.session("PreemptResetSleep")
+    hp.card.turnStarted(psid, "go")
+    hp.register()
+    await waitFor(() => hp.posts.length === 1)
+
+    hp.card.tool(psid, { id: "t1", title: "step", kind: "execute", status: "running" })
+    await waitFor(() => hp.posts.length === 2)
+    const p0 = Date.now()
+    hp.card.armPermission(psid, { id: "p-preempt", tool: "Bash", detail: "pwd", kind: "execute" }, () => {})
+    await waitFor(() => hp.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "p-preempt"))
+    expect(Date.now() - p0).toBeLessThan(1500)
+    await hp.card.abandonAll()
+  })
+
+  test("retired ending card whose aborted plain update settles as superseded never ends replacement Android card", async () => {
+    const store = new Store(":memory:")
+    const posts: Array<{ token: string; event: string; phase?: unknown }> = []
+    let holdFirstFetch = true
+    let releaseFirstFetch: (() => void) | null = null
+
+    const card = new LiveCardNotifier(store, {
+      gateway: "https://push.example",
+      coalesceMs: 1,
+      minStepIntervalMs: 1,
+      heartbeatMs: 60_000,
+      sureMs: 60_000,
+      watchdogIntervalMs: 0,
+      log: () => {},
+      fetch: ((_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { token: string; event: string; contentState?: { phase?: unknown } }
+        if (holdFirstFetch && body.event === "update") {
+          holdFirstFetch = false
+          return new Promise<Response>((_resolve, reject) => {
+            releaseFirstFetch = () => reject(new Error("aborted_after_retire"))
+          })
+        }
+        posts.push({ token: body.token, event: body.event, phase: body.contentState?.phase })
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+      }) as typeof fetch,
+    })
+
+    try {
+      store.putDevice({ id: "android-1", session_key: SESSION_KEY, name: "Pixel", created_at: 1, push_token: TICKET })
+      store.setDevicePushPlatform(SESSION_KEY, "android")
+      card.turnStarted("s-race", "work")
+      card.register({ activityId: "android:act-1", pushToken: TOKEN, keepSeconds: 300, locale: "en", deviceKey: SESSION_KEY, startedAt: 1_000 })
+
+      await waitFor(() => releaseFirstFetch !== null)
+
+      // Urgent approval aborts the held plain in-flight fetch (marking superseded signal aborted),
+      // while forget() puts cardA into "ending" waiting for that aborted fetch to unwind.
+      card.armPermission("s-race", { id: "req-race", tool: "Bash", detail: "pwd", kind: "execute" }, () => {})
+      const internal = card as unknown as {
+        cards: Map<string, { abort?: AbortController; fsm: { phase: string } }>
+      }
+      const cardA = internal.cards.get(SESSION_KEY)!
+      cardA.abort?.abort()
+      void card.end("android:act-1")
+      expect(cardA.fsm.phase).toBe("ending")
+
+      // Phone reopens an Android Live Card on the same shared push token before fetch #1 unwinds.
+      card.turnStarted("s-race-2", "next work")
+      card.register({ activityId: "android:act-1", pushToken: TOKEN, keepSeconds: 300, locale: "en", deviceKey: SESSION_KEY, startedAt: 2_000 })
+
+      // Release held fetch #1 after retirement: it settles as "superseded".
+      releaseFirstFetch!()
+      await waitFor(() => posts.some((p) => p.event === "update"))
+      await Bun.sleep(20)
+
+      expect(posts.some((p) => p.event === "end")).toBe(false)
+    } finally {
+      await card.abandonAll()
+      store.db.close()
+    }
+  })
+})
+
+describe("audit remediation #021, #027, #028", () => {
+  test("#021 dropDeviceCard retires in-memory card and sends event:end even after store.deleteDevice removed devices/live_cards rows", async () => {
+    const store = new Store(":memory:")
+    const posts: Posted[] = []
+    const card = new LiveCardNotifier(store, {
+      gateway: "https://push.example",
+      coalesceMs: 5,
+      minStepIntervalMs: 5,
+      heartbeatMs: 50,
+      watchdogIntervalMs: 0,
+      log: () => {},
+      fetch: (async (_url, init) => {
+        posts.push(JSON.parse(String(init?.body)) as Posted)
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }) as typeof fetch,
+    })
+    try {
+      store.putDevice({ id: "d-rev", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: TICKET })
+      const sid = store.createSession({ title: "RevokeCard", agent: "claude" }).id
+      card.turnStarted(sid, "work")
+      card.register({ activityId: "act-rev", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+      await waitFor(() => posts.length === 1)
+
+      const capturedRow = store.liveCard(SESSION_KEY)!
+      expect(capturedRow).not.toBeNull()
+      store.deleteDevice("d-rev")
+      expect(store.liveCard(SESSION_KEY)).toBeNull()
+
+      card.dropDeviceCard(SESSION_KEY, capturedRow, TICKET)
+      const internal = card as unknown as {
+        cardPhaseSnapshot: () => Array<{ deviceKey: string }>
+        activeTimerCount: () => number
+      }
+      expect(internal.cardPhaseSnapshot()).toHaveLength(0)
+      await waitFor(() => posts.some((p) => p.event === "end"))
+      const endPost = posts.find((p) => p.event === "end")!
+      expect(endPost.ticket).toBe(TICKET)
+      expect(endPost.token).toBe(TOKEN)
+
+      // Also when no live_cards row existed, dropDeviceCard still retires an in-memory card cleanly.
+      const orphanKey = "99".repeat(32)
+      store.putDevice({ id: "d-mem", session_key: orphanKey, name: "Orphan", created_at: 2, push_token: TICKET })
+      const cardInternals = card as unknown as {
+        cards: Map<string, unknown>
+        card: (k: string) => unknown
+        dispatchCard: (c: unknown, ev: unknown) => void
+      }
+      const memCard = cardInternals.card(orphanKey)
+      cardInternals.dispatchCard(memCard, { type: "ArmRotate", deadlineMs: Date.now() + 60_000 })
+      expect(internal.cardPhaseSnapshot().map((entry) => entry.deviceKey)).toEqual([orphanKey])
+      card.dropDeviceCard(orphanKey)
+      expect(internal.cardPhaseSnapshot()).toHaveLength(0)
+    } finally {
+      card.close()
+      store.db.close()
+    }
+  })
+
+  test("#027 clears superseded retryDelivery on PostSucceeded/EnqueueFrame and releases retired notices", async () => {
+    // 1. Delegated result fails with ECONNRESET (both inline attempts), gets retired by next turn, then a plain running update succeeds.
+    let failResultCount = 2
+    const fallbackSent: string[] = []
+    const h = harness(
+      (body) => {
+        if (failResultCount > 0 && body.contentState.phase === "done") {
+          failResultCount -= 1
+          throw new Error("ECONNRESET")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { inlineRetryDelayMs: 5, retryMs: 60_000 },
+    )
+    const sid = h.session("DelegatedLeak")
+    h.card.turnStarted(sid, "turn 1")
+    h.register()
+    await waitFor(() => h.posts.length === 1)
+
+    h.card.status(sid, "idle", { phase: "done", result: "Done 1." })
+    h.card.takeResult(sid, (key) => fallbackSent.push(key), {
+      prepare: () => ({ ciphertext: "c2VhbGVkLXJlc3VsdA==", collapseId: "done-1" }),
+    })
+    // Wait until the done post fails twice (initial + inline retry) and enters backoff with delegated retryDelivery.
+    await waitFor(() => h.posts.filter((p) => p.contentState.phase === "done").length === 2)
+    await Bun.sleep(20)
+
+    const internal = h.card as unknown as {
+      notices: Map<string, unknown>
+      cards: Map<string, { fsm: { retryDelivery?: unknown; phase: string } }>
+      dispatchCard: (card: unknown, ev: unknown) => void
+    }
+    expect(internal.cards.get(SESSION_KEY)?.fsm.retryDelivery).toBeDefined()
+
+    // Start turn 2 -> retires turn 1's result notice while retryDelivery still holds it.
+    h.card.turnStarted(sid, "turn 2")
+    expect(internal.notices.size).toBe(1)
+
+    // Heal / flush turn 2's plain running update (no noticeKey) -> PostSucceeded clears retryDelivery and releases retired notice.
+    const cardState = internal.cards.get(SESSION_KEY)!
+    internal.dispatchCard(cardState, { type: "WatchdogHeal" })
+    await waitFor(() => h.posts.some((p, i) => i >= 3 && p.contentState.phase === "running"))
+    await Bun.sleep(20)
+
+    expect(cardState.fsm.retryDelivery).toBeUndefined()
+    expect(fallbackSent).toEqual([SESSION_KEY])
+    expect(internal.notices.size).toBe(0)
+
+    // 2. Also verify EnqueueFrame overwriting delegated retryDelivery with a new alert triggers fallback and releases retired notice.
+    failResultCount = 2
+    const fallbackSent2: string[] = []
+    h.card.status(sid, "idle", { phase: "done", result: "Done 2." })
+    h.card.takeResult(sid, (key) => fallbackSent2.push(key), {
+      prepare: () => ({ ciphertext: "c2VhbGVkLXJlc3VsdC0y", collapseId: "done-2" }),
+    })
+    await waitFor(() => h.posts.filter((p) => p.contentState.phase === "done").length === 4)
+    await Bun.sleep(20)
+
+    h.card.turnStarted(sid, "turn 3")
+    expect(internal.notices.size).toBe(1)
+    h.card.armPermission(sid, { id: "perm-3", tool: "Bash", detail: "pwd", kind: "execute" }, () => {})
+    await waitFor(() => h.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "perm-3"))
+    await Bun.sleep(20)
+
+    expect(fallbackSent2).toEqual([SESSION_KEY])
+    // Only the active perm-3 notice remains; retired done-2 notice was released.
+    expect(internal.notices.size).toBe(1)
+    expect(internal.cards.get(SESSION_KEY)?.fsm.retryDelivery).toBeUndefined()
+    h.card.settle(sid, "perm-3")
+    expect(internal.notices.size).toBe(0)
+    await h.card.abandonAll()
+  })
+
+  test("#028 clamps parseRetryAfterMs and FSM retryAfterMs to [0, RETRY_AFTER_MAX_MS] and clamps TimerMap.arm to MAX_TIMER_MS", async () => {
+    // 1. FSM clamps retryAfterMs to [0, RETRY_AFTER_MAX_MS].
+    const config: CardFsmConfig = {
+      coalesceMs: 1000,
+      minStepIntervalMs: 2000,
+      heartbeatMs: CARD_HEARTBEAT_MS,
+      sureMs: CARD_SURE_MS,
+      retryMs: CARD_RETRY_MS,
+      reassertMs: 60_000,
+    }
+    const now = 1_800_000_000_000
+    let state = createCardFsmState(now)
+    state = stepCardFsm(
+      state,
+      {
+        type: "EnqueueFrame",
+        frame: { state: { seq: 1 }, forceSure: false, kind: undefined, noticeKey: undefined, focus: "s1", gen: 0, busy: true, urgent: false },
+      },
+      { nowMs: now, randomUnit: 0, config },
+    ).state
+    state = stepCardFsm(state, { type: "DispatchReady", gen: 0 }, { nowMs: now, randomUnit: 0, config }).state
+    const clampedHigh = stepCardFsm(
+      state,
+      { type: "PostFailed", gen: 0, event: "update", error: "429", retryable: true, retryAfterMs: 99_999_999_000 },
+      { nowMs: now, randomUnit: 0, config },
+    ).state
+    expect(clampedHigh.timers.retry! - now).toBe(RETRY_AFTER_MAX_MS)
+
+    const clampedNeg = stepCardFsm(
+      state,
+      { type: "PostFailed", gen: 0, event: "update", error: "429", retryable: true, retryAfterMs: -10_000 },
+      { nowMs: now, randomUnit: 0, config },
+    ).state
+    expect(clampedNeg.timers.retry! - now).toBe(CARD_RETRY_MS)
+
+    // 2. LiveCardNotifier clamps HTTP Retry-After header and TimerMap.arm delays <= MAX_TIMER_MS (2_147_000_000).
+    const delays: number[] = []
+    const origSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      if (typeof ms === "number") delays.push(ms)
+      return origSetTimeout(fn, ms, ...rest)
+    }) as typeof setTimeout
+    try {
+      const h = harness(() => new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "Retry-After": "99999999" } }), {
+        retryMs: 30_000,
+      })
+      const sid = h.session("HugeRetryAfter")
+      h.card.turnStarted(sid, "go")
+      h.register()
+      await waitFor(() => h.posts.length === 1)
+      await Bun.sleep(20)
+
+      const internal = h.card as unknown as {
+        cards: Map<string, { fsm: { timers: { retry: number | null } } }>
+        dispatchCard: (card: unknown, ev: unknown) => void
+      }
+      const cardEntry = internal.cards.get(SESSION_KEY)!
+      expect(cardEntry.fsm.timers.retry! - h.now()).toBe(RETRY_AFTER_MAX_MS)
+
+      // Far-future deadline in TimerMap.arm must clamp setTimeout delay to MAX_TIMER_MS (2_147_000_000), not 2^31-1.
+      delays.length = 0
+      internal.dispatchCard(cardEntry, { type: "ArmRotate", deadlineMs: h.now() + 5_000_000_000 })
+      expect(delays).toContain(MAX_TIMER_MS)
+      expect(delays.every((d) => d <= MAX_TIMER_MS)).toBe(true)
+
+      h.card.close()
+      h.store.db.close()
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+    }
+  })
 })

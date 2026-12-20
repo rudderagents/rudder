@@ -1,0 +1,84 @@
+{"fixture_source":"Redacted native Claude main-chain assistant records from 2026-12-03 08:58:22 and 09:04:30 UTC, projected through the installed Claude Code 2.1.333 stream-json assistant serializers. Synthetic partials, duplicates, terminal frames, background ordering and controls are scripted."}
+{"initialize":{"session_state":"idle"}}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"system","subtype":"task_started","task_id":"task-background-first","session_id":"$SID","task_type":"local_bash","is_backgrounded":true,"description":"Local test task"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"task-background-first"}],"session_id":"$SID"}
+{"type":"stream_event","session_id":"$SID","parent_tool_use_id":null,"api_message_id":"synthetic-background-first","event":{"type":"message_start","message":{"id":"synthetic-background-first","type":"message","role":"assistant","model":"<synthetic>","content":[]}}}
+{"type":"stream_event","session_id":"$SID","parent_tool_use_id":null,"api_message_id":"synthetic-background-first","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"stream_event","session_id":"$SID","parent_tool_use_id":null,"api_message_id":"synthetic-background-first","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-background-first","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","message":{"id":"synthetic-background-first","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit \u00b7 resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-background-first","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-background-first","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-background-first","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-background-first","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"system","subtype":"task_notification","task_id":"task-background-first","session_id":"$SID","status":"completed","summary":"Task completed"}
+{"type":"result","subtype":"success","is_error":false,"api_error_status":429,"terminal_reason":"api_error","result":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"system","subtype":"task_started","task_id":"task-result-first","session_id":"$SID","task_type":"local_bash","is_backgrounded":true,"description":"Local test task"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"task-result-first"}],"session_id":"$SID"}
+{"type":"stream_event","session_id":"$SID","parent_tool_use_id":null,"api_message_id":"synthetic-result-first","event":{"type":"message_start","message":{"id":"synthetic-result-first","type":"message","role":"assistant","model":"<synthetic>","content":[]}}}
+{"type":"stream_event","session_id":"$SID","parent_tool_use_id":null,"api_message_id":"synthetic-result-first","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"stream_event","session_id":"$SID","parent_tool_use_id":null,"api_message_id":"synthetic-result-first","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-result-first","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-result-first","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-result-first","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-result-first","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"result","subtype":"success","is_error":false,"api_error_status":429,"terminal_reason":"api_error","result":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-result-first","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293900,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-result-first","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"type":"system","subtype":"task_notification","task_id":"task-result-first","session_id":"$SID","status":"completed","summary":"Task completed"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":"tool-subagent","session_id":"$SID","uuid":"row-subagent","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"subagent-error","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"system","subtype":"api_retry","attempt":1,"error":"rate_limit","retry_delay_ms":1200}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1796293800}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","message":{"id":"plain-model-reply","type":"message","role":"assistant","model":"claude-opus","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-unknown-reset","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","message":{"id":"synthetic-unknown-reset","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Usage limit reached."}]}}
+{"type":"result","subtype":"success","is_error":false,"api_error_status":429,"terminal_reason":"api_error","result":"Usage limit reached.","session_id":"$SID"}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Continuing here.","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-unknown-reset","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","message":{"id":"synthetic-unknown-reset","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Usage limit reached."}]}}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Continuing here.","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-unknown-reset","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","message":{"id":"synthetic-unknown-reset","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Usage limit reached."}]}}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Continuing here.","session_id":"$SID"}
+{"sleep":50}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","message":{"id":"still-running","type":"message","role":"assistant","model":"claude-opus","content":[{"type":"text","text":"Still working."}]}}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-unknown-reset","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","message":{"id":"synthetic-unknown-reset","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Usage limit reached."}]}}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"type":"system","subtype":"task_started","task_id":"late-task","task_type":"local_bash","is_backgrounded":true,"session_id":"$SID"}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Continuing here.","session_id":"$SID"}
+{"sleep":50}
+{"type":"system","subtype":"task_notification","task_id":"late-task","status":"completed","session_id":"$SID"}
+{"await":"user"}
+{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1796293800","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"sleep":150}
+{"type":"system","subtype":"task_notification","task_id":"wake-task","status":"completed","summary":"Wake trigger","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-wake","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-wake","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"await":"user"}
+{"type":"result","subtype":"success","is_error":false,"result":"New turn reply.","session_id":"$SID"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"await":"user"}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-no-result","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","message":{"id":"synthetic-no-result","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit \u00b7 resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-no-result","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-no-result","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"assistant","parent_tool_use_id":null,"session_id":"$SID","uuid":"row-no-result","error":"rate_limit","is_api_error_message":true,"api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1796293800,"rateLimitType":"five_hour"}},"message":{"id":"synthetic-no-result","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 6:30pm (Asia/Taipei)"}]}}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}
+{"type":"system","subtype":"task_started","task_id":"no-result-task","task_type":"local_bash","is_backgrounded":true,"session_id":"$SID"}
+{"await":"interrupt"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}

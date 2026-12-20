@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { type Json, str } from "../adapter/json"
-import { ClaudeMapper, currentBranch, type ImportedRow, parseRecords, readTranscript, recentStart, userText } from "./claude-transcript"
+import { ClaudeMapper, currentBranch, type ImportedRow, parseRecords, readTranscript, readTranscriptAsync, recentStart, userText } from "./claude-transcript"
 
 const DIR = join(import.meta.dir, "fixtures", "claude-2.1.312")
 const fixture = (name: string) => readFileSync(join(DIR, name), "utf8")
@@ -85,6 +85,19 @@ describe("readTranscript", () => {
     const rows = readTranscript(fixture("sidechain.jsonl")).rows
     expect(rows.some((row) => row.text === "side-text")).toBe(false)
     expect(shape(rows)).toEqual(shape(readTranscript(fixture("basic.jsonl")).rows))
+  })
+
+  test("a parent tool marker keeps child speech out of the main transcript", () => {
+    const records = [
+      { type: "user", uuid: "user", sessionId: "session", message: { content: "Go" } },
+      { type: "assistant", uuid: "parent", parentUuid: "user", sessionId: "session",
+        message: { id: "p", content: [{ type: "text", text: "Parent reply" }] } },
+      { type: "assistant", uuid: "child", parentUuid: "user", sessionId: "session", parent_tool_use_id: "tool",
+        message: { id: "c", content: [{ type: "text", text: "Child reply" }] } },
+    ]
+    const rows = readTranscript(records.map((record) => JSON.stringify(record)).join("\n")).rows
+    expect(rows.map((row) => row.text)).toEqual(["Go", "Parent reply"])
+    expect(JSON.parse(rows[1]!.payload).replyGroupId).toBe("claude:session:p")
   })
 
   test("broken lines are counted and skipped", () => {
@@ -205,4 +218,39 @@ describe("linear branch selection", () => {
     }))
     expect(currentBranch(records).size).toBe(50000)
   }, 15000)
+})
+
+describe("readTranscriptAsync", () => {
+  test("readTranscriptAsyncMatchesReadTranscriptAndYields", async () => {
+    for (const name of ["basic", "approval", "question", "reject", "compaction", "branch", "sidechain"]) {
+      const text = fixture(`${name}.jsonl`)
+      expect(await readTranscriptAsync(text, 10)).toEqual(readTranscript(text))
+    }
+    const text = Array.from({ length: 300 }, () => fixture("basic.jsonl")).join("\n")
+    let ticked = false
+    setTimeout(() => {
+      ticked = true
+    }, 1)
+    await readTranscriptAsync(text, 1)
+    expect(ticked).toBe(true)
+  })
+})
+
+describe("ClaudeMapper tool slot cleanup", () => {
+  test("deletes completed tool slots after tool_result and caps pending tools", () => {
+    const mapper = new ClaudeMapper()
+    const base = { parentUuid: null, isSidechain: false, timestamp: "2026-12-01T00:00:00.000Z", entrypoint: "cli", cwd: "/tmp/ws", sessionId: "s1", version: "2.1.312" }
+    mapper.map({ ...base, type: "assistant", uuid: "u1", message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] } })
+    const internalTools = (mapper as unknown as { tools: Map<string, unknown> }).tools
+    expect(internalTools.size).toBe(1)
+
+    const updated = mapper.map({ ...base, type: "user", uuid: "u2", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok", is_error: false }] } })
+    expect(updated).toHaveLength(1)
+    expect(internalTools.size).toBe(0)
+
+    for (let i = 0; i < 300; i += 1) {
+      mapper.map({ ...base, type: "assistant", uuid: `au-${i}`, message: { id: `m-${i}`, role: "assistant", content: [{ type: "tool_use", id: `pending-${i}`, name: "Read", input: { file_path: `/tmp/${i}` } }] } })
+    }
+    expect(internalTools.size).toBeLessThanOrEqual(256)
+  })
 })

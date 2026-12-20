@@ -6,13 +6,14 @@ import { join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
 import { EventHub } from "./event-hub"
 import type { Frame } from "./protocol"
-import { SessionService } from "./session-service"
+import { SessionService, TAIL_BYTES, TAIL_ROWS } from "./session-service"
 import { Store, TOMBSTONE_DAYS } from "./store"
+import { scaled } from "./test-support/wait"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 4000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -21,13 +22,13 @@ function payload(frame: Frame): Record<string, unknown> {
   return (frame.payload ?? {}) as Record<string, unknown>
 }
 
-type Row = { id: string; rev: number; seq: number; text: string; kind: string; permission?: { status: string }; tool?: { status: string } }
+type Row = { id: string; rev: number; seq: number; text: string; kind: string; permission?: { status: string }; question?: { status: string }; tool?: { status: string } }
 type Changes = { reset?: true; generation: number; lastRev: number; hasMore?: boolean; rows?: Row[] }
 
-function harness() {
+function harness(hooks: ConstructorParameters<typeof SessionService>[3] = {}) {
   const store = new Store(":memory:")
   const events: Frame[] = []
-  const service = new SessionService(store, createFakeAdapter(), (frame) => events.push(frame))
+  const service = new SessionService(store, createFakeAdapter(), (frame) => events.push(frame), hooks)
   let n = 0
   const call = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
     const frame = await service.invoke(method, params, `c${n++}`)
@@ -288,6 +289,138 @@ describe("session.list sinceVersion", () => {
   })
 })
 
+type Opened = {
+  session: { id: string }
+  messages: Row[]
+  hasMore: boolean
+  eventId?: number
+  generation: number
+  lastRev: number
+  changes?: { rows: Row[]; lastRev: number; hasMore: boolean }
+  reset?: true
+  draft?: { draft: { text: string } | null }
+  queue?: { items: Array<{ text: string }>; paused?: unknown }
+}
+
+function edit(store: Store, sessionId: string, seq: number, text: string): number {
+  const row = store.listMessages(sessionId).find((message) => message.seq === seq)!
+  store.db.query("UPDATE messages SET text = ? WHERE id = ?").run(text, row.id)
+  return store.getMessage(row.id)!.rev ?? 0
+}
+
+describe("session.open", () => {
+  test("window, out-of-window changes and the commit boundary", async () => {
+    const h = harness()
+    const session = h.store.createSession()
+    for (let i = 1; i <= 300; i++) insert(h.store, session.id, `m${i}`, `t${i}`)
+    // The phone's stored cursor is rev 250; since then row seq 10 was edited and five rows appended.
+    expect(edit(h.store, session.id, 10, "edited")).toBe(301)
+    for (let i = 301; i <= 305; i++) insert(h.store, session.id, `m${i}`, `t${i}`)
+    const result = await h.call<Opened>("session.open", { id: session.id, outline: true, limit: 120, generation: 0, sinceRev: 250 })
+    expect(result.messages.length).toBe(120)
+    expect(result.messages.at(-1)?.seq).toBe(305)
+    expect(result.hasMore).toBe(true)
+    expect(result).toMatchObject({ generation: 0, lastRev: 306 })
+    expect(result.changes!.rows.map((r) => r.seq)).toEqual([10])
+    expect(result.changes!.lastRev).toBe(306)
+    expect(result.changes!.hasMore).toBe(false)
+    expect(result.reset).toBeUndefined()
+    expect(result.draft).toBeUndefined()
+    expect(result.queue).toBeUndefined()
+  })
+
+  test("truncated changes stop at the last included rev", async () => {
+    const h = harness()
+    const session = h.store.createSession()
+    for (let i = 1; i <= 300; i++) insert(h.store, session.id, `m${i}`, `t${i}`)
+    // Pinned to the rev after the inserts, so no window row falls inside the page by accident.
+    const sinceRev = 300
+    const revs = [10, 20, 30].map((seq) => edit(h.store, session.id, seq, `edited ${seq}`))
+    expect(revs).toEqual([301, 302, 303])
+    const result = await h.call<Opened>("session.open", { id: session.id, outline: true, limit: 120, generation: 0, sinceRev, changesLimit: 2 })
+    expect(result.changes!.rows.map((r) => r.seq)).toEqual([10, 20])
+    expect(result.changes!.hasMore).toBe(true)
+    expect(result.changes!.lastRev).toBe(302)
+    expect(result.lastRev).toBe(303)
+    // A window row inside the page counts towards the limit but is not sent twice.
+    expect(edit(h.store, session.id, 300, "edited window")).toBe(304)
+    const windowOnly = await h.call<Opened>("session.open", { id: session.id, outline: true, limit: 120, generation: 0, sinceRev: 303, changesLimit: 1 })
+    expect(windowOnly.changes).toEqual({ rows: [], lastRev: 304, hasMore: false })
+    edit(h.store, session.id, 40, "edited 40")
+    const counted = await h.call<Opened>("session.open", { id: session.id, outline: true, limit: 120, generation: 0, sinceRev: 303, changesLimit: 1 })
+    expect(counted.changes).toEqual({ rows: [], lastRev: 304, hasMore: true })
+  })
+
+  test("another generation answers reset", async () => {
+    const h = harness()
+    const session = h.store.createSession()
+    for (let i = 1; i <= 3; i++) insert(h.store, session.id, `m${i}`, `t${i}`)
+    await h.call("session.clear", { id: session.id })
+    insert(h.store, session.id, "n1", "fresh")
+    const result = await h.call<Opened>("session.open", { id: session.id, outline: true, generation: 0, sinceRev: 3 })
+    expect(result.reset).toBe(true)
+    expect(result.changes).toBeUndefined()
+    expect(result.generation).toBe(1)
+    expect(result.messages.map((row) => row.id)).toEqual(["n1"])
+    // Without a stored cursor there is nothing to reset and nothing to catch up.
+    const cold = await h.call<Opened>("session.open", { id: session.id, outline: true })
+    expect(cold.reset).toBeUndefined()
+    expect(cold.changes).toBeUndefined()
+  })
+
+  test("peek neither marks read nor focuses", async () => {
+    const h = harness({ eventCursor: () => 42 })
+    const session = h.store.createSession()
+    for (let i = 1; i <= 3; i++) insert(h.store, session.id, `m${i}`, `t${i}`)
+    const before = h.store.getSession(session.id)!
+    expect(before.last_read_seq).not.toBe(before.last_seq)
+    const peeked = await h.call<Opened>("session.open", { id: session.id, outline: true, peek: true, markRead: true })
+    expect(h.store.getSession(session.id)!.last_read_seq).toBe(before.last_read_seq)
+    expect(peeked.eventId).toBeUndefined()
+    expect(peeked.messages).toHaveLength(3)
+    expect(h.events.some((event) => event.name === "session.upsert")).toBe(false)
+    // An ordinary open reads it, says so to every phone and claims the event cursor.
+    const opened = await h.call<Opened>("session.open", { id: session.id, outline: true })
+    expect(h.store.getSession(session.id)!.last_read_seq).toBe(before.last_seq)
+    expect(opened.eventId).toBe(42)
+    expect(h.events.some((event) => event.name === "session.upsert")).toBe(true)
+  })
+
+  test("draft and queue ride along when asked", async () => {
+    const h = harness()
+    const created = await h.call<{ session: { id: string } }>("session.create", { title: "新会话" })
+    const id = created.session.id
+    const plain = await h.call<Opened>("session.open", { id, outline: true })
+    expect(plain.draft).toBeUndefined()
+    expect(plain.queue).toBeUndefined()
+    const empty = await h.call<Opened>("session.open", { id, outline: true, draft: true, queue: true })
+    expect(empty.draft).toEqual(await h.call("draft.get", { sessionId: id }))
+    expect(empty.draft).toEqual({ draft: null })
+    expect(empty.queue).toEqual({ items: [] })
+    await h.call("draft.set", { sessionId: id, text: "half a thought" })
+    await h.call("message.send", { sessionId: id, text: "first" })
+    await h.call("message.send", { sessionId: id, text: "queued" })
+    const full = await h.call<Opened>("session.open", { id, outline: true, draft: true, queue: true })
+    expect(full.draft?.draft?.text).toBe("half a thought")
+    expect(full.draft).toEqual(await h.call("draft.get", { sessionId: id }))
+    expect(full.queue).toEqual(await h.call("queue.list", { sessionId: id }))
+    expect(full.queue?.items.map((item) => item.text)).toEqual(["queued"])
+    await h.service.shutdown()
+  })
+
+  test("session.get keeps its answer, and bad cursors are refused", async () => {
+    const h = harness()
+    const session = h.store.createSession()
+    for (let i = 1; i <= 3; i++) insert(h.store, session.id, `m${i}`, `t${i}`)
+    const got = await h.call<Record<string, unknown>>("session.get", { id: session.id, outline: true, generation: 0, sinceRev: 1, draft: true })
+    expect(Object.keys(got).sort()).toEqual(["eventId", "generation", "hasMore", "lastRev", "messages", "session", "steerControl"])
+    const bad = await h.service.invoke("session.open", { id: session.id, generation: 0, sinceRev: -1 }, "bad")
+    expect(bad.error?.code).toBe("invalid")
+    const missing = await h.service.invoke("session.open", { id: "nope" }, "missing")
+    expect(missing.error?.code).toBe("not_found")
+  })
+})
+
 describe("sync feature", () => {
   test("offered on a full socket, not on a free relay (`only`) socket", () => {
     const hub = new EventHub(null)
@@ -300,5 +433,121 @@ describe("sync feature", () => {
     hub.helloStarted(full)
     expect(hub.resume(full, { features: ["sync"] }).result.features).toEqual(["sync"])
     hub.close()
+  })
+})
+
+describe("session tail", () => {
+  type Tail = { sessionId: string; generation: number; lastRev: number; rows: Row[]; complete: boolean }
+
+  test("clear stops tails of the old generation", async () => {
+    const hub = new EventHub(null)
+    const sent: Frame[] = []
+    const phone = { send: (raw: string) => void sent.push(JSON.parse(raw) as Frame) }
+    hub.attach(phone, { tails: true })
+    hub.helloStarted(phone)
+    hub.resume(phone, { features: ["tailPush"], lastEventId: hub.lastEventId }).flush()
+    let service: SessionService | undefined
+    const h = harness({
+      tail: (id) => {
+        const frame = service?.tailFrame(id)
+        if (frame) hub.sendTail(id, frame)
+      },
+    })
+    service = h.service
+    const created = await h.call<{ session: { id: string } }>("session.create", { title: "新会话" })
+    const id = created.session.id
+    expect(hub.watch(phone, [id])).toEqual([id])
+    const tails = () => sent.filter((frame) => frame.name === "session.tail").map((frame) => frame.payload as Tail)
+    await h.call("message.send", { sessionId: id, text: "hello" })
+    await waitFor(() => h.idle(id) >= 1)
+    await waitFor(() => tails().length >= 1)
+    const ended = tails().at(-1)!
+    const generation = ended.generation
+    expect(ended.sessionId).toBe(id)
+    expect(ended.rows[0]?.kind).toBe("text")
+    expect(ended.rows.length).toBeGreaterThanOrEqual(2)
+    expect(ended.complete).toBe(true)
+    expect(ended.lastRev).toBe(h.store.getSession(id)?.rev_counter ?? -1)
+    expect(sent.find((frame) => frame.name === "session.tail")?.eventId).toBeUndefined()
+    const beforeClear = tails().length
+    await h.call("session.clear", { id })
+    const after = tails().slice(beforeClear)
+    expect(after.length).toBeGreaterThanOrEqual(1)
+    expect(after.at(-1)).toMatchObject({ generation: generation + 1, rows: [] })
+    expect(after.some((tail) => tail.generation === generation)).toBe(false)
+    // A stray turn end of the old generation would already read the new one.
+    expect(service.tailFrame(id)?.payload).toMatchObject({ generation: generation + 1, rows: [] })
+    hub.close()
+  })
+
+  test("resolving an approval or a question pushes a tail with the settled row", async () => {
+    let service: SessionService | undefined
+    const tails: Array<{ at: number; tail: Tail }> = []
+    let calls = 0
+    const h = harness({
+      tail: (id) => {
+        const frame = service?.tailFrame(id)
+        if (frame) tails.push({ at: calls, tail: frame.payload as Tail })
+      },
+    })
+    service = h.service
+    const created = await h.call<{ session: { id: string } }>("session.create", { title: "新会话" })
+    const id = created.session.id
+    const settledIn = (since: number, kind: "permission" | "question") =>
+      tails.filter((entry) => entry.at === since).map((entry) => entry.tail.rows.find((row) => row.kind === kind))
+
+    await h.call("message.send", { sessionId: id, text: "run ls" })
+    await waitFor(() => h.events.some((event) => event.name === "permission.asked"))
+    const permission = payload(h.events.find((event) => event.name === "permission.asked")!)
+    const pending = tails.at(-1)!.tail.rows.find((row) => row.kind === "permission")!
+    expect(pending.permission?.status).toBe("pending")
+    calls = 1
+    // The tail is pushed inside the respond call, before the turn goes on.
+    await h.service.invoke("permission.respond", { id: permission.id as string, allow: true }, "p1")
+    const [allowed] = settledIn(1, "permission")
+    expect(allowed?.permission?.status).toBe("allowed")
+    expect(allowed!.rev).toBeGreaterThan(pending.rev)
+    await waitFor(() => h.idle(id) >= 1)
+
+    calls = 2
+    await h.call("message.send", { sessionId: id, text: "ask: where" })
+    await waitFor(() => h.events.some((event) => event.name === "question.asked"))
+    const question = payload(h.events.find((event) => event.name === "question.asked")!)
+    const items = (question.question as { questions: Array<{ question: string; options: Array<{ label: string }> }> }).questions
+    const asked = tails.at(-1)!.tail.rows.find((row) => row.kind === "question")!
+    calls = 3
+    await h.service.invoke("question.respond", {
+      id: question.id as string,
+      answers: Object.fromEntries(items.map((item) => [item.question, item.options[0]!.label])),
+    }, "q1")
+    const [answered] = settledIn(3, "question")
+    expect(answered?.question?.status).toBe("answered")
+    expect(answered!.rev).toBeGreaterThan(asked.rev)
+    await waitFor(() => h.idle(id) >= 2)
+  })
+
+  test("a tail is at most 40 rows and 48 KB, oldest dropped first", () => {
+    const h = harness()
+    const session = h.store.createSession()
+    h.store.insertMessage({ id: "p", session_id: session.id, kind: "text", role: "user", text: "go", payload: null, created_at: 1 })
+    for (let i = 1; i <= 50; i++) insert(h.store, session.id, `a${i}`, `t${i}`)
+    const many = h.service.tailFrame(session.id)!.payload as Tail
+    expect(TAIL_ROWS).toBe(40)
+    expect(many.rows.map((row) => row.id)).toEqual(Array.from({ length: 40 }, (_, i) => `a${i + 11}`))
+    expect(many.complete).toBe(false)
+    expect(many.lastRev).toBe(51)
+    for (let i = 1; i <= 24; i++) insert(h.store, session.id, `b${i}`, "x".repeat(3000))
+    const big = h.service.tailFrame(session.id)!.payload as Tail
+    expect(TAIL_BYTES).toBe(48 * 1024)
+    expect(Buffer.byteLength(JSON.stringify(big.rows))).toBeLessThanOrEqual(TAIL_BYTES)
+    expect(big.rows.at(-1)?.id).toBe("b24")
+    expect(big.rows.length).toBeLessThan(24)
+    // From the last prompt on, the tail is complete.
+    h.store.insertMessage({ id: "q", session_id: session.id, kind: "text", role: "user", text: "again", payload: null, created_at: 2 })
+    insert(h.store, session.id, "r", "reply")
+    const fresh = h.service.tailFrame(session.id)!.payload as Tail
+    expect(fresh.rows.map((row) => row.id)).toEqual(["q", "r"])
+    expect(fresh.complete).toBe(true)
+    expect(h.service.tailFrame("missing")).toBeNull()
   })
 })

@@ -8,18 +8,27 @@ import { copyError, phoneCopy } from "./phone-copy"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
+import * as turnChangesMod from "./turn-changes"
 import {
+  archiveTurnSnapshot,
   countToolDiff,
   countTreeEdits,
   diffSnapshots,
+  IncompleteSnapshotDiff,
+  readCapped,
+  skippedChanged,
   editsInTurn,
   parseRaw,
+  removeSnapshotArchives,
+  restoreOwnedPaths,
   restoreWorktree,
   SNAPSHOT_UNTRACKED_LIMIT,
   snapshotPatch,
   snapshotToRestore,
   snapshotTree,
+  type TurnChanges,
 } from "./turn-changes"
+import { scaled } from "./test-support/wait"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -51,10 +60,42 @@ function repo() {
   return dir
 }
 
+test("private turn snapshot survives pruning the source repository without copying unrelated paths", async () => {
+  const workspace = repo()
+  const database = join(tempDir("rudder-archive-"), "state.sqlite")
+  const start = (await snapshotTree(workspace, workspace))!
+  writeFileSync(join(workspace, "a.txt"), "saved turn body\n")
+  writeFileSync(join(workspace, "private.txt"), "unrelated worktree edit\n")
+  const end = (await snapshotTree(workspace, workspace))!
+  const files = (await diffSnapshots(start, end)).filter((entry) => entry.path === "a.txt")
+  const changes: TurnChanges = {
+    turnId: "turn-a", sessionId: "session-a", root: workspace, source: "git", base: start.tree, head: end.tree,
+    startedAt: 1, endedAt: 2, approx: false, files,
+  }
+  const args = ["git", "for-each-ref"]
+  const refs = sh(workspace, ...args)
+  changes.archive = await archiveTurnSnapshot(database, changes, start)
+  expect(changes.archive).toBeDefined()
+  expect(sh(workspace, ...args)).toBe(refs)
+  expect(sh(workspace, "git", "prune", "--expire", "now")).toBe("")
+  const original = Bun.spawnSync(["git", "cat-file", "-e", end.tree], { cwd: workspace, stderr: "pipe" })
+  expect(original.exitCode).not.toBe(0)
+  const result = await snapshotPatch(changes, "a.txt", workspace)
+  expect("patch" in result ? result.patch : undefined).toContain("+saved turn body")
+  expect("snapshot" in result ? result.snapshot : undefined).toBe("saved turn body\n")
+  expect(await restoreOwnedPaths(workspace, [changes], workspace)).toBe("restored")
+  expect(readFileSync(join(workspace, "a.txt"), "utf8")).toBe("one\ntwo\nthree\n")
+  expect(readFileSync(join(workspace, "private.txt"), "utf8")).toBe("unrelated worktree edit\n")
+  const objects = changes.archive!.objects
+  expect(existsSync(objects)).toBe(true)
+  await removeSnapshotArchives(database, changes.sessionId)
+  expect(existsSync(objects)).toBe(false)
+})
+
 async function waitFor(predicate: () => boolean, timeoutMs = 5000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -78,7 +119,7 @@ async function shell(ctx: AdapterContext, write: () => void) {
 
 // The turn's start snapshot runs beside the agent; a real agent's first tool comes a model response later. The fake
 // reply waits for the snapshot instead, so these tests diff trees (turn-start.test.ts covers a late snapshot).
-function harness(reply: AgentAdapter["reply"], workspace: string) {
+function harness(reply: AgentAdapter["reply"], workspace: string, takeSnapshot = snapshotTree) {
   const events: Frame[] = []
   const store = new Store(":memory:")
   let taking: Promise<unknown> = Promise.resolve()
@@ -92,7 +133,7 @@ function harness(reply: AgentAdapter["reply"], workspace: string) {
   const service = new SessionService(store, adapter, (frame) => events.push(frame), {
     workspaceRoot: workspace,
     snapshotTree: (cwd, root) => {
-      const taken = snapshotTree(cwd, root)
+      const taken = takeSnapshot(cwd, root)
       taking = taken
       return taken
     },
@@ -116,6 +157,37 @@ function harness(reply: AgentAdapter["reply"], workspace: string) {
 }
 
 describe("edit count from the two recorded trees", () => {
+  test("an exhausted snapshot deadline returns no tree before repository discovery", async () => {
+    const dir = repo()
+    const deadline = new AbortController()
+    deadline.abort()
+    expect(await snapshotTree(dir, dir, { signal: deadline.signal })).toBeNull()
+  })
+
+  test("a queued snapshot spends its deadline while waiting", async () => {
+    const dir = repo()
+    const release = Promise.withResolvers<null>()
+    let invoked = 0
+    const h = harness(async () => {}, dir, async () => {
+      invoked += 1
+      return release.promise
+    })
+    const owner = h.service as unknown as { queueSnapshot(cwd: string): ReturnType<typeof snapshotTree> }
+    const running = owner.queueSnapshot(dir)
+    try {
+      const waiting = owner.queueSnapshot(dir)
+      const result = await Promise.race([waiting, Bun.sleep(5500).then(() => "deadline did not settle")])
+      expect(result).toBeNull()
+      expect(invoked).toBe(1)
+      release.resolve(null)
+      await running
+      await Bun.sleep(0)
+      expect(invoked).toBe(1)
+    } finally {
+      release.resolve(null)
+    }
+  }, 8000)
+
   test("hunks between the snapshots, plus one for a binary file", async () => {
     const dir = repo()
     const before = await snapshotTree(dir, dir)
@@ -133,7 +205,155 @@ describe("edit count from the two recorded trees", () => {
   })
 })
 
+// 2026-12-05: another session added `.claude/scratch/` to `.gitignore` while a turn ran; the 1,912 untracked files
+// under it left the end snapshot and the turn read 「改了 1,912 个文件」 though none had gone.
+test("untracked files that became ignored during the turn are not deleted", async () => {
+  const dir = repo()
+  mkdirSync(join(dir, "scratch"))
+  writeFileSync(join(dir, "scratch", "shot.mjs"), "one\ntwo\n")
+  writeFileSync(join(dir, "gone.txt"), "bye\n")
+  const before = await snapshotTree(dir, dir)
+  writeFileSync(join(dir, ".gitignore"), "ignored/\nscratch/\n")
+  unlinkSync(join(dir, "gone.txt"))
+  const after = await snapshotTree(dir, dir)
+  if (!before || !after) throw new Error("snapshot")
+  const files = await diffSnapshots(before, after)
+  expect(files.map((file) => `${file.status} ${file.path}`).sort()).toEqual(["D gone.txt", "M .gitignore"])
+})
+
+// v165 2111 / 2091: the Mac shows 「改了 N 个文件」 while a turn runs. A client that asks with `provisional: true` gets
+// the changes since the turn's start snapshot, marked `running`; the record written at the end stays authoritative.
+describe("turn.changes while the turn runs", () => {
+  function held() {
+    let release = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    return { gate, release }
+  }
+
+  test("a provisional read answers the changes so far, an old client still gets the empty list", async () => {
+    const dir = repo()
+    const hold = held()
+    const second = held()
+    let wrote = 0
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => {
+        writeFileSync(join(ctx.cwd, "a.txt"), "one\nTWO\nthree\n")
+        mkdirSync(join(ctx.cwd, "lib"))
+        writeFileSync(join(ctx.cwd, "lib", "d.txt"), "d\n")
+      })
+      wrote = 1
+      await second.gate
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "new.txt"), "fresh\n"))
+      wrote = 2
+      await hold.gate
+      await ctx.emit({ type: "text", id: "r", text: "done" })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => wrote === 1)
+    const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+
+    // Without the opt-in the answer is what rudderd always said before the turn ended.
+    const legacy = await h.call("turn.changes", { sessionId: id, turnId, summaryOnly: true })
+    expect(legacy.files).toEqual([])
+    expect(legacy.root).toBeUndefined()
+    expect(legacy.running).toBeUndefined()
+
+    const early = await h.call("turn.changes", { sessionId: id, turnId, summaryOnly: true, provisional: true })
+    expect(early.running).toBe(true)
+    expect(early.root).toBe(dir)
+    expect((early.files as Record<string, unknown>[]).map((file) => file.path).sort()).toEqual(["a.txt", "lib/d.txt"])
+    expect(early.totals).toEqual({ files: 2, added: 2, removed: 1 })
+
+    second.release()
+    await waitFor(() => wrote === 2)
+    const later = await h.call("turn.changes", { sessionId: id, turnId, summaryOnly: true, provisional: true })
+    expect(later.running).toBe(true)
+    expect((later.files as Record<string, unknown>[]).map((file) => file.path).sort()).toEqual(["a.txt", "lib/d.txt", "new.txt"])
+
+    hold.release()
+    await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
+    await h.service.turnSettled(id)
+    const final = await h.call("turn.changes", { sessionId: id, turnId, provisional: true })
+    expect(final.running).toBeUndefined()
+    expect((final.files as Record<string, unknown>[]).map((file) => file.path).sort()).toEqual(["a.txt", "lib/d.txt", "new.txt"])
+    expect(final.totals).toEqual({ files: 3, added: 3, removed: 1 })
+  })
+
+  test("reads with no tool event between them share one snapshot", async () => {
+    const dir = repo()
+    const hold = held()
+    let started = false
+    let snapshots = 0
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "a.txt"), "changed\n"))
+      started = true
+      await hold.gate
+    }, dir, (cwd, root) => {
+      snapshots++
+      return snapshotTree(cwd, root)
+    })
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => started)
+    const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+    const before = snapshots
+    const reads = await Promise.all([1, 2, 3].map(() => h.call("turn.changes", { sessionId: id, turnId, summaryOnly: true, provisional: true })))
+    const again = await h.call("turn.changes", { sessionId: id, turnId, summaryOnly: true, provisional: true })
+    expect(snapshots - before).toBe(1)
+    for (const read of [...reads, again]) expect((read.files as Record<string, unknown>[]).map((file) => file.path)).toEqual(["a.txt"])
+    hold.release()
+    await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
+    await h.service.turnSettled(id)
+  })
+})
+
 describe("turn.changes over git snapshots", () => {
+  test("rewind waits for an older turn after the newer turn settles", async () => {
+    const first = repo()
+    const second = repo()
+    const held = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    let firstSnapshots = 0
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "a.txt"), "changed\n"))
+    }, realpathSync(tmpdir()), async (cwd, workspace) => {
+      const snapshot = await snapshotTree(cwd, workspace)
+      if (cwd === first && ++firstSnapshots === 2) {
+        entered.resolve()
+        await held.promise
+      }
+      return snapshot
+    })
+    const id = h.store.createSession({ agent: "s", cwd: first }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "first" })
+      await entered.promise
+      h.store.patchSession(id, { cwd: second })
+      await h.call("message.send", { sessionId: id, text: "second" })
+      await waitFor(() => h.store.listMessages(id).filter((row) => row.role === "user").length === 2)
+      const secondTurn = h.store.listLatestTurns().find((row) => row.session_id === id && row.sequence === 2)?.id
+      expect(secondTurn).toBeTruthy()
+      await waitFor(() => !!secondTurn && h.store.getTurnChanges(secondTurn) !== null)
+      const turnIdsFromSeq = h.store.turnIdsFromSeq.bind(h.store)
+      let restoring = false
+      h.store.turnIdsFromSeq = (...args) => {
+        restoring = true
+        return turnIdsFromSeq(...args)
+      }
+      const rewind = h.service.invoke("session.rewind", { id, seq: 1 }, "rewind")
+      try {
+        await Bun.sleep(10)
+        expect(restoring).toBe(false)
+      } finally {
+        held.resolve()
+        await rewind
+      }
+    } finally {
+      held.resolve()
+    }
+  })
+
   test("modified, deleted, new untracked and binary files; patch, current state", async () => {
     const dir = repo()
     const h = harness(async (_text, ctx) => {
@@ -156,7 +376,7 @@ describe("turn.changes over git snapshots", () => {
     const pub = (list.sessions as Record<string, unknown>[]).find((entry) => entry.id === id)!
     const lastTurn = pub.lastTurn as Record<string, unknown>
     expect(lastTurn.phase).toBe("done")
-    expect(lastTurn.changes).toEqual({ files: 4, added: 3, removed: 2 })
+    expect(lastTurn.changes).toEqual({ files: 4, added: 3, removed: 2, names: ["a.txt", "blob.bin", "c.txt"] })
     const turnId = (pub.turn as { id: string }).id
 
     const changes = await h.call("turn.changes", { sessionId: id, turnId })
@@ -331,7 +551,7 @@ describe("turn.changes keeps only this turn's own files", () => {
     const id = h.store.createSession({ agent: "s", cwd: dir }).id
     await h.turn(id)
     expect(await files(h, id)).toEqual(["a.txt"])
-    expect((h.pub(id) as { lastTurn: Record<string, unknown> }).lastTurn.changes).toEqual({ files: 1, added: 1, removed: 1 })
+    expect((h.pub(id) as { lastTurn: Record<string, unknown> }).lastTurn.changes).toEqual({ files: 1, added: 1, removed: 1, names: ["a.txt"] })
     const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
     expect(h.store.getTurnChanges(turnId)?.edits).toBe(1)
   })
@@ -374,7 +594,7 @@ describe("turn.changes keeps only this turn's own files", () => {
 })
 
 describe("rewind restores the folder", () => {
-  test("a removed turn's files go back to its start, and ignored files stay", async () => {
+  test("only the removed turn's files go back to its start", async () => {
     const dir = repo()
     const h = harness(async (_text, ctx) => {
       await shell(ctx, () => {
@@ -394,8 +614,74 @@ describe("rewind restores the folder", () => {
     expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("one\ntwo\nthree\n")
     expect(existsSync(join(dir, "c.txt"))).toBe(true)
     expect(existsSync(join(dir, "new.txt"))).toBe(false)
-    expect(existsSync(join(dir, "later.txt"))).toBe(false)
+    expect(readFileSync(join(dir, "later.txt"), "utf8")).toBe("after\n")
     expect(readFileSync(join(dir, "ignored", "x.txt"), "utf8")).toBe("skip\n")
+  })
+
+  test("rewind preserves unrelated staged files outside a nested session", async () => {
+    const dir = repo()
+    const nested = join(dir, "project")
+    mkdirSync(nested)
+    writeFileSync(join(nested, "owned.txt"), "before\n")
+    sh(dir, "git", "add", "project")
+    sh(dir, "git", "commit", "-qm", "nested")
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "owned.txt"), "agent edit\n"))
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: nested }).id
+    await h.turn(id)
+    writeFileSync(join(dir, "a.txt"), "unrelated staged\n")
+    sh(dir, "git", "add", "a.txt")
+    const result = await h.call("session.rewind", { id, seq: 1 })
+    expect(result.files).toBe("restored")
+    expect(readFileSync(join(nested, "owned.txt"), "utf8")).toBe("before\n")
+    expect(sh(dir, "git", "show", ":a.txt")).toBe("unrelated staged\n")
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("unrelated staged\n")
+  })
+
+  test("rewind keeps a turn's file when an editor changed it later", async () => {
+    const dir = repo()
+    const file = join(dir, "a.txt")
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(file, "agent edit\n"))
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.turn(id)
+    writeFileSync(file, "later edit\n")
+    expect((await h.call("session.rewind", { id, seq: 1 })).files).toBe("kept")
+    expect(readFileSync(file, "utf8")).toBe("later edit\n")
+  })
+
+  test("a partial file restoration keeps the conversation and can retry", async () => {
+    const dir = repo()
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => {
+        writeFileSync(join(dir, "a.txt"), "agent edit\n")
+        writeFileSync(join(dir, "c.txt"), "another edit\n")
+      })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.turn(id)
+    const original = h.store.putFileRestore.bind(h.store)
+    let interrupted = false
+    h.store.putFileRestore = (session, record) => {
+      if (!interrupted && record.applied.length === 1 && record.next !== null) {
+        interrupted = true
+        throw new Error("Injected failure before the second write")
+      }
+      original(session, record)
+    }
+    const first = await h.service.invoke("session.clear", { id }, "clear")
+    expect(first.error?.code).toBe("restore_incomplete")
+    expect(h.store.listMessages(id).length).toBeGreaterThan(0)
+    const progress = h.store.getFileRestore(id)
+    expect(progress).toMatchObject({ applied: ["a.txt"] })
+    expect(first.error?.message).toContain(progress!.id)
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("another edit\n")
+    expect((await h.call("session.clear", { id })).files).toBe("restored")
+    expect(h.store.getFileRestore(id)).toBeNull()
+    expect(h.store.listMessages(id)).toHaveLength(0)
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("gone\n")
   })
 
   test("an earlier turn's files stay when a later turn is the one removed", async () => {
@@ -475,8 +761,8 @@ describe("rewind restores the folder", () => {
     expect(changes.approx).toBe(true)
     // In KiB: well under the file's 2 MB.
     expect(objects() - before).toBeLessThan(64)
-    expect((await h.call("session.rewind", { id, seq: 1 })).files).toBe("restored")
-    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("one\ntwo\nthree\n")
+    expect((await h.call("session.rewind", { id, seq: 1 })).files).toBe("kept")
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("changed\n")
     expect(existsSync(big)).toBe(true)
   })
 
@@ -508,6 +794,23 @@ describe("turn diffs with the workspace path through a symlink", () => {
 })
 
 describe("turn.changes outside git", () => {
+  test("the prompt's turnEnd carries the first three file names with the totals", async () => {
+    const dir = tempDir("rudder-names-")
+    const h = harness(async (_text, ctx) => {
+      const edit = (id: string, name: string) =>
+        ctx.emit({ type: "tool", id, tool: "Edit", title: "Edit", kind: "edit", status: "completed", detail: "",
+          diffs: [{ path: join(ctx.cwd, "src", name), oldText: "a", newText: "b" }] })
+      for (const [index, name] of ["one.ts", "two.ts", "three.ts", "four.ts"].entries()) await edit(`t${index}`, name)
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.turn(id)
+    const pub = h.pub(id) as { turn: { id: string; userMessageId: string } }
+    const prompt = h.store.getMessage(pub.turn.userMessageId)!
+    const turnEnd = (JSON.parse(prompt.payload ?? "{}") as { turnEnd?: { id: string; outcome: { changes?: unknown } } }).turnEnd
+    expect(turnEnd?.id).toBe(pub.turn.id)
+    expect(turnEnd?.outcome.changes).toEqual({ files: 4, added: 4, removed: 4, names: ["one.ts", "two.ts", "three.ts"] })
+  })
+
   test("sums the turn's completed edit tool diffs", async () => {
     const dir = tempDir("rudder-plain-")
     const h = harness(async (_text, ctx) => {
@@ -520,7 +823,7 @@ describe("turn.changes outside git", () => {
     const id = h.store.createSession({ agent: "s", cwd: dir }).id
     await h.turn(id)
     const pub = h.pub(id) as { lastTurn: Record<string, unknown>; turn: { id: string } }
-    expect(pub.lastTurn.changes).toEqual({ files: 2, added: 4, removed: 2 })
+    expect(pub.lastTurn.changes).toEqual({ files: 2, added: 4, removed: 2, names: ["x.ts", "y.ts"] })
     const changes = await h.call("turn.changes", { sessionId: id, turnId: pub.turn.id })
     expect((changes.files as { path: string }[]).map((file) => file.path)).toEqual(["x.ts", "y.ts"])
     const diff = await h.call("turn.diff", { sessionId: id, turnId: pub.turn.id, path: "x.ts" })
@@ -620,6 +923,16 @@ describe("helpers", () => {
     expect(await countToolDiff({ path: "p", oldText: "a\nb", newText: "a\nc\nb" })).toEqual({ added: 1, removed: 0 })
     expect(await countToolDiff({ path: "p", newText: "a\nb" })).toEqual({ added: 2, removed: 0 })
   })
+  test("large replacements count only the ordered shared lines, including repeats", async () => {
+    const before = Array.from({ length: 4096 }, (_, i) => `old-${i}`)
+    const after = Array.from({ length: 4096 }, (_, i) => `new-${i}`)
+    const count = () => countToolDiff({ path: "p", oldText: before.join("\n"), newText: after.join("\n") })
+    expect(await count()).toEqual({ added: 4096, removed: 4096 })
+    before.splice(100, 4, "A", "B", "A", "C")
+    after.splice(200, 4, "B", "A", "C", "A")
+    expect(await count()).toEqual({ added: 4093, removed: 4093 })
+  })
+
   test("a large fallback diff yields while preserving repeated-line counts", async () => {
     const before = Array.from({ length: 2_000 }, (_, n) => n % 2 ? "B" : "A").join("\n")
     const after = Array.from({ length: 2_000 }, (_, n) => n % 2 ? "A" : "B").join("\n")
@@ -632,4 +945,69 @@ describe("helpers", () => {
     expect(count).toEqual({ added: 1, removed: 1 })
   })
 
+})
+
+test("rewind preserves an untracked file that shrank into the snapshot in an unborn repository", async () => {
+  const dir = tempDir("rudder-unborn-")
+  sh(dir, "git", "init", "-q")
+  const path = join(dir, "data.bin")
+  writeFileSync(path, Buffer.alloc(SNAPSHOT_UNTRACKED_LIMIT + 1))
+  const start = await snapshotTree(dir, dir)
+  expect(start).not.toBeNull()
+  writeFileSync(path, "small")
+  const end = await snapshotTree(dir, dir)
+  expect(end).not.toBeNull()
+  expect(skippedChanged(start!, end!)).toBe(true)
+  await expect(diffSnapshots(start!, end!, 8)).rejects.toBeInstanceOf(IncompleteSnapshotDiff)
+  const files = await diffSnapshots(start!, end!)
+  expect(files[0]).toMatchObject({ status: "M", oldBytes: SNAPSHOT_UNTRACKED_LIMIT + 1 })
+  const changes: TurnChanges = { turnId: "t", sessionId: "s", startedAt: 1, endedAt: 2, source: "git", approx: true,
+    root: dir, base: start!.tree, head: end!.tree, files }
+  expect(await restoreOwnedPaths(dir, [changes], dir)).toBe("kept")
+  expect(readFileSync(path, "utf8")).toBe("small")
+})
+
+test("capped output preserves complete UTF-8 characters at the boundary", async () => {
+  for (const [limit, expected] of [[2, ""], [3, "界"], [4, "界A"]] as const) {
+    expect(await readCapped(new Blob(["界ABC"]).stream(), limit, () => {})).toEqual({ text: expected, over: true })
+  }
+})
+
+test("pruneTurnSnapshotArchives enforces age and byte budgets and removes empty session directories", async () => {
+  const dir = tempDir("rudder-prune-snaps-")
+  const dbPath = join(dir, "rudder.sqlite")
+  const snapsRoot = join(dir, "turn-snapshots")
+  const sessA = join(snapsRoot, "aaaa")
+  const sessB = join(snapsRoot, "bbbb")
+  const oldTurn = join(sessA, "turn-old", "objects", "pack")
+  const midTurn = join(sessB, "turn-mid", "objects", "pack")
+  const newTurn = join(sessB, "turn-new", "objects", "pack")
+  mkdirSync(oldTurn, { recursive: true })
+  mkdirSync(midTurn, { recursive: true })
+  mkdirSync(newTurn, { recursive: true })
+
+  writeFileSync(join(oldTurn, "p1.pack"), Buffer.alloc(100))
+  writeFileSync(join(midTurn, "p2.pack"), Buffer.alloc(400))
+  writeFileSync(join(newTurn, "p3.pack"), Buffer.alloc(400))
+
+  const now = Date.now()
+  const expiredAt = (now - 15 * 24 * 60 * 60_000) / 1000
+  const midAt = (now - 2 * 60 * 60_000) / 1000
+  const newAt = (now - 1 * 60 * 60_000) / 1000
+  utimesSync(join(oldTurn, "p1.pack"), expiredAt, expiredAt)
+  utimesSync(join(sessA, "turn-old"), expiredAt, expiredAt)
+  utimesSync(join(midTurn, "p2.pack"), midAt, midAt)
+  utimesSync(join(sessB, "turn-mid"), midAt, midAt)
+  utimesSync(join(newTurn, "p3.pack"), newAt, newAt)
+  utimesSync(join(sessB, "turn-new"), newAt, newAt)
+
+  const prune = (turnChangesMod as {
+    pruneTurnSnapshotArchives?: (db: string, opts?: { maxBytes?: number; maxAgeMs?: number; now?: number }) => Promise<void>
+  }).pruneTurnSnapshotArchives
+  expect(prune).toBeFunction()
+  await prune!(dbPath, { maxBytes: 500, maxAgeMs: 14 * 24 * 60 * 60_000, now })
+
+  expect(existsSync(sessA)).toBe(false)
+  expect(existsSync(join(sessB, "turn-mid"))).toBe(false)
+  expect(existsSync(join(sessB, "turn-new"))).toBe(true)
 })

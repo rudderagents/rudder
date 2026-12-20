@@ -1,20 +1,38 @@
+import { createHash } from "node:crypto"
 import { readCodexDiagnostics } from "./diagnostics"
 import { openExternalUrl } from "../platform/open-url"
 import { urlElicitation } from "./url-elicitation"
-import { existsSync, readFileSync, statSync } from "node:fs"
+import { statSync } from "node:fs"
+import { access, readFile, realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
-import { basename, join } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { ATTACHMENT_LIMIT_BYTES, readPlainFile, safeName } from "../attachments"
 import { withCarryOver } from "../carry-over"
 import { codexCommands } from "../commands"
 import { bytesFromImageResult, sniffImage } from "../image-bytes"
 import { AgentError, type AgentErrorInfo, loginCommand } from "./agent-error"
-import { type PhoneCopy, phoneCopy } from "../phone-copy"
+import { copyError, type PhoneCopy, phoneCopy } from "../phone-copy"
+import { CodexChildren } from "./codex-children"
 import { codexTurnInput } from "./images"
 import { distinctTexts, elicitForm, formQuestions } from "./elicitation"
 import { arr, errorMessage, isObject, obj, str } from "./json"
-import { NO_REPLY, RpcError, spawnRpc, type Rpc, type RpcId } from "./jsonrpc"
-import { HandoffUnsupported, unavailable, unlessAborted } from "./types"
+import { NO_REPLY, RpcError, spawnRpc, type Rpc, type RpcId, type RpcRequestOptions, RpcTimeoutError } from "./jsonrpc"
+import {
+  canStartReplacement,
+  evaluateProcessReuse,
+  mustKeepServing,
+  reclaimableProcess,
+  freshHostMemoryPressure,
+  type HostMemoryPressure,
+  lastTurnProgress,
+  type ProcessLifecycleLog,
+  REPLACEMENT_CAPACITY_TIMEOUT_MESSAGE,
+  resolveRuntimePolicy,
+  shouldRetryControlTimeout,
+  trackTurnProgress,
+  waitForProcessRelease,
+} from "./process-supervisor"
+import { BackgroundListSkipped, HandoffUnsupported, unavailable, unlessAborted } from "./types"
 import type {
   AdapterContext,
   AgentAdapter,
@@ -25,21 +43,25 @@ import type {
   AgentSpec,
   ContinuationOffer,
   ExternalSession,
+  ExternalSessionSettings,
   HistoryEntry,
+  ManagedProcessStats,
   PermissionOption,
   PermissionRequest,
+  ProcessRecycleReason,
+  ProcessRuntimePolicy,
   QuestionItem,
+  QuotaReadOptions,
   RudderPermissionMode,
   ToolDiff,
   QuotaWindow,
   ToolStatus,
   TurnUsage,
 } from "./types"
+import { binaryFingerprint } from "./version"
 import { callMatch } from "../v32"
 import type { TurnExecutionIdentity } from "../turn-termination"
-
-// A subagent's words in a continuation prompt: enough to act on, not a whole transcript (T3 Code keeps 1,000).
-const CHILD_WAKE_CHARS = 1_000
+import { existsWithin } from "../workspace"
 
 // `codex app-server` JSON-RPC adapter. Mapping: the agent protocol notes.
 export type CodexAdapterOptions = {
@@ -50,16 +72,30 @@ export type CodexAdapterOptions = {
   interruptGraceMs?: number
   // A thread with no turn this long is unsubscribed (CODEX_THREAD_IDLE_MS).
   threadIdleMs?: number
+  // Base and unsubscribe-grace deadlines (plus poll cadence) when waiting for a retiring Codex writer lock.
+  writerReleaseTimeoutMs?: number
+  unsubscribeGraceTimeoutMs?: number
+  writerReleasePollMs?: number
   // Read at app-server launch (`$CODEX_HOME/auth.json`). A newer file means this process still holds the
   // previous ChatGPT refresh token, which OpenAI has already revoked.
   credentialFile?: string
   // Session handoff: pids holding each thread's writer lock (`$CODEX_HOME/thread-writer-locks/<id>.lock`). Every
   // process that loads a thread holds its lock open; one that is not this adapter's app-server has it loaded
   // elsewhere. Default: `lsof` on the lock files that exist.
-  lockHolders?: (threadIds: string[]) => Promise<Map<string, number[]>>
+  lockHolders?: (threadIds: string[], codexHome?: string) => Promise<Map<string, number[]>>
   // Model id → catalog context window. The turn's `modelContextWindow` is that window times
   // `effective_context_window_percent` (95 → 272000 reports 258400). Absent: keep the reported number.
   catalogWindow?: (model: string) => number | undefined
+  requestTimeoutMs?: number
+  listTimeoutMs?: number
+  /** `account/rateLimits/read`; tests shorten it. */
+  rateLimitsTimeoutMs?: number
+  // config/read for effective settings (tests shorten it).
+  effectiveReadTimeoutMs?: number
+  watchedBinaryFiles?: () => readonly string[]
+  diskVersion?: () => string | undefined
+  runtimePolicy?: Partial<ProcessRuntimePolicy>
+  lifecycleLog?: ProcessLifecycleLog
 }
 
 type CommandAction = { type: string; command: string }
@@ -84,6 +120,10 @@ type ThreadItem = {
   prompt?: string | null
   // Per receiver thread: its state and, once it has spoken, its last message.
   agentsStates?: Record<string, { status?: string; message?: string | null } | undefined>
+  // subAgentActivity (Codex 0.174.0+): lifecycle items for a spawned subagent thread.
+  kind?: "started" | "interacted" | "interrupted" | "completed"
+  agentThreadId?: string
+  agentPath?: string
   server?: string
   tool?: string
   arguments?: unknown
@@ -177,7 +217,10 @@ const OPT_OUT_NOTIFICATIONS = [
 ]
 // perf-1112 round two (R6): a loaded thread stays in app-server memory (history, MCP state) for as long as rudderd
 // runs. One idle this long is unsubscribed (app-server 0.165 `thread/unsubscribe`), and the next turn resumes it.
-export const CODEX_THREAD_IDLE_MS = 15 * 60_000
+export const CODEX_THREAD_IDLE_MS = 60 * 60_000
+export const CODEX_WRITER_RELEASE_TIMEOUT_MS = 60_000
+export const CODEX_UNSUBSCRIBE_GRACE_TIMEOUT_MS = 75_000
+export const CODEX_WRITER_RELEASE_MAX_TIMEOUT_MS = 90_000
 const APPROVAL_REQUESTS = new Set(["item/commandExecution/requestApproval", "item/fileChange/requestApproval"])
 
 // Shapes as echoed back by thread/start for the matching SandboxMode (research fixtures).
@@ -252,7 +295,7 @@ function approvalRequest(method: string, params: Params, tool?: ToolEvent): Perm
         detail: tool?.detail ?? "",
         kind: "edit",
         options: CODEX_EDIT_PERMISSION_OPTIONS,
-        ...(tool?.diffs?.length ? { diffs: tool.diffs } : {}),
+        ...(tool?.diffs?.length ? { diffs: tool.diffs, paths: tool.diffs.map((diff) => diff.path) } : {}),
       }
     : {
         tool: "Shell",
@@ -262,6 +305,7 @@ function approvalRequest(method: string, params: Params, tool?: ToolEvent): Perm
         options: codexPermissionOptions(params.availableDecisions),
         // The same command elsewhere is another call: an always-allow rule covers this directory only.
         match: callMatch("Shell", { command: params.command ?? null, cwd: params.cwd ?? null }),
+        ...(params.command ? { command: params.command } : {}),
       }
 }
 
@@ -293,13 +337,21 @@ function lastStderrLine(tail: string) {
 // One `codex app-server` process (JSON-RPC 2.0 lines) plus the per-process thread state.
 export class CodexConnection {
   configRoot?: string
+  runningVersion?: string
   // Threads loaded in this process; anything else needs thread/resume.
   readonly loaded = new Set<string>()
   // Latest thread total per thread, to drop re-reported token usage.
   readonly totals = new Map<string, number>()
   private readonly rpc: Rpc
 
-  constructor(command: string[], handlers: ConnectionHandlers) {
+  constructor(
+    command: string[],
+    handlers: ConnectionHandlers,
+    options?: {
+      requestTimeoutMs?: number
+      onTimeout?: (conn: CodexConnection, error: RpcTimeoutError) => void
+    },
+  ) {
     try {
       this.rpc = spawnRpc(
         command,
@@ -309,7 +361,12 @@ export class CodexConnection {
           onRequest: (method, params, id) => handlers.request(this, method, (params ?? {}) as Params, id),
           onClose: (error) => handlers.exit(this, error.message),
         },
-        { name: "codex app-server", defaultTimeoutMs: REQUEST_TIMEOUT_MS, formatStderr: lastStderrLine },
+        {
+          name: "codex app-server",
+          defaultTimeoutMs: options?.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+          formatStderr: lastStderrLine,
+          onTimeout: options?.onTimeout ? (error) => options.onTimeout!(this, error) : undefined,
+        },
       )
     } catch (error) {
       throw new Error(`cannot start ${command.join(" ")}: ${errorMessage(error)}`)
@@ -325,13 +382,15 @@ export class CodexConnection {
       },
       INITIALIZE_TIMEOUT_MS,
     )
-    this.configRoot = str(obj(response).codexHome) || undefined
+    const init = obj(response)
+    this.configRoot = str(init.codexHome) || undefined
+    this.runningVersion = str(init.version) || str(obj(init.serverInfo).version) || undefined
     this.rpc.notify("initialized")
     return this
   }
 
-  request<T>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
-    return this.rpc.request<T>(method, params, timeoutMs)
+  request<T>(method: string, params: unknown, timeoutOrOptions?: number | RpcRequestOptions): Promise<T> {
+    return this.rpc.request<T>(method, params, timeoutOrOptions)
   }
 
   get pid(): number {
@@ -352,6 +411,10 @@ function unsupported(method: string) {
   return new RpcError(method, -32601, `Rudder does not handle ${method}`)
 }
 
+// config/read answers from disk; a slower one is a stuck app-server, and models.list goes on without it.
+const EFFECTIVE_READ_TIMEOUT_MS = 5_000
+const FOLLOW_CACHE_MS = 60_000
+
 function threadSettings(ctx: AdapterContext) {
   const policy = codexPermission(ctx.permissionMode)
   return {
@@ -371,7 +434,6 @@ function turnSettings(ctx: AdapterContext) {
     ...(ctx.effort ? { effort: ctx.effort } : {}),
     // Overrides persist, so a later turn must resend the chosen tier. "default" is standard speed.
     ...(ctx.speed ? { serviceTier: ctx.speed } : {}),
-    summary: "detailed",
   }
 }
 
@@ -465,6 +527,11 @@ async function readSavedImage(saved: string, roots: string[]): Promise<LoadedIma
   return { name: safeName(basename(saved)), ...sniffed, bytes: data }
 }
 
+function subAgentTitle(item: Pick<ThreadItem, "agentPath">): string {
+  const path = (item.agentPath ?? "").replace(/^\/root\//, "").replace(/^\/+/, "").trim()
+  return path || "Subagent"
+}
+
 function toolEvent(threadId: string, item: ThreadItem, done: boolean): ToolEvent | undefined {
   const base = { type: "tool" as const, id: eventId(threadId, item.id), status: toolStatus(item.status, done) }
   switch (item.type) {
@@ -524,6 +591,17 @@ function toolEvent(threadId: string, item: ThreadItem, done: boolean): ToolEvent
         ...(output ? { output } : {}),
       }
     }
+    case "subAgentActivity": {
+      if (item.kind !== "started") return undefined
+      return {
+        ...base,
+        status: done ? "completed" : "running",
+        tool: "Agent",
+        title: subAgentTitle(item),
+        kind: "other",
+        detail: item.agentPath ?? "",
+      }
+    }
     case "webSearch":
       return { ...base, tool: "WebSearch", title: "Search the web", kind: "search", detail: item.query ?? "" }
     case "imageView":
@@ -531,6 +609,33 @@ function toolEvent(threadId: string, item: ThreadItem, done: boolean): ToolEvent
     default:
       return undefined
   }
+}
+
+function codexReplyQuestions(item: ThreadItem): QuestionItem[] | undefined {
+  if (item.delivery !== "async" || !Array.isArray(item.questions)) return undefined
+  if (item.questions.length < 1 || item.questions.length > 6) return undefined
+  const out: QuestionItem[] = []
+  for (const question of item.questions) {
+    const title = typeof question?.title === "string" ? question.title.trim() : ""
+    const options = question?.options
+    if (!Array.isArray(options) || options.length < 2 || options.length > 6 || !options.every((option) => typeof option === "string" && option.trim())) {
+      return undefined
+    }
+    const prompt = title || (item.questions.length === 1 ? item.text || "" : "")
+    if (!prompt && item.questions.length > 1) return undefined
+    out.push({ question: prompt, options: options.map((label) => ({ label })), multiSelect: false, allowsOther: true })
+  }
+  return out
+}
+
+function codexReplyFields(item: ThreadItem): { replyChoices?: string[]; replyQuestion?: QuestionItem; replyQuestions?: QuestionItem[] } {
+  const replyQuestions = codexReplyQuestions(item)
+  if (!replyQuestions) return {}
+  if (replyQuestions.length === 1) {
+    const replyQuestion = replyQuestions[0]!
+    return { replyQuestions, replyQuestion, replyChoices: replyQuestion.options.map((option) => option.label) }
+  }
+  return { replyQuestions }
 }
 
 /**
@@ -554,7 +659,7 @@ export function codexHistoryEntries(threadId: string, item: ThreadItem): History
     }
     case "agentMessage":
       if (!item.text) return []
-      return [{ type: "text", id, text: item.text, ...(item.phase ? { phase: item.phase === "final_answer" ? "final" : item.phase } : {}), ...stamp }]
+      return [{ type: "text", id, text: item.text, replyGroupId: id, ...codexReplyFields(item), ...(item.phase ? { phase: item.phase === "final_answer" ? "final" : item.phase } : {}), ...stamp }]
     case "reasoning": {
       const summary = (item.summary ?? []).filter(Boolean)
       const text = (summary.length ? summary : (item.content ?? []).filter(Boolean)).join("\n\n")
@@ -570,27 +675,86 @@ export function codexHistoryEntries(threadId: string, item: ThreadItem): History
   }
 }
 
-/** Pids holding each thread's writer lock, from `lsof -F pn` on the lock files that exist. */
-async function lsofLockHolders(threadIds: string[]): Promise<Map<string, number[]>> {
-  const dir = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "thread-writer-locks")
-  const files = threadIds.map((id) => join(dir, `${id}.lock`)).filter((path) => existsSync(path))
+const LSOF_TIMEOUT_MS = 4_000
+const LSOF_SIGKILL_MS = 500
+
+type LockHoldersOptions = { pids?: readonly number[]; signal?: AbortSignal; timeoutMs?: number }
+
+/** Pids holding each thread's writer lock, from `lsof -n -P -F pn` on the lock files that exist. */
+async function lsofLockHolders(threadIds: string[], codexHome?: string, opts?: LockHoldersOptions): Promise<Map<string, number[]>> {
   const holders = new Map<string, number[]>()
-  if (files.length === 0 || !Bun.which("lsof")) return holders
-  const proc = Bun.spawn(["lsof", "-F", "pn", ...files], { stdout: "pipe", stderr: "ignore" })
-  // lsof exits 1 when some file is open by nobody; its output still lists the others.
-  const text = await new Response(proc.stdout).text()
-  await proc.exited
-  let pid = 0
-  for (const line of text.split("\n")) {
-    if (line.startsWith("p")) pid = Number(line.slice(1))
-    else if (line.startsWith("n") && pid > 0) {
-      const name = basename(line.slice(1))
-      if (!name.endsWith(".lock")) continue
-      const threadId = name.slice(0, -".lock".length)
-      holders.set(threadId, [...(holders.get(threadId) ?? []), pid])
-    }
+  if (opts?.pids && opts.pids.length === 0) return holders
+  const dir = join(codexHome || process.env.CODEX_HOME || join(homedir(), ".codex"), "thread-writer-locks")
+  const existing = await Promise.all(
+    threadIds.map(async (id) => {
+      const path = join(dir, `${id}.lock`)
+      try {
+        await access(path)
+        return path
+      } catch {
+        return null
+      }
+    }),
+  )
+  const files = existing.filter((path): path is string => path !== null)
+  if (files.length === 0) return holders
+  opts?.signal?.throwIfAborted()
+  if (process.platform === "win32") return holders
+  if (!Bun.which("lsof")) throw new Error("lsof is required to verify who holds the Codex thread")
+  const args = ["lsof", "-n", "-P"]
+  if (opts?.pids && opts.pids.length > 0) args.push("-a", "-p", opts.pids.join(","))
+  args.push("-F", "pn", "--", ...files)
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" })
+  let timedOut = false
+  let aborted = false
+  let killTimer: ReturnType<typeof setTimeout> | undefined
+  const stopProc = () => {
+    try {
+      proc.kill("SIGTERM")
+    } catch {}
+    killTimer ??= setTimeout(() => {
+      try {
+        proc.kill("SIGKILL")
+      } catch {}
+    }, LSOF_SIGKILL_MS)
+    killTimer.unref?.()
   }
-  return holders
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true
+    stopProc()
+  }, opts?.timeoutMs ?? LSOF_TIMEOUT_MS)
+  timeoutTimer.unref?.()
+  const onAbort = () => {
+    aborted = true
+    stopProc()
+  }
+  opts?.signal?.addEventListener("abort", onAbort, { once: true })
+  try {
+    // lsof exits 1 when some file is open by nobody; its output still lists the others.
+    const [text, diagnostics, status] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    if (aborted) throw opts?.signal?.reason ?? new Error("Aborted")
+    if (timedOut) throw new Error("lsof timed out verifying the Codex writer locks")
+    if (status > 1 || diagnostics.trim()) throw new Error("lsof could not verify the Codex writer locks")
+    let pid = 0
+    for (const line of text.split("\n")) {
+      if (line.startsWith("p")) pid = Number(line.slice(1))
+      else if (line.startsWith("n") && pid > 0) {
+        const name = basename(line.slice(1))
+        if (!name.endsWith(".lock")) continue
+        const threadId = name.slice(0, -".lock".length)
+        holders.set(threadId, [...(holders.get(threadId) ?? []), pid])
+      }
+    }
+    return holders
+  } finally {
+    clearTimeout(timeoutTimer)
+    clearTimeout(killTimer)
+    opts?.signal?.removeEventListener("abort", onAbort)
+  }
 }
 
 // handoff.list: thread/list pages of this size, at most this many; history reads page thread/items/list the same way.
@@ -606,6 +770,67 @@ type ListedThread = {
   cwd?: string
   updatedAt?: number
   originator?: string | null
+  path?: string | null
+  model?: string | null
+  reasoningEffort?: string | null
+}
+
+function savedCodexPermission(context: Record<string, unknown>): RudderPermissionMode | undefined {
+  if (context.approvals_reviewer !== undefined && context.approvals_reviewer !== "user") return undefined
+  const sandbox = obj(context.sandbox_policy)
+  const kind = str(sandbox.type)
+  for (const [mode, preset] of Object.entries(CODEX_PERMISSIONS)) {
+    if (context.approval_policy !== preset.approvalPolicy || kind !== preset.sandbox) continue
+    const expected = Object.entries(preset.sandboxPolicy).filter(([key]) => key !== "type")
+    const fields = Object.entries(sandbox).filter(([key]) => key !== "type")
+    if (fields.length === expected.length && expected.every(([key, value]) => {
+      const saved = sandbox[key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`)]
+      return Array.isArray(value) ? Array.isArray(saved) && saved.length === 0 : saved === value
+    })) return mode
+  }
+  return undefined
+}
+
+const CODEX_SETTINGS_TAIL_BYTES = 4 * 1024 * 1024
+
+async function savedCodexSettings(thread: ListedThread, configRoot: string): Promise<ExternalSessionSettings> {
+  const fallback: ExternalSessionSettings = {
+    model: str(thread.model) || undefined,
+    effort: str(thread.reasoningEffort) || undefined,
+  }
+  if (typeof thread.path !== "string" || !isAbsolute(thread.path) || !basename(thread.path).endsWith(`-${thread.id}.jsonl`)) return fallback
+  try {
+    const [path, root] = await Promise.all([realpath(thread.path), realpath(configRoot)])
+    const local = relative(root, path)
+    if (!basename(path).endsWith(`-${thread.id}.jsonl`) || !["sessions", "archived_sessions"].some((dir) => local.startsWith(dir + sep))) return fallback
+    const file = await stat(path)
+    if (!file.isFile()) return fallback
+    const start = Math.max(0, file.size - CODEX_SETTINGS_TAIL_BYTES)
+    const tail = await Bun.file(path).slice(start, file.size).text()
+    const lines = tail.split("\n")
+    // The slice can start in the middle of a record and the file can end in a partial write.
+    for (let index = lines.length - 2; index >= (start > 0 ? 1 : 0); index -= 1) {
+      const line = lines[index]!
+      if (!line.includes('"turn_context"')) continue
+      let record: Record<string, unknown>
+      try {
+        record = obj(JSON.parse(line))
+      } catch {
+        continue
+      }
+      if (record.type !== "turn_context") continue
+      const context = obj(record.payload)
+      return {
+        model: str(context.model) || fallback.model,
+        effort: str(context.effort) || fallback.effort,
+        speed: str(context.service_tier) || undefined,
+        permissionMode: savedCodexPermission(context),
+      }
+    }
+  } catch (error) {
+    console.warn(`rudderd: could not read saved Codex settings for ${thread.id}: ${errorMessage(error)}`)
+  }
+  return fallback
 }
 
 // startedAt: when item/started opened this reasoning item (summaries arrive well after the model began thinking).
@@ -633,8 +858,13 @@ class CodexTurn {
   private readonly texts = new Map<string, string>()
   // Subagent thread -> the spawnAgent item that started it, and that thread's latest message.
   private readonly spawnItems = new Map<string, ThreadItem>()
+  private readonly subAgentSpawns = new Set<string>()
   private readonly childTexts = new Map<string, string>()
-  private readonly childDone = new Set<string>()
+  private readonly childDone = new Map<string, ToolStatus>()
+  private readonly childTurns = new Map<string, string>()
+  private readonly unmatchedChildStarts = new Set<string>()
+  private readonly childInteractions = new Set<string>()
+  private readonly retiredChildTurns = new Map<string, string>()
   private nativeTerminal?: Turn
   private finalSnapshotKnown = false
   private readonly finalIds = new Set<string>()
@@ -655,6 +885,8 @@ class CodexTurn {
   // anything here. The turn settles on its turn/completed only once the thread is not active.
   private threadActive = false
   private statusKnown = false
+  private statusRevision = 0
+  private completionCheck?: Timer
   // This turn's turn/completed with its final items in, waiting for the thread to leave `active`.
   private completed?: Turn
   // turn/interrupt went unanswered past the grace: a thread that is not active ends the turn as interrupted.
@@ -700,14 +932,37 @@ class CodexTurn {
         settings: { model, reasoning_effort: this.ctx.effort || this.nativeEffort || null, developer_instructions: null },
       } : undefined
       const params = { threadId: this.threadId, input: codexTurnInput(text, this.ctx.images ?? []), ...turnSettings(this.ctx), ...(collaborationMode ? { collaborationMode } : {}) }
-      let started: { turn: Turn }
+      let started: { turn: Turn } | undefined
+      const startAndFollowAbort = async (): Promise<{ turn: Turn } | undefined> => {
+        if (this.ctx.signal.aborted) return undefined
+        this.ctx.assertLaunchCurrent?.()
+        const req = this.conn.request<{ turn: Turn }>("turn/start", params)
+        const reply = await unlessAborted(req, this.ctx.signal)
+        if (!reply || this.ctx.signal.aborted) {
+          void req
+            .then((late) => this.conn.request("turn/interrupt", { threadId: this.threadId, turnId: late.turn.id }, 10_000))
+            .catch(() => {})
+          return undefined
+        }
+        return reply
+      }
       try {
-        started = await this.conn.request<{ turn: Turn }>("turn/start", params)
+        started = await startAndFollowAbort()
       } catch (error) {
         // The process may have unloaded the thread; resume once and retry.
         if (!(error instanceof RpcError && /thread not found/i.test(error.message))) throw error
-        await reopen()
-        started = await this.conn.request<{ turn: Turn }>("turn/start", params)
+        const reopened = await unlessAborted(reopen().then(() => ({ ok: true })), this.ctx.signal)
+        if (!reopened || this.ctx.signal.aborted) {
+          started = undefined
+        } else {
+          started = await startAndFollowAbort()
+        }
+      }
+      if (!started || this.ctx.signal.aborted) {
+        if (!started && !this.ctx.signal.aborted) throw new Error("Codex turn/start returned no turn")
+        this.ctx.emit({ type: "text", id: eventId(this.threadId, "cancelled"), text: "Cancelled.", notice: true })
+        this.ctx.emit({ type: "replyDisposition", value: "absent", nativeMessageIds: [] })
+        return "interrupted" as const
       }
       this.begin(started.turn.id)
       const interrupt = () => this.interrupt()
@@ -724,7 +979,8 @@ class CodexTurn {
       this.finished = true
       this.markStarted(undefined)
       clearTimeout(this.interruptTimer)
-      this.closeOpen()
+      clearTimeout(this.completionCheck)
+      this.closeOpen(this.concluded?.status === "completed")
     }
     if (this.usage) this.ctx.emit({ type: "usage", usage: { ...this.usage } })
     if (turn.status === "interrupted" && this.texts.size === 0) {
@@ -813,6 +1069,7 @@ class CodexTurn {
     if (method === "thread/status/changed") {
       const type = params.status?.type
       if (typeof type !== "string") return
+      this.statusRevision += 1
       this.threadActive = type === "active"
       this.statusKnown = true
       return this.check()
@@ -867,7 +1124,8 @@ class CodexTurn {
     // A request can share a stdout chunk with the turn/start response; let begin() replay buffered items first.
     await this.started
     // A subagent runs on after its parent's turn: its request is still the phone's to answer.
-    if (this.finished) return fromSubagent ? this.orphan(method, params, requestId) : { decision: "cancel" }
+    if (fromSubagent && this.ended) return this.orphan(method, params, requestId)
+    if (this.finished) return { decision: "cancel" }
     const key = String(requestId)
     const withdraw = new AbortController()
     this.withdraws.set(key, withdraw)
@@ -910,6 +1168,7 @@ class CodexTurn {
         .filter(isObject)
         .map((option) => ({ label: str(option.label), ...(str(option.description) ? { description: str(option.description) } : {}) }))
       shown.set(str(question.id), {
+        nativeId: str(question.id),
         question: str(question.question),
         ...(str(question.header) ? { header: str(question.header) } : {}),
         options,
@@ -1035,7 +1294,29 @@ class CodexTurn {
   private complete(terminal: Turn) {
     if (this.nativeTerminal !== terminal) return
     this.completed = terminal
+    // The app-server can deliver the terminal turn but miss the aggregate idle notification. Give the stream a chance
+    // to report idle or start a follow-up, then check the thread's current status directly.
+    if (this.threadActive) {
+      this.completionCheck = setTimeout(() => void this.reconcileCompletedThread(terminal), 1_000)
+    }
     this.check()
+  }
+
+  private async reconcileCompletedThread(terminal: Turn) {
+    if (this.completed !== terminal || this.concluded) return
+    const revision = this.statusRevision
+    try {
+      const read = await this.conn.request<{ thread?: { status?: { type?: unknown } } }>("thread/read", { threadId: this.threadId }, 10_000)
+      if (this.completed === terminal && !this.concluded && this.statusRevision === revision && read?.thread?.status?.type === "idle") {
+        this.threadActive = false
+        this.check()
+      }
+    } catch (error) {
+      console.warn(`rudderd: codex could not reconcile completed turn ${terminal.id}: ${errorMessage(error)}`)
+    }
+    if (this.completed === terminal && !this.concluded && this.threadActive) {
+      this.completionCheck = setTimeout(() => void this.reconcileCompletedThread(terminal), 5_000)
+    }
   }
 
   // The shared contract: this turn's turn/completed and a thread that is not active. With no status ever seen,
@@ -1045,6 +1326,7 @@ class CodexTurn {
     const turn = this.completed ?? (this.interruptPending && this.statusKnown && this.turnId ? { id: this.turnId, status: "interrupted" } : undefined)
     if (!turn) return
     this.concluded = turn
+    clearTimeout(this.completionCheck)
     this.settle(turn)
   }
 
@@ -1056,6 +1338,7 @@ class CodexTurn {
     this.turnId = turn.id
     this.nativeTerminal = undefined
     this.completed = undefined
+    clearTimeout(this.completionCheck)
     this.ctx.emit({ type: "nativeTurn", nativeId: this.threadId, turnId: turn.id })
     this.ctx.emit({ type: "lifecycle", phase: "working", pendingFinalization: false })
   }
@@ -1063,7 +1346,7 @@ class CodexTurn {
   private item(item: ThreadItem | undefined, done: boolean) {
     if (!item?.id) return
     if (done) {
-      const signature = JSON.stringify(item)
+      const signature = createHash("sha256").update(JSON.stringify(item)).digest("base64")
       if (this.completedItems.get(item.id) === signature) return
       this.completedItems.set(item.id, signature)
     }
@@ -1079,14 +1362,10 @@ class CodexTurn {
       return
     }
     if (item.type === "agentMessage") {
-      if (item.phase) this.messagePhases.set(item.id, item.phase)
-      const options = item.delivery === "async" && item.questions?.length === 1 ? item.questions[0]?.options : null
-      const replyChoices =
-        Array.isArray(options) && options.length >= 2 && options.length <= 6 && options.every((option) => typeof option === "string" && option.trim())
-          ? options
-          : undefined
       if (item.phase === "final_answer" && item.text) this.finalIds.add(item.id)
-      if (item.text) this.setText(item.id, item.text, replyChoices, item.phase === "final_answer" ? "final" : item.phase)
+      if (item.text) this.setText(item.id, item.text, codexReplyFields(item), item.phase === "final_answer" ? "final" : item.phase)
+      // The reply is whole: what comes next (a tool call, more thought) is not the model writing.
+      if (done) this.ctx.emit({ type: "progress" })
       return
     }
     if (item.type === "reasoning") {
@@ -1106,6 +1385,80 @@ class CodexTurn {
       this.imageChain = this.imageChain.then(() => this.publishImage(current))
       return
     }
+    if (item.type === "subAgentActivity") {
+      const child = item.agentThreadId
+      if (item.kind === "started") {
+        if (child) this.spawnItems.set(child, item)
+        this.subAgentSpawns.add(item.id)
+        const output = (child ? this.childTexts.get(child) : undefined) || this.tools.get(item.id)?.output
+        const status = child && this.childDone.get(child)
+        this.emitTool(item.id, {
+          type: "tool",
+          id: eventId(this.threadId, item.id),
+          status: status || "running",
+          tool: "Agent",
+          title: subAgentTitle(item),
+          kind: "other",
+          detail: item.agentPath ?? "",
+          ...(output ? { output } : {}),
+        })
+        return
+      }
+      if (item.kind === "interacted") {
+        if (!child || this.childInteractions.has(item.id)) return
+        this.childInteractions.add(item.id)
+        if (this.unmatchedChildStarts.delete(child)) return
+        const existingSpawn = this.spawnItems.get(child)
+        if (existingSpawn) {
+          if (this.childDone.has(child)) {
+            const retired = this.childTurns.get(child)
+            if (retired) this.retiredChildTurns.set(child, retired)
+            this.childDone.delete(child)
+            this.childTexts.delete(child)
+          }
+          const card = this.tools.get(existingSpawn.id)
+          if (card && card.status !== "running") {
+            this.emitTool(existingSpawn.id, { ...card, status: "running" })
+          }
+          return
+        }
+        this.spawnItems.set(child, item)
+        this.subAgentSpawns.add(item.id)
+        this.emitTool(item.id, {
+          type: "tool",
+          id: eventId(this.threadId, item.id),
+          status: "running",
+          tool: "Agent",
+          title: subAgentTitle(item),
+          kind: "other",
+          detail: item.agentPath ?? "",
+        })
+        return
+      }
+      if (item.kind === "completed" || item.kind === "interrupted") {
+        if (!child) return
+        const previous = this.childDone.get(child)
+        const nextStatus = item.kind === "interrupted" ? "cancelled" : previous ?? "completed"
+        this.childDone.set(child, nextStatus)
+        const spawn = this.spawnItems.get(child)
+        if (!spawn) return
+        const existing = this.tools.get(spawn.id)
+        const nextOutput = this.childTexts.get(child) || existing?.output
+        if (existing?.status !== nextStatus || (nextOutput && existing?.output !== nextOutput)) {
+          const base = existing ?? {
+            type: "tool" as const,
+            id: eventId(this.threadId, spawn.id),
+            tool: "Agent",
+            title: subAgentTitle(spawn),
+            kind: "other" as const,
+            detail: spawn.agentPath ?? "",
+          }
+          this.emitTool(spawn.id, { ...base, status: nextStatus, ...(nextOutput ? { output: nextOutput } : {}) })
+        }
+        return
+      }
+      return
+    }
     if (item.type === "collabAgentToolCall" && item.tool === "spawnAgent") {
       for (const child of item.receiverThreadIds ?? []) this.spawnItems.set(child, item)
     }
@@ -1119,7 +1472,12 @@ class CodexTurn {
   spawned(threadId: string): boolean {
     if (this.spawnItems.has(threadId)) return true
     if (this.turnId || this.buffered.some(([method, , child]) => !child && method === "turn/completed")) return false
-    return this.buffered.some(([, params, child]) => !child && params.item?.type === "collabAgentToolCall" && params.item.tool === "spawnAgent" && params.item.receiverThreadIds?.includes(threadId))
+    return this.buffered.some(([, params, child]) =>
+      !child && (
+        (params.item?.type === "collabAgentToolCall" && params.item.tool === "spawnAgent" && params.item.receiverThreadIds?.includes(threadId))
+        || (params.item?.type === "subAgentActivity" && (params.item.kind === "started" || params.item.kind === "interacted") && params.item.agentThreadId === threadId)
+      ),
+    )
   }
 
   /** A subagent thread's own notification: its last message becomes the spawn card's output when it finishes. */
@@ -1128,18 +1486,36 @@ class CodexTurn {
       this.buffered.push([method, params, threadId])
       return
     }
+    if (params.turn?.id && this.retiredChildTurns.get(threadId) === params.turn.id) return
+    if (method === "turn/started" && params.turn) {
+      if (this.childTurns.get(threadId) !== params.turn.id) {
+        const previous = this.childTurns.get(threadId)
+        if (previous && this.childDone.has(threadId)) {
+          this.unmatchedChildStarts.add(threadId)
+          this.retiredChildTurns.set(threadId, previous)
+        }
+        this.childTurns.set(threadId, params.turn.id)
+        this.childDone.delete(threadId)
+        this.childTexts.delete(threadId)
+      }
+      return
+    }
     const item = params.item
     if (method === "item/completed" && item?.type === "agentMessage" && item.text) this.childTexts.set(threadId, item.text)
     if (method !== "turn/completed") return
     const spawn = this.spawnItems.get(threadId)
-    const base = spawn && toolEvent(this.threadId, spawn, true)
+    const base = spawn ? (toolEvent(this.threadId, spawn, true) ?? this.tools.get(spawn.id)) : undefined
+    const active = this.childTurns.get(threadId)
+    if (active && params.turn?.id && params.turn.id !== active) return
+    const previous = this.childDone.get(threadId)
+    const status = previous === "cancelled" ? previous : toolStatus(params.turn?.status, true)
+    this.childDone.set(threadId, status)
     if (!spawn || !base) return
-    this.childDone.add(threadId)
-    const failed = params.turn?.status === "failed"
     // One spawn can start several threads: the card carries every finished one's words.
-    const output = joinText((spawn.receiverThreadIds ?? []).filter((child) => this.childDone.has(child)).map((child) => this.childTexts.get(child)))
-    if (!output && !failed) return
-    this.emitTool(spawn.id, { ...base, status: failed ? "failed" : "completed", ...(output ? { output } : {}) })
+    const childIds = spawn.receiverThreadIds ?? (spawn.agentThreadId ? [spawn.agentThreadId] : [])
+    const output = joinText(childIds.filter((child) => this.childDone.has(child)).map((child) => this.childTexts.get(child)))
+    if (!output && status === "completed" && spawn.type !== "subAgentActivity") return
+    this.emitTool(spawn.id, { ...base, status, ...(output ? { output } : {}) })
   }
 
   private async publishImage(item: ThreadItem) {
@@ -1166,10 +1542,12 @@ class CodexTurn {
     this.ctx.emit(tool)
   }
 
-  private setText(itemId: string, text: string, replyChoices?: string[], phase?: "commentary" | "final") {
-    if (!text || (this.texts.get(itemId) === text && !replyChoices)) return
+  private setText(itemId: string, text: string, reply: ReturnType<typeof codexReplyFields> = {}, phase?: "commentary" | "final") {
+    if (!text || (this.texts.get(itemId) === text && !reply.replyChoices && !reply.replyQuestions && (!phase || this.messagePhases.get(itemId) === phase))) return
+    if (phase) this.messagePhases.set(itemId, phase)
     this.texts.set(itemId, text)
-    this.ctx.emit({ type: "text", id: eventId(this.threadId, itemId), text, ...(phase ? { phase } : {}), ...(replyChoices ? { replyChoices } : {}) })
+    const id = eventId(this.threadId, itemId)
+    this.ctx.emit({ type: "text", id, text, replyGroupId: id, ...(phase ? { phase } : {}), ...reply })
   }
 
   private reasoningState(itemId: string) {
@@ -1214,6 +1592,7 @@ class CodexTurn {
     if (params.turnId !== this.turnId || total === previous) return
     const sum = this.usage
     const size = windowSize(this.catalogWindow, this.ctx.model, usage.modelContextWindow)
+    if (size !== undefined) this.ctx.emit({ type: "contextSnapshot", used: last.totalTokens, size, observedAt: Date.now() })
     this.usage = {
       // Codex input includes cached input; split it like Claude does.
       inputTokens: (sum?.inputTokens ?? 0) + last.inputTokens - last.cachedInputTokens,
@@ -1229,10 +1608,13 @@ class CodexTurn {
   }
 
   // Interrupted items never get item/completed: close whatever is still open.
-  private closeOpen() {
+  // A normally completed parent turn settles background subAgentActivity cards as completed (CodexChildren owns live status after that).
+  private closeOpen(completed = false) {
     this.closing = true
     for (const [itemId, tool] of this.tools) {
-      if (tool.status === "pending" || tool.status === "running") this.emitTool(itemId, { ...tool, status: "cancelled" })
+      if (tool.status === "pending" || tool.status === "running") {
+        this.emitTool(itemId, { ...tool, status: completed && this.subAgentSpawns.has(itemId) ? "completed" : "cancelled" })
+      }
     }
     for (const [itemId, state] of this.reasoning) {
       if (state.emitted && !state.done) this.emitReasoning(itemId, true)
@@ -1311,25 +1693,47 @@ function isMissingThread(error: unknown) {
 }
 
 // Codex's own model catalog (`models_cache.json`). `context_window` is the window the model runs;
-// `modelContextWindow` on a turn is the smaller effective budget.
-let catalogCache: { path: string; mtimeMs: number; windows: Map<string, number> } | undefined
+// `modelContextWindow` on a turn is the smaller effective budget. Refreshed asynchronously with TTL + negative cache.
+const CATALOG_CACHE_TTL_MS = 60_000
+let catalogCache: { path: string; checkedAt: number; mtimeMs: number; windows: Map<string, number> } | undefined
+let catalogRefreshInflight: { path: string; work: Promise<void> } | undefined
 
-export function codexCatalogWindow(model: string): number | undefined {
-  const path = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json")
-  try {
-    const mtimeMs = statSync(path).mtimeMs
-    if (!catalogCache || catalogCache.path !== path || catalogCache.mtimeMs !== mtimeMs) {
-      const parsed = JSON.parse(readFileSync(path, "utf8")) as { models?: { slug?: string; context_window?: number }[] }
+function modelsCatalogPath(): string {
+  return join(process.env.CODEX_HOME || join(homedir(), ".codex"), "models_cache.json")
+}
+
+function scheduleCatalogRefresh(path: string) {
+  if (catalogRefreshInflight?.path === path) return
+  let work!: Promise<void>
+  work = (async () => {
+    try {
+      const mtimeMs = (await stat(path)).mtimeMs
+      if (catalogCache && catalogCache.path === path && catalogCache.mtimeMs === mtimeMs) {
+        catalogCache.checkedAt = Date.now()
+        return
+      }
+      const parsed = JSON.parse(await readFile(path, "utf8")) as { models?: { slug?: string; context_window?: number }[] }
       const windows = new Map<string, number>()
       for (const entry of parsed.models ?? []) {
         if (entry.slug && typeof entry.context_window === "number" && entry.context_window > 0) windows.set(entry.slug, entry.context_window)
       }
-      catalogCache = { path, mtimeMs, windows }
+      catalogCache = { path, checkedAt: Date.now(), mtimeMs, windows }
+    } catch {
+      catalogCache = { path, checkedAt: Date.now(), mtimeMs: -1, windows: new Map() }
+    } finally {
+      if (catalogRefreshInflight?.work === work) catalogRefreshInflight = undefined
     }
-  } catch {
-    return undefined
+  })()
+  catalogRefreshInflight = { path, work }
+}
+
+export function codexCatalogWindow(model: string): number | undefined {
+  const path = modelsCatalogPath()
+  const now = Date.now()
+  if (!catalogCache || catalogCache.path !== path || now - catalogCache.checkedAt >= CATALOG_CACHE_TTL_MS) {
+    scheduleCatalogRefresh(path)
   }
-  return catalogCache.windows.get(model)
+  return catalogCache?.path === path ? catalogCache.windows.get(model) : undefined
 }
 
 function windowSize(catalog: ((model: string) => number | undefined) | undefined, model: string | undefined, reported: number | null | undefined): number | undefined {
@@ -1346,35 +1750,105 @@ function credentialMtime(path: string): number {
   }
 }
 
+function waitUntilSettledOrAbort(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    work.catch(() => {})
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve()
+    signal.addEventListener("abort", onAbort, { once: true })
+    work
+      .then(resolve, (error: unknown) => (signal.aborted ? resolve() : reject(error)))
+      .finally(() => signal.removeEventListener("abort", onAbort))
+  })
+}
+
+function sleepOrAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    timer.unref?.()
+    signal.addEventListener("abort", finish, { once: true })
+  })
+}
+
 export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const command = options.command ?? ["codex", "app-server"]
+  const executable = command[0] ?? ""
   const credentialFile = options.credentialFile ?? join(process.env.CODEX_HOME || join(homedir(), ".codex"), "auth.json")
   const catalogWindow = options.catalogWindow
+  const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+  const listTimeoutMs = options.listTimeoutMs ?? requestTimeoutMs
+  const policy = resolveRuntimePolicy(options.runtimePolicy)
+  const lifecycleLog = options.lifecycleLog
   const interruptGraceMs = options.interruptGraceMs ?? 5_000
+  const writerReleaseTimeoutMs = options.writerReleaseTimeoutMs ?? CODEX_WRITER_RELEASE_TIMEOUT_MS
+  const unsubscribeGraceTimeoutMs = options.unsubscribeGraceTimeoutMs ?? CODEX_UNSUBSCRIBE_GRACE_TIMEOUT_MS
+  const writerReleaseMaxTimeoutMs = Math.max(
+    writerReleaseTimeoutMs,
+    options.writerReleaseTimeoutMs === undefined && options.unsubscribeGraceTimeoutMs === undefined
+      ? CODEX_WRITER_RELEASE_MAX_TIMEOUT_MS
+      : unsubscribeGraceTimeoutMs + 15_000,
+  )
+  const writerReleasePollMs = options.writerReleasePollMs ?? 250
+  let observedHostPressure: { value: HostMemoryPressure; at: number } | undefined
+  const currentHostPressure = () => freshHostMemoryPressure(observedHostPressure)
   const turns = new Map<string, CodexTurn>()
   // Per session, the turn being set up or running; steer waits through a cold thread/start.
   const sessionTurns = new Map<string, Promise<CodexTurn | undefined>>()
-  const sessionSetups = new Map<string, { forgotten: boolean }>()
+  const sessionSetups = new Map<string, { forgotten: boolean; connection?: CodexConnection }>()
   const setupClaims = new WeakMap<CodexConnection, Map<string, { owner: { forgotten: boolean }; sessionId: string }>>()
   // Rudder session → its thread, for forget().
   const threadOf = new Map<string, string>()
   const permissionOf = new Map<string, string>()
   const modelOf = new Map<string, string>()
   const effortOf = new Map<string, string>()
+  // What each loaded thread runs with: its start / resume / fork reply, then every turn/start override (they persist).
+  const ranWith = new Map<string, { model?: string; effort?: string }>()
+  // Which of model / effort a turn/start of this thread overrode. Overrides persist in the loaded thread, so a session
+  // that goes back to following the default must send the default explicitly once (followDefaults).
+  const overridden = new Map<string, { model?: boolean; effort?: boolean }>()
+  // configDefaults: the config/read answer per cwd, and the last model/list read (for the catalog fallback).
+  const followCache = new Map<string, { at: number; config: Record<string, unknown> }>()
+  let lastCatalog: AgentModel[] | undefined
   // A subagent's thread → the thread whose turn spawned it. Its approvals belong to that turn (T3 Code's Codex
   // adapter keeps the same map, MIT); without it they were answered cancel and the subagent silently refused.
-  const parentOf = new Map<string, string>()
-  // Continuation turns (plan 2026-11-17 Task 5): who a thread's last turn belonged to, each subagent thread's latest
-  // message, and the Rudder sessions a stop quieted until their next prompt.
-  const owners = new Map<string, TurnExecutionIdentity & { nativeSessionId: string }>()
-  const childTexts = new Map<string, string>()
+  const parentsByConnection = new WeakMap<CodexConnection, Map<string, string>>()
+  // Late subagent approvals (plan 2026-11-17 Task 5): who a thread's last turn belonged to,
+  // and the Rudder sessions a stop quieted until their next prompt.
+  const owners = new Map<string, { conn: CodexConnection; identity: TurnExecutionIdentity & { nativeSessionId: string } }>()
   const quieted = new Set<string>()
+  const children = new CodexChildren<CodexConnection>((parent) => owners.get(parent)?.identity, (threadId) => turns.has(threadId), 6 * (options.threadIdleMs ?? CODEX_THREAD_IDLE_MS))
   let continuationSink: ((offer: ContinuationOffer) => boolean) | undefined
   // A subagent's approval that arrived after its parent's turn ended, by parent thread: held for the next turn on that
   // thread (a continuation opened for it, or a prompt that starts first). Answered when the phone answers.
   type LateAsk = { conn: CodexConnection; method: string; params: Params; requestId: RpcId; withdraw: AbortController; resolve: (answer: unknown) => void }
   const lateAsks = new Map<string, LateAsk[]>()
-  let live: { conn: CodexConnection; ready: Promise<CodexConnection>; startedAt: number } | undefined
+  type CodexConnState = {
+    conn: CodexConnection
+    ready: Promise<CodexConnection>
+    startedAt: number
+    lastActivityAt: number
+    fingerprint: string
+    launchDiskVersion?: string
+    runningVersion?: string
+    draining?: ProcessRecycleReason
+    poisoned?: boolean
+    controlTimeouts: number
+    aboveHard?: boolean
+    reused?: boolean
+    idleTimer?: ReturnType<typeof setTimeout>
+    closing?: Promise<void>
+  }
+  let live: CodexConnState | undefined
+  const stateByConn = new WeakMap<CodexConnection, CodexConnState>()
+  const drainingStates = new Set<CodexConnState>()
   // Set for the whole dispose-then-spawn, before the first await, so a second caller shares it.
   let replacing: Promise<CodexConnection> | undefined
   // Once the adapter is stopping, a recycle must not spawn the replacement.
@@ -1382,29 +1856,35 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
   const threadIdleMs = options.threadIdleMs ?? CODEX_THREAD_IDLE_MS
   // Per loaded thread, the timer that unsubscribes it once idle; cleared when a turn takes it.
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const idleTimerOwner = new Map<string, CodexConnection>()
   // Set when the app-server has no thread/unsubscribe (older than 0.165): threads then stay loaded, as before.
   const unsubscribeMissing = new WeakSet<CodexConnection>()
   const unloading = new WeakMap<CodexConnection, Map<string, Promise<void>>>()
+  type UnloadRecord = {
+    unsubscribedAt?: number
+    failed?: boolean
+  }
+  const unsubscribedThreads = new WeakMap<CodexConnection, Map<string, UnloadRecord>>()
   const forgotten = new WeakMap<CodexConnection, Set<string>>()
 
-  // A direct subagent ended after the turn that spawned it, with the parent thread idle or running a later turn:
-  // nothing shows its words, so they wake the parent (T3 Code's Codex adapter does the same). Offered during a later
-  // turn, the session holds it until that turn ends. A grandchild never wakes the root; a stopped session stays quiet.
-  function childEnded(parent: string, child: string, status: string | undefined) {
-    const text = childTexts.get(child)
-    childTexts.delete(child)
-    if (parentOf.has(parent) || (status !== "completed" && status !== "failed")) return
-    const identity = owners.get(parent)
-    if (!identity || !continuationSink || quieted.has(identity.sessionId)) return
-    const words = (text ?? "").slice(0, CHILD_WAKE_CHARS)
-    const detail = status === "failed" ? `Subagent failed.${words ? `\n${words}` : ""}` : `Subagent finished:\n${words}`
-    continuationSink({ identity, key: child, detail, delivery: "message_text" })
+  function recordUnload(conn: CodexConnection, threadId: string): UnloadRecord {
+    let records = unsubscribedThreads.get(conn)
+    if (!records) {
+      records = new Map<string, UnloadRecord>()
+      unsubscribedThreads.set(conn, records)
+    }
+    let record = records.get(threadId)
+    if (!record) {
+      record = {}
+      records.set(threadId, record)
+    }
+    return record
   }
 
   // Before 2026-11-18 this answered cancel: the subagent stopped although its parent would have been told it finished.
   function lateApproval(conn: CodexConnection, parent: string, method: string, params: Params, requestId: RpcId): Promise<unknown> {
-    const identity = owners.get(parent)
-    if (conn.closed || parentOf.has(parent) || !identity || !continuationSink || quieted.has(identity.sessionId)) {
+    const owner = owners.get(parent)
+    if (conn.closed || parentsByConnection.get(conn)?.has(parent) || !owner || owner.conn !== conn || !continuationSink || quieted.has(owner.identity.sessionId)) {
       return Promise.resolve({ decision: "cancel" })
     }
     return new Promise((resolve) => {
@@ -1413,7 +1893,10 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
       const request = approvalRequest(method, params)
       const detail = request.kind === "edit" ? "Subagent asks to edit files." : `Subagent asks to run: ${request.detail}`
       const key = `approval:${params.threadId ?? parent}:${String(requestId)}`
-      if (!continuationSink!({ identity, key, detail, delivery: "buffered" })) takeLate(parent, ask)?.resolve({ decision: "cancel" })
+      if (!continuationSink!({ identity: owner.identity, key, detail, delivery: "buffered" })) {
+        takeLate(parent, ask)?.resolve({ decision: "cancel" })
+        settleDrainingState(conn)
+      }
     })
   }
 
@@ -1429,13 +1912,14 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
   }
 
   /** Codex took back a request (serverRequest/resolved): a held one is not asked and gets no reply. */
-  function withdrawLate(requestId: RpcId | undefined) {
+  function withdrawLate(conn: CodexConnection, requestId: RpcId | undefined) {
     for (const [parent, held] of lateAsks) {
       for (const ask of held) {
-        if (String(ask.requestId) !== String(requestId)) continue
+        if (ask.conn !== conn || String(ask.requestId) !== String(requestId)) continue
         ask.withdraw.abort()
         takeLate(parent, ask)
         ask.resolve(NO_REPLY)
+        settleDrainingState(ask.conn)
       }
     }
   }
@@ -1446,6 +1930,17 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     const request = approvalRequest(ask.method, ask.params)
     const choice = ctx.signal.aborted ? null : await ctx.askPermission(request, AbortSignal.any([ask.withdraw.signal, ctx.signal]))
     ask.resolve(ask.withdraw.signal.aborted ? NO_REPLY : { decision: ctx.signal.aborted ? "cancel" : approvalDecision(request, choice) })
+    settleDrainingState(ask.conn)
+  }
+
+  function isThreadOwnedElsewhere(conn: CodexConnection | undefined, threadId: string): boolean {
+    const holds = (other: CodexConnection) =>
+      other !== conn &&
+      !other.closed &&
+      (other.loaded.has(threadId) || turns.get(threadId)?.conn === other || Boolean(setupClaims.get(other)?.has(threadId)))
+    if (live && holds(live.conn)) return true
+    for (const state of drainingStates) if (holds(state.conn)) return true
+    return false
   }
 
   // The one place a thread leaves this process's books: thread/closed from the server, or our own unsubscribe.
@@ -1453,15 +1948,27 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     conn.loaded.delete(threadId)
     conn.totals.delete(threadId)
     setupClaims.get(conn)?.delete(threadId)
-    if (live?.conn !== conn) return
+    const parents = parentsByConnection.get(conn)
+    parents?.delete(threadId)
+    if (parents) for (const [child, parent] of parents) if (parent === threadId) parents.delete(child)
+    children.lost(conn, threadId)
+    if (owners.get(threadId)?.conn === conn) owners.delete(threadId)
+    if (idleTimerOwner.get(threadId) === conn || !isThreadOwnedElsewhere(conn, threadId)) {
+      clearTimeout(idleTimers.get(threadId))
+      idleTimers.delete(threadId)
+      if (idleTimerOwner.get(threadId) === conn) idleTimerOwner.delete(threadId)
+    }
+    if (isThreadOwnedElsewhere(conn, threadId)) return
     permissionOf.delete(threadId)
     modelOf.delete(threadId)
     effortOf.delete(threadId)
-    clearTimeout(idleTimers.get(threadId))
-    idleTimers.delete(threadId)
-    for (const [sessionId, owner] of threadOf) if (owner === threadId) threadOf.delete(sessionId)
-    parentOf.delete(threadId)
-    for (const [child, parent] of parentOf) if (parent === threadId) parentOf.delete(child)
+    ranWith.delete(threadId)
+    overridden.delete(threadId)
+    for (const [sessionId, owner] of threadOf) {
+      if (owner === threadId && !sessionTurns.has(sessionId) && !sessionSetups.has(sessionId)) {
+        threadOf.delete(sessionId)
+      }
+    }
   }
 
   async function unloadThread(conn: CodexConnection, threadId: string): Promise<void> {
@@ -1480,13 +1987,32 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
       return
     }
     forgotten.get(conn)?.delete(threadId)
+    const record = recordUnload(conn, threadId)
+    record.unsubscribedAt = undefined
+    record.failed = undefined
+    const draining = stateByConn.get(conn)?.draining !== undefined
     // Schedule the native release before removing visibility; a resume waits for its answer.
     const request = conn.closed || unsubscribeMissing.has(conn)
-      ? Promise.resolve()
-      : conn.request("thread/unsubscribe", { threadId }).then(() => {}, (error: unknown) => {
-          if (error instanceof RpcError && (error.code === -32601 || /unknown variant|method not found/i.test(error.message))) unsubscribeMissing.add(conn)
-          else console.warn(`rudderd: codex thread/unsubscribe ${threadId} failed: ${errorMessage(error)}`)
-        })
+      ? (() => {
+          record.failed = true
+          return Promise.resolve()
+        })()
+      : conn
+          .request(
+            "thread/unsubscribe",
+            { threadId },
+            draining ? Math.min(requestTimeoutMs, 10_000) : requestTimeoutMs,
+          )
+          .then(
+            () => {
+              record.unsubscribedAt = performance.now()
+            },
+            (error: unknown) => {
+              record.failed = true
+              if (error instanceof RpcError && (error.code === -32601 || /unknown variant|method not found/i.test(error.message))) unsubscribeMissing.add(conn)
+              else console.warn(`rudderd: codex thread/unsubscribe ${threadId} failed: ${errorMessage(error)}`)
+            },
+          )
     const jobs = unloading.get(conn) ?? new Map<string, Promise<void>>()
     unloading.set(conn, jobs)
     const job = request.finally(() => { if (jobs.get(threadId) === job) jobs.delete(threadId) })
@@ -1501,8 +2027,30 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     return !!claim && claim.owner !== owner && !claim.owner.forgotten && sessionSetups.get(claim.sessionId) === claim.owner
   }
 
+  function isThreadIdleOn(conn: CodexConnection, threadId: string): boolean {
+    if (turns.get(threadId)?.conn === conn) return false
+    if (lateAsks.get(threadId)?.some((ask) => ask.conn === conn)) return false
+    if (claimedByAnother(conn, threadId, {})) return false
+    return true
+  }
+
+  function releaseIdleThreads(conn: CodexConnection) {
+    const state = stateByConn.get(conn)
+    if (conn.closed || state?.closing || state?.poisoned || unsubscribeMissing.has(conn)) return
+    for (const threadId of [...conn.loaded]) {
+      if (isThreadIdleOn(conn, threadId)) void unloadThread(conn, threadId)
+    }
+  }
+
+  function settleDrainingState(conn: CodexConnection): boolean {
+    if (maybeCloseDrainingState(conn)) return true
+    if (stateByConn.get(conn)?.draining) releaseIdleThreads(conn)
+    return false
+  }
+
   function restThread(conn: CodexConnection, threadId: string) {
     clearTimeout(idleTimers.get(threadId))
+    idleTimerOwner.delete(threadId)
     if (forgotten.get(conn)?.has(threadId)) {
       void unloadThread(conn, threadId)
       return
@@ -1510,100 +2058,379 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     if (unsubscribeMissing.has(conn)) return
     const timer = setTimeout(() => {
       idleTimers.delete(threadId)
+      if (idleTimerOwner.get(threadId) === conn) idleTimerOwner.delete(threadId)
       if (live?.conn !== conn || conn.closed || turns.has(threadId) || !conn.loaded.has(threadId)) return
+      if (children.keeps(conn, threadId)) return restThread(conn, threadId)
       void unloadThread(conn, threadId)
     }, threadIdleMs)
     timer.unref?.()
     idleTimers.set(threadId, timer)
+    idleTimerOwner.set(threadId, conn)
   }
   function currentConnection() { return live?.conn }
 
   // Last account/rateLimits/read, merged with every account/rateLimits/updated since.
-  let rateLimits: { buckets: Map<string, RateLimitSnapshot>; at: number } | undefined
+  let rateLimits: { buckets: Map<string, RateLimitSnapshot>; readAt: number; updatedAt: number } | undefined
   let rateRead: Promise<void> | undefined
+
+  function currentFingerprint(): string {
+    if (!executable) return ""
+    const resolved = Bun.which(executable) ?? executable
+    return binaryFingerprint(resolved, options.watchedBinaryFiles?.())
+  }
+
+  function hasActiveWork(conn: CodexConnection): boolean {
+    for (const turn of turns.values()) if (turn.conn === conn) return true
+    for (const held of lateAsks.values()) if (held.some((ask) => ask.conn === conn)) return true
+    for (const setup of sessionSetups.values()) if (!setup.forgotten && setup.connection === conn) return true
+    return false
+  }
+
+  function hasSetupWork(caller: "reply" | "other"): boolean {
+    return caller === "reply" ? sessionSetups.size > 1 : sessionSetups.size > 0
+  }
+
+  function recordLifecycle(
+    state: CodexConnState,
+    reason: ProcessRecycleReason,
+    action: "closed" | "draining" | "poisoned",
+    detail?: string,
+    rssBytes?: number,
+  ) {
+    lifecycleLog?.record({
+      at: Date.now(),
+      agent: options.spec.id,
+      pid: state.conn.pid,
+      reason,
+      action,
+      ...(state.runningVersion ? { runningVersion: state.runningVersion } : {}),
+      ...(options.diskVersion ? { diskVersion: options.diskVersion() } : {}),
+      binaryChanged: state.fingerprint !== "" && state.fingerprint !== currentFingerprint(),
+      ...(rssBytes !== undefined ? { rssBytes } : {}),
+      uptimeSec: Math.max(0, Math.round((Date.now() - state.startedAt) / 1000)),
+      controlTimeouts: state.controlTimeouts,
+      activeSessions: state.conn.loaded.size,
+      ...(detail ? { detail } : {}),
+    })
+  }
+
+  function touchState(conn: CodexConnection) {
+    const state = stateByConn.get(conn)
+    if (!state) return
+    state.lastActivityAt = Date.now()
+    clearTimeout(state.idleTimer)
+    state.idleTimer = undefined
+  }
+
+  function scheduleProcessIdle(conn: CodexConnection) {
+    const state = stateByConn.get(conn)
+    if (!state || live !== state || state.conn.closed || state.draining || state.poisoned || state.closing) return
+    if (hasActiveWork(conn) || sessionSetups.size > 0 || policy.processIdleMs <= 0) return
+    clearTimeout(state.idleTimer)
+    const remainingMs = Math.max(1, policy.processIdleMs - (Date.now() - state.lastActivityAt))
+    const timer = setTimeout(() => {
+      state.idleTimer = undefined
+      if (live !== state || state.conn.closed || state.draining || state.poisoned || state.closing) return
+      if (hasActiveWork(conn) || sessionSetups.size > 0) return
+      if (Date.now() - state.lastActivityAt < policy.processIdleMs || children.keeps(conn)) {
+        scheduleProcessIdle(conn)
+        return
+      }
+      live = undefined
+      rateLimits = undefined
+      void closeRetiredState(state, "idle_retired", "codex app-server exceeded processIdleMs")
+    }, remainingMs)
+    timer.unref?.()
+    state.idleTimer = timer
+  }
+
+  function closeRetiredState(
+    state: CodexConnState,
+    reason: ProcessRecycleReason,
+    detail?: string,
+    opts?: { rssBytes?: number; logClose?: boolean },
+  ): Promise<void> {
+    clearTimeout(state.idleTimer)
+    state.idleTimer = undefined
+    if (live === state) {
+      live = undefined
+      rateLimits = undefined
+    }
+    if (state.closing) return state.closing
+    drainingStates.add(state)
+    if (opts?.logClose !== false) recordLifecycle(state, reason, "closed", detail, opts?.rssBytes)
+    state.closing = state.conn
+      .dispose()
+      .catch((error: unknown) => console.warn(`rudderd: codex ${reason} process did not close:`, error))
+      .finally(() => {
+        drainingStates.delete(state)
+      })
+    return state.closing
+  }
+
+  async function retireState(
+    state: CodexConnState,
+    reason: ProcessRecycleReason,
+    detail?: string,
+    opts?: { force?: boolean; rssBytes?: number },
+  ): Promise<"closed" | "draining" | "missing"> {
+    if (state.conn.closed && !state.closing) return "missing"
+    clearTimeout(state.idleTimer)
+    state.idleTimer = undefined
+    if (live === state) {
+      live = undefined
+      rateLimits = undefined
+    }
+    if (reason === "control_timeout") state.poisoned = true
+    if (hasActiveWork(state.conn) && !opts?.force) {
+      if (!state.draining) {
+        state.draining = reason
+        drainingStates.add(state)
+        recordLifecycle(state, reason, "draining", detail, opts?.rssBytes)
+      }
+      releaseIdleThreads(state.conn)
+      return "draining"
+    }
+    await closeRetiredState(state, reason, detail, { rssBytes: opts?.rssBytes })
+    return "closed"
+  }
+
+  function reclaim(state: CodexConnState): Promise<CodexConnection> {
+    console.warn(`rudderd: codex pid=${state.conn.pid} back in service: no replacement may start (${state.draining})`)
+    state.draining = undefined
+    drainingStates.delete(state)
+    live = state
+    state.reused = true
+    touchState(state.conn)
+    return state.ready
+  }
+
+  function maybeCloseDrainingState(conn: CodexConnection): boolean {
+    const state = stateByConn.get(conn)
+    if (!state?.draining || hasActiveWork(conn) || state.closing) return false
+    void closeRetiredState(state, state.draining, "drained codex app-server became idle")
+    return true
+  }
+
+  function poisonConn(conn: CodexConnection, error: RpcTimeoutError) {
+    // config/read only feeds the shown model / effort: a slow answer is not a reason to recycle the app-server.
+    if (error.method === "turn/start" || error.method === "config/read") return
+    const state = stateByConn.get(conn)
+    if (!state) return
+    state.controlTimeouts += 1
+    state.poisoned = true
+    recordLifecycle(state, "control_timeout", "poisoned", `${error.method}: ${errorMessage(error)}`)
+    if (live === state) {
+      live = undefined
+      rateLimits = undefined
+    }
+    clearTimeout(state.idleTimer)
+    state.idleTimer = undefined
+    if (hasActiveWork(conn)) {
+      if (!state.draining) {
+        state.draining = "control_timeout"
+        drainingStates.add(state)
+        recordLifecycle(state, "control_timeout", "draining", `${error.method} timed out while busy`)
+      }
+      return
+    }
+    void closeRetiredState(state, "control_timeout", `${error.method} timed out`, { logClose: false })
+  }
 
   const handlers: ConnectionHandlers = {
     notification(conn, method, params) {
-      if (method === "account/rateLimits/updated") {
-        const update = (params as { rateLimits?: RateLimitSnapshot }).rateLimits
-        if (update && rateLimits) mergeRateLimits(rateLimits.buckets, update)
-        return
+      touchState(conn)
+      try {
+        if (method === "account/rateLimits/updated") {
+          const update = (params as { rateLimits?: RateLimitSnapshot }).rateLimits
+          if (update && rateLimits) {
+            mergeRateLimits(rateLimits.buckets, update)
+            rateLimits.updatedAt = Date.now()
+          }
+          return
+        }
+        if (!params.threadId) return
+        if (method === "thread/closed") {
+          unsubscribedThreads.get(conn)?.delete(params.threadId)
+          dropThread(conn, params.threadId)
+        }
+        const item = params.item
+        if ((method === "item/started" || method === "item/completed") && item?.type === "collabAgentToolCall") {
+          const parents = parentsByConnection.get(conn) ?? new Map<string, string>()
+          parentsByConnection.set(conn, parents)
+          for (const child of item.receiverThreadIds ?? []) if (child !== params.threadId) parents.set(child, params.threadId)
+        }
+        if (method === "item/completed" && item?.type === "collabAgentToolCall" && item.tool === "spawnAgent") {
+          const card = { title: item.prompt?.split("\n")[0] || "Subagent", toolId: eventId(params.threadId, item.id) }
+          for (const child of item.receiverThreadIds ?? []) children.spawned(conn, params.threadId, child, card)
+        }
+        if ((method === "item/started" || method === "item/completed") && item?.type === "subAgentActivity" && item.agentThreadId && item.agentThreadId !== params.threadId) {
+          const parents = parentsByConnection.get(conn) ?? new Map<string, string>()
+          parentsByConnection.set(conn, parents)
+          parents.set(item.agentThreadId, params.threadId)
+        }
+        if (method === "item/completed" && item?.type === "subAgentActivity" && item.agentThreadId && item.agentThreadId !== params.threadId) {
+          const card = { title: subAgentTitle(item), toolId: eventId(params.threadId, item.id) }
+          if (item.kind === "started") children.spawned(conn, params.threadId, item.agentThreadId, card, true)
+          else if (item.kind === "interacted") children.reopened(conn, params.threadId, item.agentThreadId, card)
+          else if (item.kind === "completed") children.activityEnded(item.agentThreadId, "done")
+          else if (item.kind === "interrupted") children.activityEnded(item.agentThreadId, "cancelled")
+        }
+        if (method === "turn/started" && params.turn) children.started(params.threadId, params.turn.id, conn)
+        if (method === "turn/completed" && params.turn) children.completed(params.threadId, params.turn.id, params.turn.status)
+        const turn = turns.get(params.threadId)
+        if (turn?.conn === conn) return turn.notify(method, params)
+        const parent = parentsByConnection.get(conn)?.get(params.threadId)
+        if (!parent) {
+          // Not seen in recordings: say so instead of dropping it unremarked.
+          if (method === "turn/started") console.warn(`rudderd: codex thread ${params.threadId} started turn ${params.turn?.id} with no Rudder turn; its output is not shown`)
+          return
+        }
+        const owner = turns.get(parent)
+        if (method === "serverRequest/resolved") {
+          withdrawLate(conn, params.requestId)
+          if (owner?.conn === conn) owner.withdraw(params.requestId)
+          return
+        }
+        if (owner?.conn === conn && !owner.ended && owner.spawned(params.threadId)) return owner.child(params.threadId, method, params)
+      } finally {
+        if (!maybeCloseDrainingState(conn) && !hasActiveWork(conn)) scheduleProcessIdle(conn)
       }
-      if (!params.threadId) return
-      if (method === "thread/closed") dropThread(conn, params.threadId)
-      const item = params.item
-      if ((method === "item/started" || method === "item/completed") && item?.type === "collabAgentToolCall") {
-        for (const child of item.receiverThreadIds ?? []) if (child !== params.threadId) parentOf.set(child, params.threadId)
-      }
-      const turn = turns.get(params.threadId)
-      if (turn?.conn === conn) return turn.notify(method, params)
-      const parent = parentOf.get(params.threadId)
-      if (!parent) {
-        // Not seen in recordings: say so instead of dropping it unremarked.
-        if (method === "turn/started") console.warn(`rudderd: codex thread ${params.threadId} started turn ${params.turn?.id} with no Rudder turn; its output is not shown`)
-        return
-      }
-      if (method === "item/completed" && item?.type === "agentMessage" && item.text) childTexts.set(params.threadId, item.text)
-      const owner = turns.get(parent)
-      if (method === "serverRequest/resolved") {
-        withdrawLate(params.requestId)
-        if (owner?.conn === conn) owner.withdraw(params.requestId)
-        return
-      }
-      if (owner?.conn === conn && !owner.ended && owner.spawned(params.threadId)) return owner.child(params.threadId, method, params)
-      // No turn, an ended one, or a later turn on the parent thread that did not spawn it (its card is an earlier
-      // turn's): Codex shows the parent thread nothing for the child's end, so it is offered as a continuation.
-      if (method === "turn/completed") childEnded(parent, params.threadId, params.turn?.status)
     },
     async request(conn, method, params, id) {
-      const asks = method === "item/tool/requestUserInput" || method === "mcpServer/elicitation/request"
-      if (!APPROVAL_REQUESTS.has(method) && !asks) throw unsupported(method)
-      const own = params.threadId ? turns.get(params.threadId) : undefined
-      const parent = !own && params.threadId ? parentOf.get(params.threadId) : undefined
-      const turn = own ?? (parent ? turns.get(parent) : undefined)
-      const live = turn?.conn === conn && !turn.finished ? turn : undefined
-      if (method === "item/tool/requestUserInput") return live ? live.askUser(params, id) : emptyAnswers(params)
-      if (method === "mcpServer/elicitation/request") return live ? live.elicit(params, id) : ELICIT_CANCEL
-      // A subagent's approval once its parent's turn has ended waits for the next turn on that thread.
-      if (parent && (!live || live.ended)) return lateApproval(conn, parent, method, params, id)
-      if (!live) return { decision: "cancel" }
-      return live.approve(method, params, id, parent !== undefined)
+      touchState(conn)
+      try {
+        const asks = method === "item/tool/requestUserInput" || method === "mcpServer/elicitation/request"
+        if (!APPROVAL_REQUESTS.has(method) && !asks) throw unsupported(method)
+        const own = params.threadId ? turns.get(params.threadId) : undefined
+        const parent = !own && params.threadId ? parentsByConnection.get(conn)?.get(params.threadId) : undefined
+        const turn = own ?? (parent ? turns.get(parent) : undefined)
+        const liveTurn = turn?.conn === conn && !turn.finished ? turn : undefined
+        if (method === "item/tool/requestUserInput") return liveTurn ? liveTurn.askUser(params, id) : emptyAnswers(params)
+        if (method === "mcpServer/elicitation/request") return liveTurn ? liveTurn.elicit(params, id) : ELICIT_CANCEL
+        // A subagent's approval once its parent's turn has ended waits for the next turn on that thread.
+        if (parent && (!liveTurn || liveTurn.ended)) return lateApproval(conn, parent, method, params, id)
+        if (!liveTurn) return { decision: "cancel" }
+        return await liveTurn.approve(method, params, id, parent !== undefined)
+      } finally {
+        if (!maybeCloseDrainingState(conn) && !hasActiveWork(conn)) scheduleProcessIdle(conn)
+      }
     },
     exit(conn, reason) {
+      const state = stateByConn.get(conn)
+      if (state) {
+        clearTimeout(state.idleTimer)
+        state.idleTimer = undefined
+        drainingStates.delete(state)
+        if (!stopped && !state.closing) recordLifecycle(state, "process_exited", "closed", reason)
+      }
       if (live?.conn === conn) live = undefined
+      children.lost(conn)
+      const affected = new Set<string>(conn.loaded)
+      for (const [threadId, ownerConn] of idleTimerOwner) if (ownerConn === conn) affected.add(threadId)
+      for (const [threadId, owner] of owners) if (owner.conn === conn) affected.add(threadId)
+      const claimed = setupClaims.get(conn)
+      if (claimed) for (const threadId of claimed.keys()) affected.add(threadId)
+      for (const threadId of affected) dropThread(conn, threadId)
       for (const turn of turns.values()) if (turn.conn === conn) turn.abandon(new Error(reason))
       for (const [parent, held] of lateAsks) for (const ask of held) if (ask.conn === conn) takeLate(parent, ask)?.resolve(NO_REPLY)
     },
   }
 
-  // One long-lived app-server for every session; respawned lazily after it exits.
-  // ChatGPT refresh tokens rotate. Another Codex (the app, a second app-server) rewrites auth.json, and this
-  // process keeps refreshing with the revoked token (`unauthorized` / "signed in to another account"). When
-  // the file is newer than the process and no turn is in flight, start a new one that reads the new file.
-  // reply has not bound a process yet, so its own sessionTurns entry does not count. Every other caller does.
+  // One long-lived app-server for every session; respawned lazily after it exits or retires.
   function spawnServer(): Promise<CodexConnection> {
     if (stopped) return Promise.reject(new Error("codex adapter is stopped"))
+    // Warm models_cache.json asynchronously at launch so tokenUsage checks hit memory cleanly.
+    const catalogPath = modelsCatalogPath()
+    if (!catalogCache || catalogCache.path !== catalogPath || Date.now() - catalogCache.checkedAt >= CATALOG_CACHE_TTL_MS) {
+      scheduleCatalogRefresh(catalogPath)
+    }
     const startedAt = Date.now()
-    const conn = new CodexConnection(command, handlers)
-    const ready = conn.initialize().catch((error: unknown) => {
-      void conn.dispose()
-      throw new Error(`codex app-server failed to initialize: ${errorMessage(error)}`)
+    const fingerprint = currentFingerprint()
+    const initialDiskVersion = options.diskVersion?.()
+    const conn = new CodexConnection(command, handlers, {
+      requestTimeoutMs,
+      onTimeout: (timedOutConn, error) => poisonConn(timedOutConn, error),
     })
-    live = { conn, ready, startedAt }
+    const state: CodexConnState = {
+      conn,
+      ready: undefined as unknown as Promise<CodexConnection>,
+      startedAt,
+      lastActivityAt: startedAt,
+      fingerprint,
+      launchDiskVersion: initialDiskVersion,
+      runningVersion: initialDiskVersion,
+      controlTimeouts: 0,
+    }
+    const ready = conn
+      .initialize()
+      .then((initialized) => {
+        state.launchDiskVersion ??= currentFingerprint() === fingerprint ? options.diskVersion?.() : undefined
+        state.runningVersion = initialized.runningVersion ?? state.launchDiskVersion
+        state.lastActivityAt = Date.now()
+        return initialized
+      })
+      .catch((error: unknown) => {
+        if (live === state) live = undefined
+        void conn.dispose()
+        throw new Error(`codex app-server failed to initialize: ${errorMessage(error)}`)
+      })
+    state.ready = ready
+    stateByConn.set(conn, state)
+    live = state
     return ready
   }
 
-  function server(caller: "reply" | "other"): Promise<CodexConnection> {
+  function server(caller: "reply" | "other", signal?: AbortSignal, opts?: { touchIdle?: boolean }): Promise<CodexConnection> {
     if (stopped) return Promise.reject(new Error("codex adapter is stopped"))
     if (replacing) return replacing
     const current = live && !live.conn.closed ? live : undefined
-    const busy = caller === "reply" ? turns.size > 0 || sessionTurns.size > 1 : turns.size > 0 || sessionTurns.size > 0
-    if (!(current && credentialMtime(credentialFile) > current.startedAt && !busy)) {
-      return current ? current.ready : spawnServer()
+    if (!current) {
+      if (canStartReplacement([...drainingStates], currentHostPressure())) return spawnServer()
+      const kept = reclaimableProcess([...drainingStates], credentialMtime(credentialFile))
+      if (kept) return reclaim(kept)
+      return waitForProcessRelease(
+        () =>
+          stopped ||
+          !!live ||
+          canStartReplacement([...drainingStates], currentHostPressure()) ||
+          reclaimableProcess([...drainingStates], credentialMtime(credentialFile)) !== undefined,
+        signal,
+        REPLACEMENT_CAPACITY_TIMEOUT_MESSAGE,
+      ).then(() => server(caller, signal, opts))
     }
+
+    const decision = processReuseDecision(current)
+    if (
+      decision === "reuse" ||
+      (hasActiveWork(current.conn) &&
+        mustKeepServing(current, decision.reason, [...drainingStates], currentHostPressure(), credentialMtime(credentialFile)))
+    ) {
+      current.reused = true
+      if (opts?.touchIdle !== false) touchState(current.conn)
+      return current.ready
+    }
+
+    // Hold off replacing while another reply is still in openThread() unless poisoned, because changing `live`
+    // before openThread completes causes that sibling setup to self-discard.
+    if (!current.poisoned && hasSetupWork(caller)) {
+      current.reused = true
+      return current.ready
+    }
+
     const previous = current
     live = undefined
     rateLimits = undefined
+    if (hasActiveWork(previous.conn)) {
+      if (!previous.draining) {
+        previous.draining = decision.reason
+        drainingStates.add(previous)
+        recordLifecycle(previous, decision.reason, "draining", decision.detail)
+      }
+      releaseIdleThreads(previous.conn)
+      return server(caller, signal, opts)
+    }
+
     let resolveReplacing!: (conn: CodexConnection) => void
     let rejectReplacing!: (error: unknown) => void
     const promise = new Promise<CodexConnection>((resolve, reject) => {
@@ -1613,7 +2440,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     replacing = promise
     void (async () => {
       try {
-        await previous.conn.dispose()
+        await closeRetiredState(previous, decision.reason, decision.detail)
         if (stopped) throw new Error("codex adapter is stopped")
         resolveReplacing(await spawnServer())
       } catch (error) {
@@ -1624,6 +2451,121 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
       }
     })()
     return promise
+  }
+
+  function processReuseDecision(current: CodexConnState) {
+    return evaluateProcessReuse(
+      {
+        startedAt: current.startedAt,
+        binaryFingerprint: current.fingerprint,
+        launchDiskVersion: current.launchDiskVersion,
+        runningVersion: current.runningVersion,
+        draining: current.draining,
+        poisoned: current.poisoned,
+      },
+      {
+        binaryFingerprint: currentFingerprint(),
+        diskVersion: options.diskVersion?.(),
+        credentialMtime: credentialMtime(credentialFile),
+        maxAgeMs: policy.maxAgeMs,
+      },
+    )
+  }
+
+  async function runWithReusedControlRetry<T>(
+    caller: "reply" | "other",
+    signal: AbortSignal | undefined,
+    fn: (conn: CodexConnection) => Promise<T>,
+    opts?: { touchIdle?: boolean; noSpawn?: boolean },
+  ): Promise<T> {
+    if (opts?.noSpawn) {
+      // Background polls answer from a healthy live server only: server() could retire it (age, version,
+      // credentials) and spawn another, and a control-timeout retry would spawn one too.
+      const current = live
+      if (
+        replacing || !current || current.conn.closed || current.draining || current.poisoned || current.closing ||
+        processReuseDecision(current) !== "reuse"
+      ) {
+        throw new BackgroundListSkipped("codex has no warm app-server to answer a background poll")
+      }
+      current.reused = true
+      return fn(await current.ready)
+    }
+    const conn = await server(caller, signal, opts)
+    const state = stateByConn.get(conn)
+    try {
+      return await fn(conn)
+    } catch (error) {
+      if (state?.poisoned && !hasActiveWork(conn)) await state.closing
+      if (!shouldRetryControlTimeout(error, Boolean(state?.reused), signal)) throw error
+      const fresh = await server(caller, signal, opts)
+      return await fn(fresh)
+    }
+  }
+
+  // thread/start | resume | fork reply: the model and effort the thread loaded with (config, or the request's model).
+  function noteThreadSettings(threadId: string, reply: { model?: unknown; reasoningEffort?: unknown }) {
+    ranWith.set(threadId, {
+      ...(typeof reply.model === "string" && reply.model ? { model: reply.model } : {}),
+      ...(typeof reply.reasoningEffort === "string" && reply.reasoningEffort ? { effort: reply.reasoningEffort } : {}),
+    })
+  }
+
+  // The model and effort a thread started in `cwd` gets: config/read, else model/list's isDefault and its
+  // defaultReasoningEffort (for a chosen model, that model's).
+  // The model and effort a thread started in `cwd` gets: config/read, else the last model/list this adapter read
+  // (isDefault and its defaultReasoningEffort; for a chosen model, that model's). No model/list request here: a turn
+  // never waits on paging the catalog (review N1). One answer per cwd for a minute, failures included.
+  async function configDefaults(conn: CodexConnection, cwd: string, model: string | undefined): Promise<{ model?: string; effort?: string }> {
+    const cached = followCache.get(cwd)
+    const read = cached && Date.now() - cached.at < FOLLOW_CACHE_MS
+      ? cached.config
+      : await conn.request("config/read", { cwd, includeLayers: false }, options.effectiveReadTimeoutMs ?? EFFECTIVE_READ_TIMEOUT_MS)
+        .then((answer) => obj(obj(answer).config), (error: unknown) => {
+          console.warn(`codex: config/read for ${cwd} failed: ${errorMessage(error)}`)
+          return {} as Record<string, unknown>
+        })
+    if (followCache.has(cwd)) followCache.delete(cwd)
+    followCache.set(cwd, { at: cached && read === cached.config ? cached.at : Date.now(), config: read })
+    if (followCache.size > 128) {
+      const oldest = followCache.keys().next().value
+      if (oldest !== undefined) followCache.delete(oldest)
+    }
+    const listedDefault = lastCatalog?.find((entry) => entry.isDefault)
+    const followedModel = str(read.model) || listedDefault?.id
+    const target = lastCatalog?.find((entry) => entry.id === (model ?? followedModel))
+    const followedEffort = str(read.model_reasoning_effort) || target?.defaultEffort
+    return { ...(followedModel ? { model: followedModel } : {}), ...(followedEffort ? { effort: followedEffort } : {}) }
+  }
+
+  // Owner decision (2026-12-13): going back to "follow the default" must really follow. A field an earlier turn
+  // overrode and this turn leaves unset is sent as the config default (the catalog's when the config names none).
+  // One attempt only (review N1): when no default can be named the override stays and is reported as it is.
+  // Synchronous unless something must be reverted, so the usual turn keeps no await between setup and registration.
+  function followDefaults(conn: CodexConnection, threadId: string, ctx: AdapterContext): AdapterContext | Promise<AdapterContext> {
+    const sent = overridden.get(threadId) ?? {}
+    const revertModel = !ctx.model && Boolean(sent.model)
+    const revertEffort = !ctx.effort && Boolean(sent.effort)
+    overridden.set(threadId, { model: Boolean(ctx.model), effort: Boolean(ctx.effort) })
+    if (!revertModel && !revertEffort) return ctx
+    return configDefaults(conn, ctx.cwd, ctx.model).then((followed) => {
+      if ((revertModel && !followed.model) || (revertEffort && !followed.effort)) {
+        console.warn(`codex: no default to go back to for ${ctx.cwd}; the thread keeps its last override`)
+      }
+      return {
+        ...ctx,
+        ...(revertModel && followed.model ? { model: followed.model } : {}),
+        ...(revertEffort && followed.effort ? { effort: followed.effort } : {}),
+      }
+    })
+  }
+
+  // This turn's turn/start overrides land on top of what the thread ran with, and stay for later turns.
+  function reportEffective(threadId: string, ctx: AdapterContext) {
+    const prior = ranWith.get(threadId) ?? {}
+    const next = { ...prior, ...(ctx.model ? { model: ctx.model } : {}), ...(ctx.effort ? { effort: ctx.effort } : {}) }
+    ranWith.set(threadId, next)
+    if (next.model || next.effort) void ctx.emit({ type: "effective", ...next })
   }
 
   async function resume(conn: CodexConnection, threadId: string, ctx: AdapterContext) {
@@ -1646,34 +2588,111 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
           if (!resolved || !probe.approvalPolicy) throw new Error("codex native policy cannot be represented by thread/resume; review native sandbox settings")
           nativePolicy = { approvalPolicy: probe.approvalPolicy, sandbox: resolved, ...(probe.approvalsReviewer ? { approvalsReviewer: probe.approvalsReviewer } : {}) }
         } finally {
-          await conn.request("thread/unsubscribe", { threadId: probeId })
+          await conn.request("thread/unsubscribe", { threadId: probeId }).catch(() => {})
         }
       }
     }
     const resumed = obj(await conn.request("thread/resume", { threadId, excludeTurns: true, ...threadSettings(ctx), ...nativePolicy }))
+    const resumedId = obj(resumed.thread).id
+    if (ctx.requireNativeSession && resumedId !== threadId) {
+      throw new Error("Codex did not confirm the original thread. Reopen it on the computer and try again.")
+    }
     if (typeof resumed.model === "string") modelOf.set(threadId, resumed.model)
     if (typeof resumed.reasoningEffort === "string") effortOf.set(threadId, resumed.reasoningEffort)
+    noteThreadSettings(threadId, resumed)
     conn.loaded.add(threadId)
+    unsubscribedThreads.get(conn)?.delete(threadId)
+  }
+
+  async function releaseRetiringWriter(conn: CodexConnection, threadId: string, ctx: AdapterContext): Promise<boolean> {
+    const retiring = [...drainingStates].map((state) => state.conn).filter((old) => old !== conn && !old.closed)
+    if (retiring.length === 0) return false
+    const { signal, sessionId } = ctx
+    if (!options.lockHolders && !Bun.which("lsof")) {
+      lifecycleLog?.recordHandoff(options.spec.id, sessionId, "waiting", retiring[0]?.pid)
+      await waitForProcessRelease(() => retiring.every((old) => old.closed), signal)
+      lifecycleLog?.recordHandoff(options.spec.id, sessionId, "released", conn.pid)
+      return true
+    }
+    let waited = false
+    const startedAt = performance.now()
+    const maxDeadline = startedAt + writerReleaseMaxTimeoutMs
+    let pollDelayMs = writerReleasePollMs
+    while (true) {
+      signal.throwIfAborted()
+      const activeRetiring = retiring.filter((old) => !old.closed)
+      const inMemoryOwners = activeRetiring.filter(
+        (old) => old.loaded.has(threadId) || Boolean(unloading.get(old)?.has(threadId)),
+      )
+      // Skip spawning lsof while retiring connections still report the thread loaded or unloading in memory.
+      let owners = inMemoryOwners
+      if (owners.length === 0 && activeRetiring.length > 0) {
+        const pids = options.lockHolders
+          ? (await options.lockHolders([threadId], conn.configRoot)).get(threadId)
+          : (await lsofLockHolders([threadId], conn.configRoot, {
+              pids: activeRetiring.map((old) => old.pid),
+              signal,
+            })).get(threadId)
+        owners = activeRetiring.filter((old) => pids?.includes(old.pid))
+      }
+      if (owners.length === 0) {
+        for (const old of retiring) unsubscribedThreads.get(old)?.delete(threadId)
+        if (waited) lifecycleLog?.recordHandoff(options.spec.id, sessionId, "released", conn.pid)
+        return waited
+      }
+      if (!waited) {
+        lifecycleLog?.recordHandoff(options.spec.id, sessionId, "waiting", owners[0]?.pid)
+        waited = true
+      }
+      for (const old of owners) {
+        if (turns.get(threadId)?.conn === old || lateAsks.get(threadId)?.some((ask) => ask.conn === old)) continue
+        if (claimedByAnother(old, threadId, {}) || stateByConn.get(old)?.closing) continue
+        await waitUntilSettledOrAbort(unloadThread(old, threadId), signal)
+        signal.throwIfAborted()
+      }
+      let deadline = startedAt + writerReleaseTimeoutMs
+      for (const old of owners) {
+        const unsubscribedAt = unsubscribedThreads.get(old)?.get(threadId)?.unsubscribedAt
+        if (unsubscribedAt !== undefined) {
+          deadline = Math.max(deadline, Math.min(maxDeadline, unsubscribedAt + unsubscribeGraceTimeoutMs))
+        }
+      }
+      if (performance.now() >= deadline) {
+        throw new Error("The retiring Codex process is still writing this session. The message was not started.")
+      }
+      await sleepOrAbort(pollDelayMs, signal)
+      if (options.writerReleasePollMs === undefined) pollDelayMs = Math.min(1_000, pollDelayMs * 2)
+    }
   }
 
   // `forked`: the thread is a thread/fork of ctx.forkFrom, so the copy's history is already in it.
   async function openThread(conn: CodexConnection, ctx: AdapterContext): Promise<{ threadId: string; forked: boolean }> {
     if (ctx.nativeId) {
-      await unloading.get(conn)?.get(ctx.nativeId)
-      if (conn.loaded.has(ctx.nativeId) && ctx.permissionMode === "native" && permissionOf.get(ctx.nativeId) !== "native") {
-        await unloadThread(conn, ctx.nativeId)
+      const threadId = ctx.nativeId
+      await unloading.get(conn)?.get(threadId)
+      const transferred = !conn.loaded.has(threadId) && await releaseRetiringWriter(conn, threadId, ctx)
+      ctx.signal.throwIfAborted()
+      if (transferred) ctx = { ...ctx, requireNativeSession: true }
+      if (ctx.requireNativeSession) {
+        const holders = await (options.lockHolders ?? lsofLockHolders)([threadId], conn.configRoot)
+        if (holders.get(threadId)?.some((pid) => pid !== conn.pid)) {
+          throw copyError(phoneCopy.nativeWriterBusy())
+        }
       }
-      if (conn.loaded.has(ctx.nativeId)) {
-        permissionOf.set(ctx.nativeId, ctx.permissionMode)
-        return { threadId: ctx.nativeId, forked: false }
+      if (conn.loaded.has(threadId) && ctx.permissionMode === "native" && permissionOf.get(threadId) !== "native") {
+        await unloadThread(conn, threadId)
+      }
+      if (conn.loaded.has(threadId)) {
+        permissionOf.set(threadId, ctx.permissionMode)
+        return { threadId, forked: false }
       }
       try {
-        await resume(conn, ctx.nativeId, ctx)
-        permissionOf.set(ctx.nativeId, ctx.permissionMode)
-        return { threadId: ctx.nativeId, forked: false }
+        await resume(conn, threadId, ctx)
+        permissionOf.set(threadId, ctx.permissionMode)
+        return { threadId, forked: false }
       } catch (error) {
         // The rollout is gone (deleted elsewhere): continue on a fresh thread instead of failing every turn.
-        if (!isMissingThread(error)) throw error
+        if (ctx.requireNativeSession || !isMissingThread(error)) throw error
       }
     } else if (ctx.forkFrom) {
       try {
@@ -1685,8 +2704,10 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
         const threadId = forked.thread?.id
         if (typeof threadId === "string" && threadId) {
           conn.loaded.add(threadId)
+          unsubscribedThreads.get(conn)?.delete(threadId)
           if (typeof forked.model === "string") modelOf.set(threadId, forked.model)
           if (typeof forked.reasoningEffort === "string") effortOf.set(threadId, forked.reasoningEffort)
+          noteThreadSettings(threadId, forked)
           ctx.emit({ type: "native", nativeId: threadId })
           return { threadId, forked: true }
         }
@@ -1699,8 +2720,10 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     const threadId = started.thread?.id
     if (typeof threadId !== "string" || !threadId) throw new Error(`codex thread/start returned no thread id: ${JSON.stringify(started)}`)
     conn.loaded.add(threadId)
+    unsubscribedThreads.get(conn)?.delete(threadId)
     if (typeof started.model === "string") modelOf.set(threadId, started.model)
     if (typeof started.reasoningEffort === "string") effortOf.set(threadId, started.reasoningEffort)
+    noteThreadSettings(threadId, started)
     permissionOf.set(threadId, ctx.permissionMode)
     ctx.emit({ type: "native", nativeId: threadId })
     return { threadId, forked: false }
@@ -1708,48 +2731,58 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
   return {
     spec: options.spec,
+    tracksGenerationSubmission: true,
     async diagnostics(cwd, nativeId) {
       const conn = await server("other")
-      return readCodexDiagnostics((method, params) => conn.request(method, params, 20_000), cwd,
-        conn.configRoot ?? process.env.CODEX_HOME ?? join(homedir(), ".codex"), nativeId)
+      try {
+        return await readCodexDiagnostics((method, params) => conn.request(method, params, 20_000), cwd,
+          conn.configRoot ?? process.env.CODEX_HOME ?? join(homedir(), ".codex"), nativeId)
+      } finally {
+        if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
+      }
     },
     async listCommands(cwd) {
       const conn = await server("other")
-      let response: unknown
       try {
-        response = await conn.request("skills/list", { cwds: [cwd], forceReload: true })
-      } catch (error) {
-        if (error instanceof RpcError && (error.code === -32601 || /unknown variant|method not found/i.test(error.message))) {
-          return codexCommands()
+        let response: unknown
+        try {
+          response = await conn.request("skills/list", { cwds: [cwd], forceReload: true })
+        } catch (error) {
+          if (error instanceof RpcError && (error.code === -32601 || /unknown variant|method not found/i.test(error.message))) {
+            return codexCommands()
+          }
+          throw error
         }
-        throw error
-      }
-      const invalid = () => new Error(`codex skills/list returned invalid metadata for ${cwd}`)
-      if (!response || typeof response !== "object" || !("data" in response) || !Array.isArray(response.data)) throw invalid()
-      const commands = new Map<string, AgentCommand>()
-      for (const entry of response.data) {
-        if (!entry || typeof entry !== "object" || !Array.isArray(entry.skills) || !Array.isArray(entry.errors)) throw invalid()
-        for (const error of entry.errors) console.warn(`rudderd: codex skills/list ${cwd}: ${JSON.stringify(error)}`)
-        for (const skill of entry.skills) {
-          if (!skill || typeof skill !== "object" || typeof skill.name !== "string" || !skill.name ||
-              typeof skill.description !== "string" || typeof skill.enabled !== "boolean" || typeof skill.scope !== "string" ||
-              (skill.pluginId != null && typeof skill.pluginId !== "string")) throw invalid()
-          if (!skill.enabled) continue
-          const plugin = skill.pluginId?.split("@")[0]
-          const name = plugin && !skill.name.startsWith(`${plugin}:`) ? `${plugin}:${skill.name}` : skill.name
-          if (!commands.has(name)) commands.set(name, {
-            name, insert: `$${name}`, kind: "skill", description: skill.description,
-            source: plugin ? `plugin:${plugin}` : skill.scope === "repo" ? "project" : skill.scope === "user" ? "user" : "agent",
-          })
+        const invalid = () => new Error(`codex skills/list returned invalid metadata for ${cwd}`)
+        if (!response || typeof response !== "object" || !("data" in response) || !Array.isArray(response.data)) throw invalid()
+        const commands = new Map<string, AgentCommand>()
+        for (const entry of response.data) {
+          if (!entry || typeof entry !== "object" || !Array.isArray(entry.skills) || !Array.isArray(entry.errors)) throw invalid()
+          for (const error of entry.errors) console.warn(`rudderd: codex skills/list ${cwd}: ${JSON.stringify(error)}`)
+          for (const skill of entry.skills) {
+            if (!skill || typeof skill !== "object" || typeof skill.name !== "string" || !skill.name ||
+                typeof skill.description !== "string" || typeof skill.enabled !== "boolean" || typeof skill.scope !== "string" ||
+                (skill.pluginId != null && typeof skill.pluginId !== "string")) throw invalid()
+            if (!skill.enabled) continue
+            const plugin = skill.pluginId?.split("@")[0]
+            const name = plugin && !skill.name.startsWith(`${plugin}:`) ? `${plugin}:${skill.name}` : skill.name
+            if (!commands.has(name)) commands.set(name, {
+              name, insert: `$${name}`, kind: "skill", description: skill.description,
+              source: plugin ? `plugin:${plugin}` : skill.scope === "repo" ? "project" : skill.scope === "user" ? "user" : "agent",
+            })
+          }
         }
+        return [...commands.values()].sort((a, b) => a.name.localeCompare(b.name))
+      } finally {
+        if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
       }
-      return [...commands.values()].sort((a, b) => a.name.localeCompare(b.name))
     },
     async reply(userText, ctx) {
       let terminalStatus: "completed" | "interrupted" = "completed"
       // A prompt (the user's, or a continuation) lifts a stop's quiet.
       quieted.delete(ctx.sessionId)
       ctx.emit({ type: "status", status: "running" })
+      children.forgetEnded(threadOf.get(ctx.sessionId))
       if (ctx.continuation?.delivery === "buffered") {
         // Opened for a subagent's held approval: answer what is held, send Codex no prompt.
         const threadId = threadOf.get(ctx.sessionId) ?? ctx.nativeId
@@ -1759,83 +2792,125 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ctx.emit({ type: "lifecycle", phase: "terminal", terminalStatus, pendingFinalization: false })
         return
       }
+      const previousThread = ctx.nativeId
+      if (
+        previousThread &&
+        [...drainingStates].some(({ conn }) => conn.loaded.has(previousThread) || unsubscribedThreads.get(conn)?.has(previousThread))
+      ) {
+        // Preserve identity even if admission waits until the old process has already exited.
+        ctx = { ...ctx, requireNativeSession: true }
+      }
       let found!: (turn: CodexTurn | undefined) => void
       const pending = new Promise<CodexTurn | undefined>((resolve) => {
         found = resolve
       })
       sessionTurns.set(ctx.sessionId, pending)
-      const owner = { forgotten: false }
+      const owner: { forgotten: boolean; connection?: CodexConnection } = { forgotten: false }
       sessionSetups.set(ctx.sessionId, owner)
       let turn: CodexTurn | undefined
+      let setup: { conn: CodexConnection; threadId: string; forked: boolean; discarded: boolean } | undefined
       try {
         // A cold start can take seconds; an abort ends the turn now and leaves the setup running for later turns.
-        const setup = await unlessAborted(
+        setup = await unlessAborted(
           (async () => {
             try {
-              const conn = await server("reply")
-              const claims = setupClaims.get(conn) ?? new Map<string, { owner: { forgotten: boolean }; sessionId: string }>()
-              setupClaims.set(conn, claims)
-              // Claim a resumed native thread before suspension, including the gap before its turn is registered.
-              const claim = { owner, sessionId: ctx.sessionId }
-              if (ctx.nativeId) claims.set(ctx.nativeId, claim)
-              let opened: { threadId: string; forked: boolean }
-              try {
-                opened = await openThread(conn, ctx)
-              } catch (error) {
-                if (ctx.nativeId) {
-                  if (claims.get(ctx.nativeId)?.owner === owner) claims.delete(ctx.nativeId)
-                  if (!claimedByAnother(conn, ctx.nativeId, owner)) await unloadThread(conn, ctx.nativeId)
+              return await runWithReusedControlRetry("reply", ctx.signal, async (conn) => {
+                ctx.signal.throwIfAborted()
+                if (live?.conn !== conn || conn.closed) throw new Error("Codex connection changed before the message was started")
+                owner.connection = conn
+                const claims = setupClaims.get(conn) ?? new Map<string, { owner: { forgotten: boolean }; sessionId: string }>()
+                setupClaims.set(conn, claims)
+                // Claim a resumed native thread before suspension, including the gap before its turn is registered.
+                const claim = { owner, sessionId: ctx.sessionId }
+                if (ctx.nativeId) claims.set(ctx.nativeId, claim)
+                let opened: { threadId: string; forked: boolean }
+                try {
+                  opened = await openThread(conn, ctx)
+                } catch (error) {
+                  if (ctx.nativeId) {
+                    if (claims.get(ctx.nativeId)?.owner === owner) claims.delete(ctx.nativeId)
+                    if (!claimedByAnother(conn, ctx.nativeId, owner)) await unloadThread(conn, ctx.nativeId)
+                  }
+                  throw error
                 }
-                throw error
-              }
-              const { threadId, forked } = opened
-              if (threadId !== ctx.nativeId) claims.set(threadId, claim)
-              if (owner.forgotten || sessionSetups.get(ctx.sessionId) !== owner || stopped || live?.conn !== conn) {
-                if (!claimedByAnother(conn, threadId, owner)) await unloadThread(conn, threadId)
-                return { conn, threadId, forked, discarded: true }
-              }
-              threadOf.set(ctx.sessionId, threadId)
-              if (ctx.signal.aborted) restThread(conn, threadId)
-              return { conn, threadId, forked, discarded: false }
+                const { threadId, forked } = opened
+                if (threadId !== ctx.nativeId) claims.set(threadId, claim)
+                const state = stateByConn.get(conn)
+                if (owner.forgotten || sessionSetups.get(ctx.sessionId) !== owner || stopped || conn.closed || state?.poisoned) {
+                  if (!claimedByAnother(conn, threadId, owner)) await unloadThread(conn, threadId)
+                  return { conn, threadId, forked, discarded: true }
+                }
+                threadOf.set(ctx.sessionId, threadId)
+                if (ctx.signal.aborted) restThread(conn, threadId)
+                return { conn, threadId, forked, discarded: false }
+              })
             } finally {
-              if (sessionSetups.get(ctx.sessionId) === owner) sessionSetups.delete(ctx.sessionId)
+              if (ctx.signal.aborted && sessionSetups.get(ctx.sessionId) === owner) sessionSetups.delete(ctx.sessionId)
             }
           })(),
           ctx.signal,
         )
+        if (setup?.discarded && !ctx.signal.aborted && !owner.forgotten) {
+          throw new Error("Codex connection retired before the message was started")
+        }
         if (!setup || setup.discarded || ctx.signal.aborted) {
+          if (setup && !setup.discarded) restThread(setup.conn, setup.threadId)
           ctx.emit({ type: "text", id: `codex:${crypto.randomUUID()}:cancelled`, text: "Cancelled." })
         } else {
           const { conn, threadId, forked } = setup
-          clearTimeout(idleTimers.get(threadId))
-          idleTimers.delete(threadId)
-          turn = new CodexTurn(conn, threadId, ctx, interruptGraceMs, catalogWindow, (method, params, id) => lateApproval(conn, threadId, method, params, id), modelOf.get(threadId), effortOf.get(threadId), options.openUrl ?? openExternalUrl)
-          turns.set(threadId, turn)
-          if (ctx.executionIdentity) owners.set(threadId, { ...ctx.executionIdentity, nativeSessionId: threadId })
-          found(turn)
-          // A prompt that starts first takes the subagent approvals held for this thread.
-          for (const ask of takeLate(threadId)) {
-            if (ask.conn === conn) ask.resolve(turn.approve(ask.method, ask.params, ask.requestId, true))
-            else ask.resolve(NO_REPLY)
+          const priorOverridden = overridden.get(threadId)
+          const following = followDefaults(conn, threadId, ctx)
+          const runCtx = following instanceof Promise ? await unlessAborted(following, ctx.signal) : following
+          if (!runCtx || ctx.signal.aborted) {
+            if (priorOverridden) overridden.set(threadId, priorOverridden)
+            else overridden.delete(threadId)
+            restThread(conn, threadId)
+            ctx.emit({ type: "text", id: `codex:${crypto.randomUUID()}:cancelled`, text: "Cancelled." })
+          } else {
+            reportEffective(threadId, runCtx)
+            clearTimeout(idleTimers.get(threadId))
+            idleTimers.delete(threadId)
+            turn = new CodexTurn(conn, threadId, trackTurnProgress(conn, runCtx), interruptGraceMs, catalogWindow, (method, params, id) => lateApproval(conn, threadId, method, params, id), modelOf.get(threadId), effortOf.get(threadId), options.openUrl ?? openExternalUrl)
+            turns.set(threadId, turn)
+            if (sessionSetups.get(ctx.sessionId) === owner) sessionSetups.delete(ctx.sessionId)
+            if (ctx.executionIdentity) owners.set(threadId, { conn, identity: { ...ctx.executionIdentity, nativeSessionId: threadId } })
+            found(turn)
+            // A prompt that starts first takes the subagent approvals held for this thread.
+            for (const ask of takeLate(threadId)) {
+              if (ask.conn === conn) ask.resolve(turn.approve(ask.method, ask.params, ask.requestId, true))
+              else ask.resolve(NO_REPLY)
+            }
+            const text = ctx.forkFrom && !forked ? withCarryOver(userText, ctx.carryOver) : userText
+            terminalStatus = await turn.run(text, async () => {
+              conn.loaded.delete(threadId)
+              await resume(conn, threadId, ctx)
+            })
           }
-          const text = ctx.forkFrom && !forked ? withCarryOver(userText, ctx.carryOver) : userText
-          terminalStatus = await turn.run(text, async () => {
-            conn.loaded.delete(threadId)
-            await resume(conn, threadId, ctx)
-          })
         }
       } finally {
+        if (sessionSetups.get(ctx.sessionId) === owner) sessionSetups.delete(ctx.sessionId)
+        if (owner.connection) settleDrainingState(owner.connection)
         found(undefined)
         if (sessionTurns.get(ctx.sessionId) === pending) sessionTurns.delete(ctx.sessionId)
         if (turn && turns.get(turn.threadId) === turn) {
           turns.delete(turn.threadId)
-          if (turn.conn.loaded.has(turn.threadId)) restThread(turn.conn, turn.threadId)
+          children.report(turn.threadId)
+          touchState(turn.conn)
+          if (!settleDrainingState(turn.conn) && !stateByConn.get(turn.conn)?.draining) {
+            if (turn.conn.loaded.has(turn.threadId)) restThread(turn.conn, turn.threadId)
+            scheduleProcessIdle(turn.conn)
+          }
+        } else if (setup && !setup.discarded) {
+          touchState(setup.conn)
+          if (!settleDrainingState(setup.conn) && !stateByConn.get(setup.conn)?.draining) {
+            scheduleProcessIdle(setup.conn)
+          }
         }
       }
       ctx.emit({ type: "status", status: "idle" })
       ctx.emit({ type: "lifecycle", phase: "terminal", terminalStatus, pendingFinalization: false })
     },
-    async steer(sessionId, text) {
+    async steer(sessionId, text, images) {
       const turn = await sessionTurns.get(sessionId)
       // A turn whose turn/completed is in takes no steer: Codex would start a new turn from it, not join this one.
       if (!turn || !(await turn.started) || turn.ended || !turn.turnId) return false
@@ -1844,7 +2919,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
           threadId: turn.threadId,
           expectedTurnId: turn.turnId,
           clientUserMessageId: crypto.randomUUID(),
-          input: textInput(text),
+          input: images?.length ? codexTurnInput(text, images) : textInput(text),
         })
         return true
       } catch (error) {
@@ -1857,135 +2932,297 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
       const binary = command[0]
       if (!binary || !Bun.which(binary)) return unavailable(phoneCopy.commandMissing(binary ?? "codex"))
       const conn = await server("other")
-      const result = await conn.request<{ account: unknown; requiresOpenaiAuth: boolean }>("account/read", {})
-      if (result.account || !result.requiresOpenaiAuth) return { available: true }
-      return unavailable(phoneCopy.agentSignedOut("Codex", "codex login"))
+      try {
+        const result = await conn.request<{ account: unknown; requiresOpenaiAuth: boolean }>("account/read", {})
+        if (result.account || !result.requiresOpenaiAuth) return { available: true }
+        return unavailable(phoneCopy.agentSignedOut("Codex", "codex login"))
+      } finally {
+        if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
+      }
+    },
+    // The user config and every project `.codex/config.toml` from the folder up (Codex reads them up to the root).
+    effectiveConfigPaths(cwd) {
+      const paths = [join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml")]
+      for (let dir = cwd, depth = 0; depth < 32; depth++) {
+        paths.push(join(dir, ".codex", "config.toml"))
+        const parent = dirname(dir)
+        if (parent === dir) break
+        dir = parent
+      }
+      return paths
+    },
+    // config/read for the folder: the model and effort a thread started there gets. model/list's isDefault is
+    // OpenAI's catalog default and loses to it (owner's config.toml can name another model).
+    async effectiveSettings({ cwd }) {
+      return runWithReusedControlRetry("other", undefined, async (conn) => {
+        try {
+          const config = obj(obj(await conn.request("config/read", { cwd, includeLayers: false }, options.effectiveReadTimeoutMs ?? EFFECTIVE_READ_TIMEOUT_MS)).config)
+          const model = str(config.model)
+          const effort = str(config.model_reasoning_effort)
+          touchState(conn)
+          if (!model && !effort) return undefined
+          return { ...(model ? { model } : {}), ...(effort ? { effort } : {}), source: "config" as const }
+        } finally {
+          if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
+        }
+      })
     },
     async listModels() {
-      const conn = await server("other")
-      const models: AgentModel[] = []
-      let cursor: string | null = null
-      for (let page = 0; page < 20; page++) {
-        const result: ModelPage = await conn.request<ModelPage>("model/list", cursor ? { cursor } : {})
-        for (const model of result.data) {
-          if (model.hidden) continue
-          models.push({
-            id: model.id,
-            label: model.displayName || model.id,
-            efforts: (model.supportedReasoningEfforts ?? []).map((effort) => effort.reasoningEffort),
-            ...(model.defaultReasoningEffort ? { defaultEffort: model.defaultReasoningEffort } : {}),
-            ...(model.isDefault ? { isDefault: true } : {}),
-            ...(model.description ? { description: model.description } : {}),
-            ...publishedSpeeds(model),
-          })
+      return runWithReusedControlRetry("other", undefined, async (conn) => {
+        try {
+          const models: AgentModel[] = []
+          let cursor: string | null = null
+          for (let page = 0; page < 20; page++) {
+            const result: ModelPage = await conn.request<ModelPage>("model/list", cursor ? { cursor } : {})
+            for (const model of result.data) {
+              if (model.hidden) continue
+              models.push({
+                id: model.id,
+                label: model.displayName || model.id,
+                efforts: (model.supportedReasoningEfforts ?? []).map((effort) => effort.reasoningEffort),
+                ...(model.defaultReasoningEffort ? { defaultEffort: model.defaultReasoningEffort } : {}),
+                ...(model.isDefault ? { isDefault: true } : {}),
+                ...(model.description ? { description: model.description } : {}),
+                ...publishedSpeeds(model),
+              })
+            }
+            cursor = result.nextCursor
+            if (!cursor) break
+          }
+          touchState(conn)
+          lastCatalog = models
+          return models
+        } finally {
+          if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
         }
-        cursor = result.nextCursor
-        if (!cursor) break
-      }
-      return models
+      })
     },
-    async limits() {
+    async limits(opts?: QuotaReadOptions) {
       const binary = command[0]
       if (!binary || !Bun.which(binary)) return undefined
-      if (!rateLimits || Date.now() - rateLimits.at > RATE_LIMITS_TTL_MS) {
+      if (opts?.force || !rateLimits || Date.now() - rateLimits.readAt > RATE_LIMITS_TTL_MS) {
+        if (!rateRead && opts?.noSpawn) {
+          const current = live
+          const warm =
+            !replacing &&
+            current &&
+            !current.conn.closed &&
+            !current.draining &&
+            !current.poisoned &&
+            !current.closing &&
+            processReuseDecision(current) === "reuse"
+          if (!warm) throw new BackgroundListSkipped("codex has no warm app-server to read limits")
+        }
         rateRead ??= (async () => {
-          const conn = await server("other")
-          const read = await conn.request<RateLimitsRead>("account/rateLimits/read", { excludeResetCreditDetails: true }, RATE_LIMITS_TIMEOUT_MS)
-          rateLimits = { buckets: rateLimitBuckets(read), at: Date.now() }
+          const conn = await server("other", undefined, { touchIdle: !opts?.noSpawn })
+          try {
+            const read = await conn.request<RateLimitsRead>("account/rateLimits/read", { excludeResetCreditDetails: true }, options.rateLimitsTimeoutMs ?? RATE_LIMITS_TIMEOUT_MS)
+            const now = Date.now()
+            rateLimits = { buckets: rateLimitBuckets(read), readAt: now, updatedAt: now }
+          } finally {
+            if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
+          }
         })().finally(() => {
           rateRead = undefined
         })
         try {
           await rateRead
         } catch (error) {
-          // Logged out, API-key login or an old server: keep what an earlier read saw, else report nothing.
+          // Only explicit unsupported / API-key / logged-out JSON-RPC errors mean the account has no rate limits.
+          // Transient spawn, transport, or timeout errors throw when rateLimits is unset so agent-catalog preserves persisted SQLite quota.last across daemon restarts.
           if (!rateLimits) {
+            const unsupported =
+              error instanceof RpcError &&
+              (error.code === -32600 ||
+                error.code === -32601 ||
+                /auth|api[- ]?key|logged out|unsupported|method not found|unknown variant/i.test(error.message))
+            if (!unsupported) throw error
             console.warn(`codex account/rateLimits/read failed: ${errorMessage(error)}`)
             return undefined
           }
         }
       }
-      return rateLimits ? codexQuota(rateLimits.buckets) : undefined
+      return rateLimits ? codexQuota(rateLimits.buckets, rateLimits.updatedAt) : undefined
     },
+    runtimePolicy: options.runtimePolicy,
     forks: true,
+    reportsProgress: true,
     processes() {
-      const conn = live?.conn
-      if (!conn || conn.closed) return []
-      const sessionIds = [...threadOf].filter(([, threadId]) => conn.loaded.has(threadId)).map(([sessionId]) => sessionId)
-      return [{ agent: options.spec.id, pid: conn.pid, sessionIds, shared: true }]
+      const states: CodexConnState[] = []
+      if (live && !live.conn.closed) states.push(live)
+      for (const state of drainingStates) if (!state.conn.closed) states.push(state)
+      return states.map((state) => {
+        const sessionIds =
+          state === live
+            ? [...threadOf].filter(([, threadId]) => state.conn.loaded.has(threadId)).map(([sessionId]) => sessionId)
+            : [...state.conn.loaded]
+        return { agent: options.spec.id, pid: state.conn.pid, sessionIds, shared: true }
+      })
+    },
+    processStats(): ManagedProcessStats[] {
+      const states: CodexConnState[] = []
+      if (live && !live.conn.closed) states.push(live)
+      for (const state of drainingStates) if (!state.conn.closed) states.push(state)
+      return states.map((state) => ({
+        agent: options.spec.id,
+        pid: state.conn.pid,
+        startedAt: state.startedAt,
+        lastActivityAt: state.lastActivityAt,
+          lastTurnProgress: lastTurnProgress(state.conn),
+        ...(state.runningVersion ? { runningVersion: state.runningVersion } : {}),
+        busy: hasActiveWork(state.conn),
+        draining: state.draining !== undefined,
+        poisoned: state.poisoned === true,
+        controlTimeouts: state.controlTimeouts,
+        activeSessions: state.conn.loaded.size,
+      }))
+    },
+    observeProcessMemory(pid, aboveHard, hostPressure) {
+      if (hostPressure !== undefined) observedHostPressure = { value: hostPressure, at: Date.now() }
+      const state = [live, ...drainingStates].find((candidate) => candidate?.conn.pid === pid)
+      if (state) state.aboveHard = aboveHard
+    },
+    async recycleProcess(pid, reason, info) {
+      const candidates: CodexConnState[] = []
+      if (live) candidates.push(live)
+      for (const state of drainingStates) candidates.push(state)
+      const target = candidates.find((state) => state.conn.pid === pid)
+      if (!target) return "missing"
+      return retireState(target, reason, info?.detail, { force: info?.force, rssBytes: info?.rssBytes })
+    },
+    hasLiveProcess() {
+      return Boolean(live && !live.conn.closed && !live.draining && !live.poisoned && !live.closing)
     },
     // Session handoff P2a: interactive threads (cli / vscode), never Rudder's own (originator "rudder"), never one whose
     // folder is gone. A thread whose writer lock another process holds is loaded there and is only listed.
-    async listExternal({ since, limit }) {
+    async listExternal({ since, limit, signal, background }) {
       if (!command[0] || !Bun.which(command[0])) throw new HandoffUnsupported("not_installed", `${command[0] ?? "codex"} is not installed`)
-      const conn = await server("other")
-      const kept: ListedThread[] = []
-      let cursor: string | undefined
-      for (let page = 0; page < HANDOFF_PAGES && kept.length < limit; page += 1) {
-        const result = await conn.request<{ data?: ListedThread[]; nextCursor?: string | null }>("thread/list", {
-          sourceKinds: ["cli", "vscode"],
-          sortKey: "updated_at",
-          limit: HANDOFF_PAGE,
-          ...(cursor ? { cursor } : {}),
-        })
-        const threads = Array.isArray(result?.data) ? result.data : []
-        let older = false
-        for (const thread of threads) {
-          if (typeof thread?.id !== "string" || typeof thread.cwd !== "string") continue
-          if ((thread.updatedAt ?? 0) * 1000 < since) {
-            older = true
-            break
+      return runWithReusedControlRetry("other", signal, async (conn) => {
+        try {
+          const kept: ListedThread[] = []
+          let cursor: string | undefined
+          for (let page = 0; page < HANDOFF_PAGES && kept.length < limit; page += 1) {
+            const result = await conn.request<{ data?: ListedThread[]; nextCursor?: string | null }>(
+              "thread/list",
+              {
+                sourceKinds: ["cli", "vscode"],
+                sortKey: "updated_at",
+                limit: HANDOFF_PAGE,
+                ...(cursor ? { cursor } : {}),
+              },
+              { timeoutMs: listTimeoutMs, signal },
+            )
+            const threads = Array.isArray(result?.data) ? result.data : []
+            let older = false
+            const candidates: ListedThread[] = []
+            for (const thread of threads) {
+              if (typeof thread?.id !== "string" || typeof thread.cwd !== "string") continue
+              if ((thread.updatedAt ?? 0) * 1000 < since) {
+                older = true
+                break
+              }
+              if (thread.originator === "rudder") continue
+              candidates.push(thread)
+            }
+            const folders = [...new Set(candidates.map((thread) => thread.cwd!))]
+            const found = new Map(await Promise.all(folders.map(async (folder) => [folder, await existsWithin(folder)] as const)))
+            for (const thread of candidates) {
+              if (!found.get(thread.cwd!)) continue
+              kept.push(thread)
+              if (kept.length >= limit) break
+            }
+            cursor = typeof result?.nextCursor === "string" ? result.nextCursor : undefined
+            if (older || !cursor) break
           }
-          if (thread.originator === "rudder" || !existsSync(thread.cwd)) continue
-          kept.push(thread)
-          if (kept.length >= limit) break
+          const holders = await (options.lockHolders ?? lsofLockHolders)(kept.map((thread) => thread.id), conn.configRoot).catch((error: unknown) => {
+            console.warn(`rudderd: codex thread lock check failed: ${errorMessage(error)}`)
+            return new Map<string, number[]>()
+          })
+          const configRoot = conn.configRoot ?? process.env.CODEX_HOME ?? join(homedir(), ".codex")
+          if (!background) touchState(conn)
+          return kept.map((thread): ExternalSession => {
+            const elsewhere = (holders.get(thread.id) ?? []).some((pid) => pid !== conn.pid)
+            const preview = thread.preview?.trim() || undefined
+            return {
+              nativeId: thread.id,
+              title: thread.name?.trim() || preview?.split("\n")[0] || "",
+              cwd: thread.cwd!,
+              updatedAt: (thread.updatedAt ?? 0) * 1000,
+              ...(preview ? { preview, hasHistory: true } : {}),
+              ...(elsewhere ? { inUse: true } : {}),
+              readSettings: () => savedCodexSettings(thread, configRoot),
+            }
+          })
+        } finally {
+          if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
         }
-        cursor = typeof result?.nextCursor === "string" ? result.nextCursor : undefined
-        if (older || !cursor) break
+      }, { touchIdle: !background, noSpawn: background })
+    },
+    async externalInUse(nativeId) {
+      const conn = await server("other")
+      try {
+        const holders = await (options.lockHolders ?? lsofLockHolders)([nativeId], conn.configRoot)
+        return (holders.get(nativeId) ?? []).some((pid) => pid !== conn.pid)
+      } finally {
+        if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
       }
-      const holders = await (options.lockHolders ?? lsofLockHolders)(kept.map((thread) => thread.id)).catch((error: unknown) => {
-        console.warn(`rudderd: codex thread lock check failed: ${errorMessage(error)}`)
-        return new Map<string, number[]>()
-      })
-      return kept.map((thread): ExternalSession => {
-        const elsewhere = (holders.get(thread.id) ?? []).some((pid) => pid !== conn.pid)
-        const preview = thread.preview?.trim() || undefined
-        return {
-          nativeId: thread.id,
-          title: thread.name?.trim() || preview?.split("\n")[0] || "",
-          cwd: thread.cwd!,
-          updatedAt: (thread.updatedAt ?? 0) * 1000,
-          ...(preview ? { preview } : {}),
-          ...(elsewhere ? { inUse: true } : {}),
+    },
+    async observeExternal(nativeId, olderCursor) {
+      return runWithReusedControlRetry("other", undefined, async (conn) => {
+        try {
+          const result = await conn.request<{ data?: Array<{ item?: ThreadItem }>; nextCursor?: string | null }>("thread/items/list", {
+            threadId: nativeId,
+            sortDirection: "desc",
+            limit: 20,
+            ...(olderCursor ? { cursor: olderCursor } : {}),
+          }, 5000)
+          if (!Array.isArray(result?.data)) throw new Error("Codex returned no history page for the original thread")
+          const holders = await (options.lockHolders ?? lsofLockHolders)([nativeId], conn.configRoot)
+          touchState(conn)
+          return {
+            entries: result.data.slice().reverse().flatMap((entry) => entry?.item ? codexHistoryEntries(nativeId, entry.item) : []),
+            ...(typeof result.nextCursor === "string" && result.nextCursor ? { olderCursor: result.nextCursor } : {}),
+            inUse: (holders.get(nativeId) ?? []).some((pid) => pid !== conn.pid),
+          }
+        } finally {
+          if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
         }
       })
     },
     // Reads the thread without loading it into this process (thread/items/list works on an unloaded thread).
     async readExternal(nativeId) {
-      const conn = await server("other")
-      // Checked again at import: the thread may have been opened since the list.
-      const holders = await (options.lockHolders ?? lsofLockHolders)([nativeId]).catch(() => new Map<string, number[]>())
-      if ((holders.get(nativeId) ?? []).some((pid) => pid !== conn.pid)) {
-        throw Object.assign(new Error(`codex thread ${nativeId} is loaded by another process on this computer`), { code: "in_use" })
-      }
-      const entries: HistoryEntry[] = []
-      const visited = new Set<string>()
-      let cursor: string | undefined
-      for (let page = 0; page < HISTORY_PAGES; page += 1) {
-        const result = await conn.request<{ data?: Array<{ item?: ThreadItem }>; nextCursor?: string | null }>("thread/items/list", {
-          threadId: nativeId,
-          limit: HISTORY_PAGE,
-          ...(cursor ? { cursor } : {}),
-        })
-        for (const entry of Array.isArray(result?.data) ? result.data : []) {
-          if (entry?.item) entries.push(...codexHistoryEntries(nativeId, entry.item))
+      return runWithReusedControlRetry("other", undefined, async (conn) => {
+        try {
+          // Checked again at import: the thread may have been opened since the list.
+          const holders = await (options.lockHolders ?? lsofLockHolders)([nativeId], conn.configRoot)
+          if ((holders.get(nativeId) ?? []).some((pid) => pid !== conn.pid)) {
+            throw Object.assign(new Error(`codex thread ${nativeId} is loaded by another process on this computer`), { code: "in_use" })
+          }
+          const entries: HistoryEntry[] = []
+          const visited = new Set<string>()
+          let cursor: string | undefined
+          for (let page = 0; page < HISTORY_PAGES; page += 1) {
+            const result = await conn.request<{ data?: Array<{ item?: ThreadItem }>; nextCursor?: string | null }>("thread/items/list", {
+              threadId: nativeId,
+              limit: HISTORY_PAGE,
+              ...(cursor ? { cursor } : {}),
+            })
+            for (const entry of Array.isArray(result?.data) ? result.data : []) {
+              if (entry?.item) entries.push(...codexHistoryEntries(nativeId, entry.item))
+            }
+            cursor = typeof result?.nextCursor === "string" ? result.nextCursor : undefined
+            if (!cursor) {
+              touchState(conn)
+              return { entries }
+            }
+            if (visited.has(cursor)) throw new Error(`codex thread/items/list repeated a cursor for ${nativeId}`)
+            visited.add(cursor)
+          }
+          throw new Error(`codex thread ${nativeId} has more than ${HISTORY_PAGE * HISTORY_PAGES} items`)
+        } finally {
+          if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
         }
-        cursor = typeof result?.nextCursor === "string" ? result.nextCursor : undefined
-        if (!cursor) return entries
-        if (visited.has(cursor)) throw new Error(`codex thread/items/list repeated a cursor for ${nativeId}`)
-        visited.add(cursor)
-      }
-      throw new Error(`codex thread ${nativeId} has more than ${HISTORY_PAGE * HISTORY_PAGES} items`)
+      })
     },
     // thread/revert (app-server 0.165) only works on a thread loaded in this process. The thread is unloaded after,
     // so the next turn resumes it with that turn's own settings.
@@ -1993,43 +3230,103 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
       if (!cut.beforeTurnId || sessionTurns.has(sessionId)) return false
       const conn = await server("other")
       try {
-        if (!conn.loaded.has(cut.nativeId)) await conn.request("thread/resume", { threadId: cut.nativeId, excludeTurns: true })
+        await unloading.get(conn)?.get(cut.nativeId)
+        if (!conn.loaded.has(cut.nativeId)) {
+          await conn.request("thread/resume", { threadId: cut.nativeId, excludeTurns: true })
+          conn.loaded.add(cut.nativeId)
+        }
         await conn.request("thread/revert", { threadId: cut.nativeId, beforeTurnId: cut.beforeTurnId })
       } catch (error) {
         // An older app-server without thread/revert, a thread or turn it no longer has: the daemon carries over.
         if (error instanceof RpcError) return false
         throw error
       } finally {
-        conn.loaded.delete(cut.nativeId)
+        await unloadThread(conn, cut.nativeId)
         conn.totals.delete(cut.nativeId)
+        touchState(conn)
+        if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
       }
       return true
     },
     setContinuationSink(sink) {
       continuationSink = sink
     },
+    setLeftRunningSink(sink) {
+      children.sink = sink
+    },
+    async stopBackground(sessionId) {
+      return children.stop(threadOf.get(sessionId), (conn, threadId, turnId) => conn.request("turn/interrupt", { threadId, turnId }, 10_000))
+    },
     cancelContinuation(sessionId) {
       quieted.add(sessionId)
       // A stop drops held subagent approvals: the subagent is told no and stops.
       const threadId = threadOf.get(sessionId)
-      if (threadId) for (const ask of takeLate(threadId)) ask.resolve({ decision: "cancel" })
+      if (threadId) {
+        for (const ask of takeLate(threadId)) {
+          ask.resolve({ decision: "cancel" })
+          settleDrainingState(ask.conn)
+        }
+      }
+    },
+    release(sessionId) {
+      const threadId = threadOf.get(sessionId)
+      if (!threadId) return
+      const canUnloadOn = (conn: CodexConnection) =>
+        !conn.closed &&
+        conn.loaded.has(threadId) &&
+        turns.get(threadId)?.conn !== conn &&
+        !(lateAsks.get(threadId)?.some((ask) => ask.conn === conn))
+      const liveConn = live?.conn
+      if (liveConn && canUnloadOn(liveConn)) {
+        threadOf.delete(sessionId)
+        void unloadThread(liveConn, threadId).then(() => {
+          if (live?.conn === liveConn && liveConn.loaded.size === 0 && !hasActiveWork(liveConn) && sessionSetups.size === 0 && !children.keeps(liveConn)) {
+            scheduleProcessIdle(liveConn)
+          }
+        })
+      }
+      for (const state of drainingStates) {
+        if (canUnloadOn(state.conn)) {
+          threadOf.delete(sessionId)
+          void unloadThread(state.conn, threadId)
+        }
+      }
     },
     forget(sessionId) {
+      quieted.delete(sessionId)
       const setup = sessionSetups.get(sessionId)
       if (setup) setup.forgotten = true
       const threadId = threadOf.get(sessionId)
       threadOf.delete(sessionId)
-      if (!threadId || !live) return
-      void unloadThread(live.conn, threadId)
+      if (!threadId) return
+      if (live) void unloadThread(live.conn, threadId)
+      for (const state of drainingStates) {
+        if (state.conn.loaded.has(threadId)) void unloadThread(state.conn, threadId)
+      }
+      if (!isThreadOwnedElsewhere(undefined, threadId)) {
+        clearTimeout(idleTimers.get(threadId))
+        idleTimers.delete(threadId)
+        idleTimerOwner.delete(threadId)
+        permissionOf.delete(threadId)
+        modelOf.delete(threadId)
+        effortOf.delete(threadId)
+        ranWith.delete(threadId)
+        overridden.delete(threadId)
+      }
     },
     async dispose() {
       stopped = true
       const pending = replacing
       const conn = live?.conn
+      if (live) clearTimeout(live.idleTimer)
       live = undefined
       for (const timer of idleTimers.values()) clearTimeout(timer)
       idleTimers.clear()
-      await conn?.dispose()
+      idleTimerOwner.clear()
+      const draining = [...drainingStates]
+      drainingStates.clear()
+      for (const state of draining) clearTimeout(state.idleTimer)
+      await Promise.all([conn?.dispose(), ...draining.map((state) => state.conn.dispose())])
       if (!pending) return
       try {
         await pending

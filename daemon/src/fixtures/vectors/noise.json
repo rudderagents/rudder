@@ -1,0 +1,53 @@
+{
+  "official": {
+    "prologue": "4a6f686e2047616c74",
+    "psk": "54686973206973206d7920417573747269616e20706572737065637469766521",
+    "initEphemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+    "respEphemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+    "handshakeHash": "9f3b1f9afd7767767b5b9d1069844a6154fdbdcc36dfb3e31c0fffc5c973d530",
+    "messages": [
+      [
+        "4c756477696720766f6e204d69736573",
+        "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79447c37a89fc17813788d30df2d59501d6066f5f8aecc3406bbd9829f2d24a531b1"
+      ],
+      [
+        "4d757272617920526f746862617264",
+        "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088432f29d79368ef9de4e1ae7a362fb05bf0ad668e026bf5714554497b3a720461"
+      ],
+      [
+        "462e20412e20486179656b",
+        "7c01e898a6201f36aecee532e29cd0b7f8ffa29d3366ad0dce39a6"
+      ],
+      [
+        "4361726c204d656e676572",
+        "a9ff535aace3db6a1da1a7fb00fe2de2622bb373abad9fb42c00e0"
+      ],
+      [
+        "4a65616e2d426170746973746520536179",
+        "6cfc49a3e65472edc2d0152abe5ce950170a8a47c959f30bd48b5f0aacf29adbfd"
+      ],
+      [
+        "457567656e2042f6686d20766f6e2042617765726b",
+        "9bc86e6d974ed21ba04604a94aa68de21677eb409ead070c0cd569b069ee19ba142aa4c1a9"
+      ]
+    ]
+  },
+  "relay": {
+    "sessionKey": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "relayPsk": "18e3d4824d4ec6cf0ef70834741c79fc7015d7bbb764d0a108028b150cab7f37",
+    "pairingToken": "00112233445566778899aabbccddeeff",
+    "pairingPsk": "55b2f8988115d88bc91077e75db09dca35aff895c1c37b053749dad639525ebf",
+    "slotId": "k5q3hn4rcd2zqmpwt7vbx6yf2a",
+    "deviceId": "8f6c2b9e-1d4a-4c3b-9e7f-2a5d6c8b1e03",
+    "initEphemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+    "respEphemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+    "message1": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944e68dec6f606664c89c6fb55544bec7f4",
+    "message2": "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843a6ef37e40d2def92e7af0915f4521b53",
+    "handshakeHash": "60b16079ce90115bea047fc9ba9e111d3c895949ed1c2384e53dc3f4110d1a30",
+    "hello": "{\"v\":1,\"id\":\"h1\",\"type\":\"invoke\",\"method\":\"hello\",\"params\":{}}",
+    "helloSealed": "ec46552e75b23df2033c25f48897ce12fd7dfe32909fed2291f7d59076127d61d7e9ea38743845eb1653c59532c6e6e1bd0991b20e6f35fbf41ef856c5b4d9ecdb39a6bffe229275ff5416f6265ca3",
+    "bigLength": 70000,
+    "bigSealedSha256": "707fe4817eda34b083c34fc46069f320130335a7caccc08a43fff81cc118a8ee",
+    "bigChunks": 2
+  }
+}

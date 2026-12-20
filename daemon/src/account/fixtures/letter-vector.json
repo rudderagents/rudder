@@ -1,0 +1,9 @@
+{
+  "comment": "Throwaway keys: a letter sealed by the daemon, opened by RudderKit's AccountLetter and by the daemon itself.",
+  "recipientPrivateKey": "MC4CAQAwBQYDK2VuBCIEIFf-EfsuOazZ_5E1WdC7j8qDD-qou-DdQzQb0oNuRcmH",
+  "recipientPrivateRaw": "V_4R-y45rNn_kTVZ0LuPyoMP6qi74N1DNBvSg25FyYc",
+  "recipientPublicKey": "uQvzEzssbVKWSi8L33IPihKmMuYkAYUF91FMJQvf7jY",
+  "senderPublicKey": "j5B6E3FAU0wwUVcIc14R_6jD6KP1NaTJgKZ0F7g4oRs",
+  "letter": "ATDmuvitIuAj4hyXRr_LWVk5JwDtvEHqFwfWx8ekfLg6j5B6E3FAU0wwUVcIc14R_6jD6KP1NaTJgKZ0F7g4oRtgQqp8eeJWHprTPqug2dGWPGcFWC6uqukdY1frMC4XSCYbeIDG5R5rAOSgJ6CxHqc_KwjQ6ed59QOGV_D-SzSG7gaf-kbfJX-4Y5J-CmyMxzwjVO0",
+  "plaintext": "rudder://pair?host=10.0.0.5:7749&fp=0011&token=throwaway"
+}

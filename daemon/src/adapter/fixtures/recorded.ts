@@ -1,11 +1,12 @@
 // r66: reads recordings made by daemon/scripts/record (`<agent>/recorded/<scenario>.jsonl`) for the replay fakes.
 // A recording is a header line, then {"dir": "spawn" | "in" | "out" | "err", ...} in the order things happened; a
-// process restart (resume) starts a new spawn section.
+// process restart (resume) starts a new spawn section. {"dir": "wait", "ms"} is added by hand where the agent really let
+// time pass, so what follows does not land in the same read as what came before.
 import { readFileSync } from "node:fs"
 
 // biome-ignore lint/suspicious/noExplicitAny: recorded CLI frames are arbitrary JSON
 export type Frame = Record<string, any>
-export type RecordedLine = { dir: "in" | "out"; frame: Frame } | { dir: "out"; raw: string } | { dir: "err"; text: string } | { dir: "spawn"; argv: string[] }
+export type RecordedLine = { dir: "in" | "out"; frame: Frame } | { dir: "out"; raw: string } | { dir: "err"; text: string } | { dir: "spawn"; argv: string[] } | { dir: "wait"; ms: number }
 
 export function isRecording(spec: string): boolean {
   const path = parseReplay(spec)[0]?.path

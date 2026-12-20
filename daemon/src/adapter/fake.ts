@@ -1,4 +1,7 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { dirname, resolve, sep } from "node:path"
 import { AgentError } from "./agent-error"
+import { abortableSleep } from "./core/process-utils"
 import { SKILLS } from "../workspace"
 import { CLAUDE_MODES, capabilityModes } from "./modes"
 import {
@@ -55,6 +58,20 @@ export function expandSkill(text: string): string {
   if (!skill) return text
   const rest = match[2]?.trim() ?? ""
   return rest ? `${skill.detail}: ${rest}` : skill.detail
+}
+
+// `edit-files: a.txt src/b.txt` (Mac / simulator checks of the changes card): each file in the session's folder gets a
+// line through an edit tool that names it, so the turn owns the change; the turn then stays running for
+// RUDDER_FAKE_EDIT_HOLD_MS (default 0) so the running card can be seen. Paths outside the folder are skipped.
+const EDIT_PREFIX = /^edit-files[:：]\s*/i
+
+export function looksLikeEdit(text: string): boolean {
+  return EDIT_PREFIX.test(text.trim())
+}
+
+export function fakeEditHoldMs(raw = process.env.RUDDER_FAKE_EDIT_HOLD_MS): number {
+  const value = Number(raw)
+  return Number.isFinite(value) && value > 0 && raw !== undefined && raw !== "" ? value : 0
 }
 
 // Prefixes that make the fake agent ask (simulator checks of the question card, r46):
@@ -181,7 +198,8 @@ export function createFakeAdapter(spec: AgentSpec = FAKE_SPEC): AgentAdapter {
       if (quiet > 0) await sleep(quiet)
       await think(ctx, expanded)
       let sentence: string
-      if (looksLikeQuestion(expanded)) sentence = await askFlow(ctx, expanded)
+      if (looksLikeEdit(expanded)) sentence = await editFlow(ctx, expanded)
+      else if (looksLikeQuestion(expanded)) sentence = await askFlow(ctx, expanded)
       else if (looksLikeCommand(expanded)) sentence = await commandFlow(ctx, expanded, alwaysAllowed)
       else sentence = `Fake Claude heard: ${expanded}`
       if (ctx.signal.aborted) ctx.emit({ type: "text", id, text: "Cancelled.", notice: true })
@@ -219,6 +237,27 @@ async function think(ctx: AdapterContext, text: string) {
     if (ctx.signal.aborted) break
   }
   ctx.emit({ type: "reasoning", id, text: thought, done: true, startedAt })
+}
+
+async function editFlow(ctx: AdapterContext, text: string): Promise<string> {
+  const folder = resolve(ctx.cwd)
+  const names = text.trim().replace(EDIT_PREFIX, "").split(/\s+/).filter(Boolean)
+  let edited = 0
+  for (const name of names) {
+    const path = resolve(folder, name)
+    if (!path.startsWith(folder + sep) || ctx.signal.aborted) continue
+    const oldText = await readFile(path, "utf8").catch(() => undefined)
+    const newText = `${oldText ?? ""}edited by the fake agent\n`
+    const tool = { type: "tool", id: crypto.randomUUID(), tool: "Edit", title: `Edit ${name}`, kind: "edit", detail: path } as const
+    ctx.emit({ ...tool, status: "running" })
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, newText)
+    ctx.emit({ ...tool, status: "completed", diffs: [{ path, ...(oldText === undefined ? {} : { oldText }), newText }] })
+    edited++
+  }
+  const hold = fakeEditHoldMs()
+  if (hold > 0) await abortableSleep(hold, ctx.signal)
+  return `Edited ${edited} files.`
 }
 
 async function askFlow(ctx: AdapterContext, text: string): Promise<string> {

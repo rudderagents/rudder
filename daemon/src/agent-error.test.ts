@@ -8,11 +8,12 @@ import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
 import { WORKSPACE_ROOT } from "./workspace"
+import { scaled } from "./test-support/wait"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(10)
   }
 }
@@ -39,11 +40,29 @@ describe("classifyAgentFailure", () => {
       exitCode: 1,
       detail: "line 4\nline 5\nline 6\nline 7\nline 8\nline 9",
     })
+    expect(classifyAgentFailure("codex", "codex exited (code 137): killed")).toEqual({
+      code: "agent_exited",
+      exitCode: 137,
+      detail: "killed",
+    })
+    expect(classifyAgentFailure("opencode", "opencode exited early (code 2): bad config")).toEqual({
+      code: "agent_exited",
+      exitCode: 2,
+      detail: "bad config",
+    })
     expect(stderrTail("\n\n")).toBeUndefined()
   })
 
   test("anything else stays a plain error", () => {
     expect(classifyAgentFailure("claude", "ENOENT: no such file")).toBeUndefined()
+  })
+
+  test("Antigravity auth errors name the native terminal login command", () => {
+    expect(classifyAgentFailure("antigravity", "Authentication required")).toEqual({
+      code: "auth_required",
+      command: "agy acp --login",
+    })
+    expect(unavailableCode("Authentication required")).toBe("auth_required")
   })
 
   test("detect reasons map to unavailableCode", () => {

@@ -8,6 +8,7 @@
 import { statSync } from "node:fs"
 import { win32 } from "node:path"
 import { type Env, envValue, isWindows } from "./index"
+import { windowsPowerShellEnv } from "./run"
 
 export type CommandKind = "exe" | "batch" | "powershell"
 export type ResolvedCommand = { path: string; kind: CommandKind }
@@ -87,7 +88,8 @@ export function escapeBatchCommand(path: string): string {
   return path.replace(CMD_META, "^$1")
 }
 
-export type SpawnPlan = { argv: string[]; options: { windowsVerbatimArguments?: boolean; windowsHide?: boolean } }
+/** `env`, when set, replaces the caller's environment (Windows PowerShell children: `windowsPowerShellEnv`). */
+export type SpawnPlan = { argv: string[]; options: { windowsVerbatimArguments?: boolean; windowsHide?: boolean }; env?: Env }
 
 /** How to start `argv` on `platform`; null when the command is not on PATH (Windows only: elsewhere Bun reports it). */
 export function planSpawn(
@@ -101,11 +103,15 @@ export function planSpawn(
   const resolved = resolveWindowsCommand(name!, env, exists)
   // Not found: hand Bun the name so its own error ("ENOENT … claude") reaches the phone as before.
   if (!resolved) return { argv, options: { windowsHide: true } }
-  if (resolved.kind === "exe") return { argv: [resolved.path, ...args], options: { windowsHide: true } }
+  if (resolved.kind === "exe") {
+    const plan: SpawnPlan = { argv: [resolved.path, ...args], options: { windowsHide: true } }
+    return /(^|\\)powershell\.exe$/i.test(resolved.path) ? { ...plan, env: windowsPowerShellEnv(env) } : plan
+  }
   if (resolved.kind === "powershell") {
     return {
       argv: ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved.path, ...args],
       options: { windowsHide: true },
+      env: windowsPowerShellEnv(env),
     }
   }
   const line = [escapeBatchCommand(resolved.path), ...args.map(escapeBatchArgument)].join(" ")

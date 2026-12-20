@@ -1,0 +1,503 @@
+{
+  "initial": {
+    "cursor": {
+      "epoch": "E1",
+      "version": 100
+    },
+    "sessions": [
+      {
+        "id": "s1",
+        "title": "原会话",
+        "agent": "claude",
+        "status": "idle",
+        "pinned": false,
+        "archived": false,
+        "unreadCount": 0,
+        "cwd": "/projects/example",
+        "model": "",
+        "effort": "",
+        "permissionMode": "ask",
+        "usage": {},
+        "compactionCount": 0,
+        "scheduledCount": 0,
+        "pending": null,
+        "preview": null,
+        "updatedAt": 1733100000000,
+        "activeAt": 1733100000000,
+        "version": 98,
+        "generation": 0,
+        "lastRev": 0
+      },
+      {
+        "id": "s2",
+        "title": "会话二",
+        "agent": "claude",
+        "status": "idle",
+        "pinned": false,
+        "archived": false,
+        "unreadCount": 0,
+        "cwd": "/projects/example",
+        "model": "",
+        "effort": "",
+        "permissionMode": "ask",
+        "usage": {},
+        "compactionCount": 0,
+        "scheduledCount": 0,
+        "pending": null,
+        "preview": null,
+        "updatedAt": 1733100000000,
+        "activeAt": 1733100000000,
+        "version": 99,
+        "generation": 0,
+        "lastRev": 0
+      },
+      {
+        "id": "s3",
+        "title": "待清理会话",
+        "agent": "claude",
+        "status": "idle",
+        "pinned": false,
+        "archived": false,
+        "unreadCount": 0,
+        "cwd": "/projects/example",
+        "model": "",
+        "effort": "",
+        "permissionMode": "ask",
+        "usage": {},
+        "compactionCount": 0,
+        "scheduledCount": 0,
+        "pending": null,
+        "preview": null,
+        "updatedAt": 1733100000000,
+        "activeAt": 1733100000000,
+        "version": 100,
+        "generation": 0,
+        "lastRev": 0
+      }
+    ]
+  },
+  "pages": {
+    "deltaFirst": {
+      "snapshotId": "snapshot-delta",
+      "mode": "delta",
+      "epoch": "E1",
+      "baseVersion": 100,
+      "targetVersion": 120,
+      "eventWatermark": 500,
+      "index": 0,
+      "records": [
+        {
+          "kind": "upsert",
+          "session": {
+            "id": "s1",
+            "title": "目录同步",
+            "agent": "claude",
+            "status": "idle",
+            "pinned": false,
+            "archived": false,
+            "unreadCount": 0,
+            "cwd": "/projects/example",
+            "model": "",
+            "effort": "",
+            "permissionMode": "ask",
+            "usage": {},
+            "compactionCount": 0,
+            "scheduledCount": 0,
+            "pending": null,
+            "preview": null,
+            "updatedAt": 1733100000000,
+            "activeAt": 1733100000000,
+            "version": 112,
+            "generation": 0,
+            "lastRev": 0
+          }
+        }
+      ],
+      "nextCursor": "next-delta-page"
+    },
+    "deltaLast": {
+      "snapshotId": "snapshot-delta",
+      "mode": "delta",
+      "epoch": "E1",
+      "baseVersion": 100,
+      "targetVersion": 120,
+      "eventWatermark": 500,
+      "index": 1,
+      "records": [
+        {
+          "kind": "upsert",
+          "session": {
+            "id": "s2",
+            "title": "会话二",
+            "agent": "claude",
+            "status": "idle",
+            "pinned": false,
+            "archived": false,
+            "unreadCount": 0,
+            "cwd": "/projects/example",
+            "model": "",
+            "effort": "",
+            "permissionMode": "ask",
+            "usage": {},
+            "compactionCount": 0,
+            "scheduledCount": 0,
+            "pending": null,
+            "preview": null,
+            "updatedAt": 1733100000000,
+            "activeAt": 1733100000000,
+            "version": 120,
+            "generation": 0,
+            "lastRev": 0
+          }
+        },
+        {
+          "kind": "delete",
+          "id": "s3"
+        }
+      ],
+      "nextCursor": null
+    },
+    "emptyFull": {
+      "snapshotId": "snapshot-empty",
+      "mode": "full",
+      "epoch": "E1",
+      "baseVersion": null,
+      "targetVersion": 120,
+      "eventWatermark": 500,
+      "index": 0,
+      "records": [],
+      "nextCursor": null
+    }
+  },
+  "events": {
+    "sameVersionStatus": {
+      "v": 1,
+      "id": "event-501",
+      "type": "event",
+      "name": "session.upsert",
+      "eventId": 501,
+      "payload": {
+        "id": "s1",
+        "title": "目录同步",
+        "agent": "claude",
+        "status": "running",
+        "pinned": false,
+        "archived": false,
+        "unreadCount": 0,
+        "cwd": "/projects/example",
+        "model": "",
+        "effort": "",
+        "permissionMode": "ask",
+        "usage": {},
+        "compactionCount": 0,
+        "scheduledCount": 0,
+        "pending": null,
+        "preview": null,
+        "updatedAt": 1733100000000,
+        "activeAt": 1733100000000,
+        "version": 112,
+        "generation": 0,
+        "lastRev": 0
+      }
+    },
+    "newerRemoval": {
+      "v": 1,
+      "id": "event-502",
+      "type": "event",
+      "name": "session.removed",
+      "eventId": 502,
+      "payload": {
+        "id": "s2",
+        "version": 121
+      }
+    }
+  },
+  "clientCases": [
+    {
+      "name": "completeDelta",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "page": "deltaLast"
+        }
+      ],
+      "expected": {
+        "outcome": "committed",
+        "sessionIds": [
+          "s1",
+          "s2"
+        ],
+        "s1Status": "idle",
+        "cursor": {
+          "epoch": "E1",
+          "version": 120
+        }
+      }
+    },
+    {
+      "name": "emptyFull",
+      "steps": [
+        {
+          "page": "emptyFull"
+        }
+      ],
+      "expected": {
+        "outcome": "committed",
+        "sessionIds": [],
+        "s1Status": null,
+        "cursor": {
+          "epoch": "E1",
+          "version": 120
+        }
+      }
+    },
+    {
+      "name": "overlappingLiveEdits",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "event": "sameVersionStatus"
+        },
+        {
+          "event": "newerRemoval"
+        },
+        {
+          "page": "deltaLast"
+        }
+      ],
+      "expected": {
+        "outcome": "committed",
+        "sessionIds": [
+          "s1"
+        ],
+        "s1Status": "running",
+        "cursor": {
+          "epoch": "E1",
+          "version": 120
+        }
+      }
+    },
+    {
+      "name": "missingLastPage",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "event": "sameVersionStatus"
+        },
+        {
+          "event": "newerRemoval"
+        }
+      ],
+      "expected": {
+        "outcome": "incomplete",
+        "sessionIds": [
+          "s1",
+          "s3"
+        ],
+        "s1Status": "running",
+        "cursor": {
+          "epoch": "E1",
+          "version": 100
+        }
+      }
+    },
+    {
+      "name": "skippedIndex",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "page": "deltaLast",
+          "overrides": {
+            "index": 2
+          }
+        }
+      ],
+      "expected": {
+        "outcome": "rejected",
+        "sessionIds": [
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "s1Status": "idle",
+        "cursor": {
+          "epoch": "E1",
+          "version": 100
+        }
+      }
+    },
+    {
+      "name": "wrongTargetVersion",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "page": "deltaLast",
+          "overrides": {
+            "targetVersion": 121
+          }
+        }
+      ],
+      "expected": {
+        "outcome": "rejected",
+        "sessionIds": [
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "s1Status": "idle",
+        "cursor": {
+          "epoch": "E1",
+          "version": 100
+        }
+      }
+    },
+    {
+      "name": "changedEpoch",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "page": "deltaLast",
+          "overrides": {
+            "epoch": "E2"
+          }
+        }
+      ],
+      "expected": {
+        "outcome": "rejected",
+        "sessionIds": [
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "s1Status": "idle",
+        "cursor": {
+          "epoch": "E1",
+          "version": 100
+        }
+      }
+    },
+    {
+      "name": "upsertAtBase",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "page": "deltaLast",
+          "overrides": {
+            "records": [
+              {
+                "kind": "upsert",
+                "session": {
+                  "id": "s3",
+                  "title": "obsolete",
+                  "agent": "claude",
+                  "status": "running",
+                  "version": 100
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "outcome": "rejected",
+        "sessionIds": [
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "s1Status": "idle",
+        "cursor": {
+          "epoch": "E1",
+          "version": 100
+        },
+        "eventAck": 490
+      }
+    },
+    {
+      "name": "upsertBeforeBase",
+      "steps": [
+        {
+          "page": "deltaFirst"
+        },
+        {
+          "page": "deltaLast",
+          "overrides": {
+            "records": [
+              {
+                "kind": "upsert",
+                "session": {
+                  "id": "s3",
+                  "title": "obsolete",
+                  "agent": "claude",
+                  "status": "running",
+                  "version": 90
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "outcome": "rejected",
+        "sessionIds": [
+          "s1",
+          "s2",
+          "s3"
+        ],
+        "s1Status": "idle",
+        "cursor": {
+          "epoch": "E1",
+          "version": 100
+        },
+        "eventAck": 490
+      }
+    }
+  ],
+  "continuationCases": [
+    {
+      "name": "repeatedCursorReturnsSamePage",
+      "requests": [
+        {
+          "params": {
+            "cursor": "next-delta-page"
+          },
+          "elapsedSincePublishMs": 0,
+          "expectedPage": "deltaLast"
+        },
+        {
+          "params": {
+            "cursor": "next-delta-page"
+          },
+          "elapsedSincePublishMs": 299999,
+          "expectedPage": "deltaLast"
+        }
+      ]
+    },
+    {
+      "name": "cursorExpiresAtFiveMinutes",
+      "requests": [
+        {
+          "params": {
+            "cursor": "next-delta-page"
+          },
+          "elapsedSincePublishMs": 300000,
+          "expectedErrorCode": "directory_snapshot_expired"
+        }
+      ]
+    }
+  ]
+}

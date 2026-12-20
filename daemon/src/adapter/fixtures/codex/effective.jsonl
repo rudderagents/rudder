@@ -1,0 +1,17 @@
+{"expect":"initialize","result":{}}
+{"expect":"initialized"}
+{"expect":"model/list","result":{"data":[{"id":"gpt-6.3-astra","model":"gpt-6.3-astra","displayName":"GPT-6.3-Astra","description":"","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"medium","isDefault":true},{"id":"gpt-6-sol","model":"gpt-6-sol","displayName":"GPT-6-Sol","description":"","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"medium","isDefault":false}],"nextCursor":null}}
+{"expect":"config/read","result":{"config":{"model":"gpt-6-sol","model_provider":null,"model_reasoning_effort":"high","service_tier":"default","profile":null},"origins":{}}}
+{"expect":"thread/start","result":{"thread":{"id":"thr-eff"},"model":"gpt-6-sol","modelProvider":"openai","serviceTier":"default","reasoningEffort":"high"}}
+{"expect":"turn/start","result":{"turn":{"id":"t1","status":"inProgress"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thr-eff","turn":{"id":"t1","status":"completed","error":null}}}}
+{"expect":"turn/start","result":{"turn":{"id":"t2","status":"inProgress"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thr-eff","turn":{"id":"t2","status":"completed","error":null}}}}
+{"expect":"config/read","result":{"config":{"model":"gpt-6-sol","model_provider":null,"model_reasoning_effort":"high","service_tier":"default","profile":null},"origins":{}}}
+{"expect":"turn/start","result":{"turn":{"id":"t3","status":"inProgress"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thr-eff","turn":{"id":"t3","status":"completed","error":null}}}}
+{"expect":"turn/start","result":{"turn":{"id":"t4","status":"inProgress"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thr-eff","turn":{"id":"t4","status":"completed","error":null}}}}
+{"expect":"config/read","result":{"config":{"model":null,"model_reasoning_effort":null},"origins":{}}}
+{"expect":"turn/start","result":{"turn":{"id":"t5","status":"inProgress"}}}
+{"send":{"method":"turn/completed","params":{"threadId":"thr-eff","turn":{"id":"t5","status":"completed","error":null}}}}

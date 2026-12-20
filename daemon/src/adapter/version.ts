@@ -3,7 +3,7 @@
 // start a session instead of printing a version. npx keeps its package spec so the pinned package is asked.
 
 import { realpathSync, statSync } from "node:fs"
-import { planSpawn } from "../platform/spawn"
+import { killTree, planSpawn } from "../platform/spawn"
 
 const SEMVER = /\d+\.\d+(?:\.\d+)?/
 
@@ -23,20 +23,51 @@ export function versionArgv(command: string[]): string[] {
 export async function probeCliVersion(argv: string[], timeoutMs = 2_000): Promise<string | undefined> {
   if (argv.length === 0) return undefined
   const plan = planSpawn(argv)
-  const child = Bun.spawn(plan.argv, {
-    ...plan.options,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
-    signal: AbortSignal.timeout(timeoutMs),
-  })
+  let child: ReturnType<typeof Bun.spawn>
   try {
-    const stdout = await new Response(child.stdout).text()
+    child = Bun.spawn(plan.argv, {
+      ...plan.options,
+      ...(plan.env ? { env: plan.env } : {}),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    })
+  } catch {
+    return undefined
+  }
+  let timedOut = false
+  let killTimer: ReturnType<typeof setTimeout> | undefined
+  const timer = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    timedOut = true
+    if (!killTree(child.pid)) {
+      try {
+        child.kill("SIGTERM")
+      } catch {}
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL")
+        } catch {}
+      }, 250)
+      killTimer.unref?.()
+    }
+  }, timeoutMs)
+  timer.unref?.()
+  try {
+    const stdout = await new Response(child.stdout as ReadableStream).text()
     await child.exited
+    if (timedOut) return undefined
     return firstSemver(stdout)
   } catch {
-    child.kill()
+    if (!killTree(child.pid)) {
+      try {
+        child.kill("SIGKILL")
+      } catch {}
+    }
     return undefined
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(killTimer)
   }
 }
 
@@ -51,9 +82,28 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
+const WHICH_CACHE_TTL_MS = 2_000
+const WHICH_CACHE_MAX = 64
+const whichCache = new Map<string, { at: number; path: string | undefined }>()
+
+function cachedWhich(bin: string): string | undefined {
+  if (bin.includes("/") || bin.includes("\\")) return Bun.which(bin) ?? undefined
+  const now = Date.now()
+  const hit = whichCache.get(bin)
+  if (hit && now - hit.at < WHICH_CACHE_TTL_MS) return hit.path
+  const resolved = Bun.which(bin) ?? undefined
+  whichCache.delete(bin)
+  whichCache.set(bin, { at: now, path: resolved })
+  if (whichCache.size > WHICH_CACHE_MAX) {
+    const oldest = whichCache.keys().next().value
+    if (oldest !== undefined) whichCache.delete(oldest)
+  }
+  return resolved
+}
+
 /** Where `bin` resolves on PATH, symlinks followed (a native installer swaps the link target on update). */
 export function resolvedBinary(bin: string): string | undefined {
-  const found = Bun.which(bin)
+  const found = cachedWhich(bin)
   if (!found) return undefined
   try {
     return realpathSync(found)
@@ -73,12 +123,95 @@ export function binaryStamp(bin: string): string {
   }
 }
 
+function statFingerprint(target: string): string {
+  try {
+    const stat = statSync(target)
+    return `${target}:${stat.ino}:${stat.size}:${stat.mtimeMs}`
+  } catch {
+    return `${target}:missing`
+  }
+}
+
+function pathFingerprint(path: string): string {
+  let target = path
+  try {
+    target = realpathSync(path)
+  } catch {
+    // Keep original path when realpath fails so missing/unlinked files still produce a deterministic stamp.
+  }
+  return statFingerprint(target)
+}
+
+/**
+ * Inode-, size-, and mtime-aware fingerprint for `bin` plus optional companion files (wrappers, unpacked bundles).
+ * Uses a single `Bun.which`, `realpathSync`, and `statSync` on the primary binary and skips redundant lookups.
+ * Returns "" when `bin` does not resolve on PATH.
+ */
+export function binaryFingerprint(bin: string, extraPaths: readonly string[] = []): string {
+  if (!bin) return ""
+  const found = cachedWhich(bin)
+  if (!found) return ""
+  let real = found
+  try {
+    real = realpathSync(found)
+  } catch {}
+  const parts = [found !== real ? `link=${found}` : "", statFingerprint(real), ...extraPaths.map(pathFingerprint)].filter(Boolean)
+  return parts.join("|")
+}
+
+/** True when both running and disk versions are known and refer to different versions. */
+export function versionChanged(running: string | undefined, disk: string | undefined): boolean {
+  const normalize = (value: string | undefined) => {
+    if (!value) return ""
+    return firstSemver(value) ?? value.trim()
+  }
+  const left = normalize(running)
+  const right = normalize(disk)
+  return Boolean(left && right && left !== right)
+}
+
+export type CliVersionTracker = (() => Promise<string | undefined>) & {
+  /** Non-blocking read of the settled disk version, returning undefined if not yet probed or binary changed. */
+  peek(): string | undefined
+  invalidate(): void
+}
+
 // One probe per binary: callers share the promise until the binary changes; a failure stays undefined.
-export function cachedCliVersion(argv: string[], timeoutMs = 2_000): () => Promise<string | undefined> {
-  let cached: { stamp: string; value: Promise<string | undefined> } | undefined
-  return () => {
-    const stamp = argv[0] === "npx" ? "npx" : binaryStamp(argv[0] ?? "")
-    if (cached?.stamp !== stamp) cached = { stamp, value: probeCliVersion(argv, timeoutMs).catch(() => undefined) }
+export function cachedCliVersion(
+  argv: string[],
+  timeoutMs = 2_000,
+  extraPaths?: () => readonly string[],
+): CliVersionTracker {
+  let cached: { stamp: string; value: Promise<string | undefined>; settled?: string } | undefined
+  const currentStamp = () => (argv[0] === "npx" ? "npx" : binaryFingerprint(argv[0] ?? "", extraPaths?.() ?? []))
+  const read = () => {
+    const stamp = currentStamp()
+    if (!cached || cached.stamp !== stamp) {
+      const entry: { stamp: string; value: Promise<string | undefined>; settled?: string } = {
+        stamp,
+        value: Promise.resolve(undefined),
+      }
+      entry.value = probeCliVersion(argv, timeoutMs)
+        .catch(() => undefined)
+        .then((version) => {
+          entry.settled = version
+          return version
+        })
+      cached = entry
+    }
     return cached.value
   }
+  return Object.assign(read, {
+    peek() {
+      const stamp = currentStamp()
+      if (!cached || cached.stamp !== stamp) {
+        cached = undefined
+        return undefined
+      }
+      return cached.settled
+    },
+    invalidate() {
+      cached = undefined
+    },
+  })
 }

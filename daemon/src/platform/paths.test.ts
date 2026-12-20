@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { win32 } from "node:path"
-import { resolveSafe } from "../workspace"
-import { defaultDataDir, envValue, type PathHost, windowsPathProblem } from "./index"
+import { resolveSafe, resolveSafeAsync } from "../workspace"
+import { defaultDataDir, envValue, isUncPath, type PathHost, windowsPathProblem } from "./index"
 
 describe("defaultDataDir", () => {
   test("macOS keeps Application Support", () => {
@@ -30,6 +30,9 @@ describe("windowsPathProblem", () => {
     ["\\\\?\\C:\\Users\\me\\x", "device or verbatim path"],
     ["\\\\.\\PhysicalDrive0", "device or verbatim path"],
     ["//?/C:/x", "device or verbatim path"],
+    ["\\??\\UNC\\host\\share\\x", "device or verbatim path"],
+    ["\\??\\C:\\x", "device or verbatim path"],
+    ["/??/UNC/host/share/x", "device or verbatim path"],
     ["notes.txt:secret", "alternate data stream"],
     ["C:\\Users\\me\\a.txt::$DATA", "alternate data stream"],
     ["proj\\NUL", "reserved device name NUL"],
@@ -107,5 +110,46 @@ describe("resolveSafe on Windows", () => {
   test("a short name cannot reach a hidden folder", () => {
     expect(() => resolveSafe("SSH~1\\id_ed25519", root, host)).toThrow("隐藏文件")
     expect(() => resolveSafe(".ssh\\id_ed25519", root, host)).toThrow("隐藏文件")
+  })
+
+  test("resolveSafeAsyncAgreesWithResolveSafe on the Windows host", async () => {
+    const inputs = [
+      "proj\\a.txt", "c:/users/me/PROJ/a.txt", "proj/new/file.txt", ".", undefined, "..\\Other", "D:\\data\\x.txt", "\\\\nas\\share\\x",
+      "C:\\Users\\Other\\x", "elsewhere\\x.txt", "dangling\\x", "\\\\?\\C:\\Users\\Me\\proj\\a.txt", "proj\\a.txt:hidden", "proj\\NUL",
+      "SSH~1\\id_ed25519", ".ssh\\id_ed25519", "SSH~1",
+    ]
+    for (const input of inputs) {
+      const outcome = async (run: () => string | Promise<string>) => {
+        try {
+          return await run()
+        } catch (error) {
+          return `throws ${(error as Error).message}`
+        }
+      }
+      expect(await outcome(() => resolveSafeAsync(input, root, host))).toBe(await outcome(() => resolveSafe(input, root, host)))
+    }
+  })
+})
+
+describe("isUncPath", () => {
+  test.each([
+    "\\\\evil.example\\share\\a.png",
+    "//evil.example/share/a.png",
+    "\\/evil\\s\\a.png",
+    "/\\evil/s/a.png",
+    "\\\\?\\UNC\\evil.example\\share\\a.png",
+    "\\\\.\\pipe\\x",
+    "  \\\\host\\share",
+  ])("%s names another host or a device", (input) => {
+    expect(isUncPath(input)).toBe(true)
+  })
+
+  test.each(["C:\\a.png", "Z:\\share\\a.png", "c:/a.png", "\\a.png", "/a.png", "a.png", "~/a.png"])("%s is local", (input) => {
+    expect(isUncPath(input)).toBe(false)
+  })
+
+  test("agrees with path.win32 that a UNC path is absolute", () => {
+    expect(win32.isAbsolute("\\\\host\\share\\a.png")).toBe(true)
+    expect(win32.parse("//host/share/a.png").root).toBe("//host/share/")
   })
 })

@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { LateAgentEvents } from "./late-agent-events"
+import { LATE_EVENT_RETENTION_MS, LateAgentEvents } from "./late-agent-events"
 import { Store } from "./store"
 
 function fixture(path = ":memory:") {
@@ -12,7 +13,7 @@ function fixture(path = ":memory:") {
   const identity = { sessionId: session.id, turnId: turn.id, generation: session.generation ?? 0, agentId: "grok", nativeSessionId: "native" }
   store.setTurnExecution(turn.id, identity)
   const published: string[] = []
-  const inbox = new LateAgentEvents(store, row => { published.push(row.id) })
+  const inbox = new LateAgentEvents(store, row => { published.push(row.id) }, { flushMs: 0 })
   const anchor = inbox.register(identity, "task")!
   const event = { identity, eventId: "e1", nativeTaskId: "task", text: "done", complete: true }
   return { store, session, turn, identity, published, inbox, anchor, event }
@@ -47,7 +48,7 @@ test("unproven task, stale generation, and removed anchor stay quarantined", asy
 test("durable inbox recovers before patch and broadcast failure never reapplies text", async () => {
   const f = fixture()
   f.inbox.stage(f.event)
-  const recovered = new LateAgentEvents(f.store, () => { throw new Error("offline") })
+  const recovered = new LateAgentEvents(f.store, () => { throw new Error("offline") }, { flushMs: 0 })
   await expect(recovered.recover()).rejects.toThrow("offline")
   expect(f.store.getMessage(f.anchor.id)!.text).toBe("done")
   const rev = f.store.getMessage(f.anchor.id)!.rev
@@ -125,7 +126,7 @@ test("unorderedAndSnapshotModesSurviveReopen", async () => {
     f.store.db.close()
     const reopened = new Store(path)
     try {
-      const inbox = new LateAgentEvents(reopened, () => {})
+      const inbox = new LateAgentEvents(reopened, () => {}, { flushMs: 0 })
       await inbox.recover()
       expect(reopened.getMessage(f.anchor.id)!.text).toBe("XY")
       const seen = watchHistoryQueries(reopened)
@@ -175,4 +176,96 @@ test("projectionCheckpointFailureRollsBackAnchorAndReceipt", async () => {
     expect(f.store.getMessage(f.anchor.id)!.text).toBe("done")
     expect(f.published).toEqual([f.anchor.id])
   } finally { f.store.db.close() }
+})
+
+function batchFixture(options: { flushMs: number; now?: () => number }) {
+  const f = fixture()
+  const inbox = new LateAgentEvents(f.store, row => { f.published.push(row.id) }, options)
+  return { ...f, inbox }
+}
+
+test("aBurstOfLateChunksWritesTheAnchorOnceAndPublishesOnce", async () => {
+  const f = batchFixture({ flushMs: 20 })
+  const writes: string[] = []
+  const insert = f.store.insertMessage.bind(f.store)
+  f.store.insertMessage = (row => { if (row.id === f.anchor.id) writes.push(row.id); return insert(row) }) as typeof f.store.insertMessage
+  const chunks = Array.from({ length: 50 }, (_, i) => i)
+  const outcomes = await Promise.all(chunks.map(i =>
+    f.inbox.accept({ ...f.event, eventId: `c${i}`, text: `${i},`, mode: "delta", sequence: i })))
+  expect(outcomes.every(outcome => outcome === "patched")).toBe(true)
+  expect(f.store.getMessage(f.anchor.id)!.text).toBe(chunks.map(i => `${i},`).join(""))
+  expect(f.published).toHaveLength(1)
+  expect(writes).toHaveLength(1)
+  f.store.db.close()
+})
+
+test("pruneDropsOldSettledEventsAndKeepsPending", async () => {
+  const created = 1_000_000
+  const f = batchFixture({ flushMs: 0, now: () => created })
+  await f.inbox.accept(f.event)
+  await f.inbox.accept({ ...f.event, eventId: "q", nativeTaskId: "other" })
+  f.inbox.stage({ ...f.event, eventId: "waiting", nativeTaskId: "later" })
+  expect(f.inbox.prune(created + LATE_EVENT_RETENTION_MS)).toBe(0)
+  expect(f.inbox.prune(created + LATE_EVENT_RETENTION_MS + 1)).toBe(2)
+  const left = f.store.db.query("SELECT event_id, status FROM late_agent_events").all()
+  expect(left).toEqual([{ event_id: "waiting", status: "pending" }])
+  f.store.db.close()
+})
+
+test("pruning receipts preserves an anchor against old deltas and replays", async () => {
+  const created = 1_000_000
+  const f = batchFixture({ flushMs: 0, now: () => created })
+  const delta = { ...f.event, mode: "delta" as const, sequence: 2, text: "second" }
+  expect(await f.inbox.accept(delta)).toBe("patched")
+  expect(f.inbox.prune(created + LATE_EVENT_RETENTION_MS + 1)).toBe(1)
+  expect(await f.inbox.accept({ ...delta, eventId: "earlier", sequence: 1, text: "first" })).toBe("quarantined")
+  expect(await f.inbox.accept(delta)).toBe("quarantined")
+  expect(f.store.getMessage(f.anchor.id)?.text).toBe("second")
+  f.store.db.close()
+})
+
+test("deletingASessionRemovesItsLateEventsAndLinks", async () => {
+  const f = fixture()
+  const other = f.store.createSession({ agent: "grok" })
+  await f.inbox.accept(f.event)
+  const count = (table: string) => (f.store.db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n
+  expect([count("late_agent_events"), count("turn_background_links")]).toEqual([1, 1])
+  f.store.deleteSession(other.id)
+  expect([count("late_agent_events"), count("turn_background_links")]).toEqual([1, 1])
+  f.store.deleteSession(f.session.id)
+  expect([count("late_agent_events"), count("turn_background_links")]).toEqual([0, 0])
+  f.store.db.close()
+})
+
+test("pruneKeepsASettledTaskWhileItsNewestRowIsRecent", async () => {
+  let clock = 1_000_000
+  const f = batchFixture({ flushMs: 0, now: () => clock })
+  await f.inbox.accept({ ...f.event, eventId: "old", text: "A", mode: "delta", sequence: 1 })
+  clock += LATE_EVENT_RETENTION_MS + 10
+  await f.inbox.accept({ ...f.event, eventId: "new", text: "B", mode: "delta", sequence: 2 })
+  await f.inbox.accept({ ...f.event, eventId: "idle", nativeTaskId: "other" })
+  expect(f.inbox.prune(clock)).toBe(0)
+  expect(f.inbox.prune(clock + LATE_EVENT_RETENTION_MS + 1)).toBe(3)
+  f.store.db.close()
+})
+
+test("a legacy row migrated without created_at survives the first prune", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-late-legacy-"))
+  try {
+    const path = join(dir, "db.sqlite")
+    const legacy = new Database(path)
+    legacy.exec(`CREATE TABLE late_agent_events (
+      agent_id TEXT NOT NULL, native_session_id TEXT NOT NULL, event_id TEXT NOT NULL,
+      body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', reason TEXT,
+      PRIMARY KEY (agent_id, native_session_id, event_id))`)
+    legacy.query("INSERT INTO late_agent_events(agent_id, native_session_id, event_id, body, status) VALUES ('grok', 'native', 'e1', '{}', 'patched')").run()
+    legacy.close()
+    const store = new Store(path)
+    const inbox = new LateAgentEvents(store, () => {}, { flushMs: 0 })
+    expect(inbox.prune(Date.now() + 1000)).toBe(0)
+    expect(inbox.prune(Date.now() + LATE_EVENT_RETENTION_MS + 60_000)).toBe(1)
+    store.db.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

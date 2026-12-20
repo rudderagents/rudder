@@ -9,6 +9,7 @@ import type { Frame } from "./protocol"
 import { SessionService, type ServiceHooks } from "./session-service"
 import { Store } from "./store"
 import { snapshotTree } from "./turn-changes"
+import { scaled } from "./test-support/wait"
 
 // What happens between `message.send` and the agent adapter's reply(): the agent probe and the working-tree
 // snapshot. A slow probe (a cache past its TTL) and a slow snapshot (a big checkout) must not hold the turn back.
@@ -46,7 +47,7 @@ function repo() {
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(2)
   }
 }
@@ -271,5 +272,42 @@ describe("turn end before its git work", () => {
     expect(h.calls[2]!.ran).toBeGreaterThan(h.calls[1]!.done!)
     expect(h.store.getTurnChanges(h.firstTurn())?.files.map((file) => file.path)).toEqual(["a.txt"])
     expect(h.pushes[0]?.changes?.files).toBe(1)
+  })
+})
+
+describe("early stop before turnId or agent start", () => {
+  test("message.steer cancel without expectedTurnId aborts during pending version/availability probes", async () => {
+    const dir = tempDir("rudder-early-stop-")
+    let replied = false
+    const adapter: AgentAdapter = {
+      spec: { ...FAKE_SPEC, id: "slow-probe", label: "SlowProbe", minimumVersion: "2.0.0" },
+      version: async () => {
+        await Bun.sleep(2_000)
+        return "2.0.0"
+      },
+      detect: async () => {
+        await Bun.sleep(2_000)
+        return { available: true }
+      },
+      reply: async () => {
+        replied = true
+      },
+    }
+    const events: Frame[] = []
+    const store = new Store(":memory:")
+    const service = new SessionService(store, adapter, (frame) => events.push(frame), { workspaceRoot: dir })
+    const session = store.createSession({ agent: "slow-probe", cwd: dir })
+    const sentAt = Date.now()
+    await service.invoke("message.send", { sessionId: session.id, text: "hello" }, "send")
+    const stopFrame = await service.invoke("message.steer", { sessionId: session.id, action: "cancel" }, "stop")
+    expect(stopFrame.type).toBe("result")
+    await waitFor(() => store.getSession(session.id)?.status === "idle")
+    await service.turnSettled(session.id)
+    expect(Date.now() - sentAt).toBeLessThan(800)
+    expect(replied).toBe(false)
+    const turn = store.listLatestTurns()[0]
+    expect(JSON.parse(turn!.outcome!).phase).toBe("interrupted")
+    expect(store.listMessages(session.id).some((m) => m.text === "Cancelled.")).toBe(true)
+    store.db.close()
   })
 })

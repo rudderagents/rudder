@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
-import { collectAgentDiagnostics, readClaudeDiagnostics, readCodexDiagnostics } from "./diagnostics"
+import { collectAgentDiagnostics, collectProcessHealth, readClaudeDiagnostics, readCodexDiagnostics } from "./diagnostics"
 import { RpcError } from "./jsonrpc"
+import { ProcessLifecycleLog } from "./process-supervisor"
 
 test("diagnostics separates configured, connected, failed and disabled MCP servers", async () => {
   const snapshot = await readCodexDiagnostics(async method => {
@@ -58,4 +59,69 @@ test("one missing or credential-bearing diagnostic failure does not suppress a h
   expect(report[0]).toMatchObject({state:"unsupported"})
   expect(report[1]).toMatchObject({state:"failed"})
   expect(JSON.stringify(report)).not.toContain("fixture-secret")
+})
+
+test("collectProcessHealth summarizes live stats and redacted lifecycle events per agent", () => {
+  const lifecycleLog = new ProcessLifecycleLog({ quiet: true })
+  lifecycleLog.record({
+    at: 1000,
+    agent: "antigravity",
+    pid: 4242,
+    reason: "control_timeout",
+    action: "poisoned",
+    runningVersion: "1.5.20",
+    diskVersion: "1.5.22",
+    activeSessions: 1,
+    detail: "Bearer sk-1234567890abcdef123456 timed out",
+  })
+  lifecycleLog.record({
+    at: 2000,
+    agent: "codex",
+    pid: 5252,
+    reason: "idle_retired",
+    action: "closed",
+    activeSessions: 0,
+  })
+  const health = collectProcessHealth(
+    [
+      {
+        processStats: () => [
+          {
+            agent: "antigravity",
+            pid: 4243,
+            startedAt: 1500,
+            lastActivityAt: 1600,
+            runningVersion: "1.5.22",
+            busy: false,
+            draining: false,
+            poisoned: false,
+            controlTimeouts: 0,
+            activeSessions: 0,
+          },
+        ],
+      },
+    ],
+    lifecycleLog,
+    "antigravity",
+  )
+  expect(health.live).toHaveLength(1)
+  expect(health.live[0]?.pid).toBe(4243)
+  expect(health.recentRecycles).toHaveLength(1)
+  expect(health.recentRecycles[0]?.pid).toBe(4242)
+  expect(JSON.stringify(health)).not.toContain("sk-1234567890abcdef123456")
+
+  const allHealth = collectProcessHealth([], lifecycleLog)
+  expect(allHealth.recentRecycles).toHaveLength(2)
+})
+
+test("process diagnostics correlate ownership and submission without exposing raw session IDs", () => {
+  const log = new ProcessLifecycleLog({ quiet: true })
+  log.recordHandoff("codex", "fixture-raw-session-id", "waiting", 421)
+  log.recordHandoff("codex", "fixture-raw-session-id", "released", 422)
+  log.recordHandoff("codex", "fixture-raw-session-id", "submission_claimed")
+  log.recordHandoff("antigravity", "another-session", "waiting", 423)
+  const health = collectProcessHealth([], log, "codex")
+  expect(health.recentHandoffs.map(({ state }) => state)).toEqual(["waiting", "released", "submission_claimed"])
+  expect(new Set(health.recentHandoffs.map(({ session }) => session)).size).toBe(1)
+  expect(JSON.stringify(health)).not.toContain("fixture-raw-session-id")
 })

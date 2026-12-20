@@ -8,6 +8,7 @@ import { fold, matchRanges, normalizeQuery, searchMessages, searchPaged } from "
 import { SessionService } from "./session-service"
 import { phoneCopy } from "./phone-copy"
 import { NOTICE_PAYLOAD, type MessageRow, Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 function row(seq: number, kind: string, role: string, text: string, payload: string | null = null): MessageRow {
   return { id: `m${seq}`, session_id: "s", seq, kind, role, text, payload, created_at: seq }
@@ -20,7 +21,7 @@ function payload(frame: Frame): Record<string, unknown> {
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(10)
   }
 }
@@ -63,7 +64,8 @@ describe("message search matching", () => {
     ])
     // İ lower-cases to two units; the match after it stays on the original offsets.
     expect(matchRanges("İ cache", normalizeQuery("cache"))).toEqual([[2, 5]])
-    // Σ is folded per letter, as before (σ, never the word-final ς).
+    expect(matchRanges("Cafe\u0301", normalizeQuery("é"))).toEqual([[3, 2]])
+    expect(matchRanges("ΟΣ", normalizeQuery("ος"))).toEqual([[0, 2]])
     expect(matchRanges("ΟΔΟΣ", "οδοσ")).toEqual([[0, 4]])
   })
 
@@ -114,6 +116,56 @@ describe("message.search", () => {
     await otherRequest
     expect(searchYielded).toBe(true)
     expect(result.hits).toMatchObject([{ id: "m1", count: 1, ranges: [[65_535, 5]] }])
+  })
+
+  test("SQLite search pages only read metadata and preserve UTF-16 ranges across byte slices", async () => {
+    const h = harness()
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    const prefix = "x".repeat(64 * 1024 - 1)
+    const expected = prefix.length + 2
+    h.store.insertMessage({ id: "slice-1", session_id: id, seq: 1, kind: "text", role: "assistant",
+      text: `${prefix}😀ＣａＣｈｅ\0after`, created_at: 1 })
+    const metadata = h.store.searchPage(id, 0, Number.MAX_SAFE_INTEGER, 20)
+    expect(metadata).toHaveLength(1)
+    expect(Object.hasOwn(metadata[0]!, "text")).toBe(false)
+    expect(Object.hasOwn(metadata[0]!, "payload")).toBe(false)
+    const result = await h.service.invoke("message.search", { sessionId: id, query: "cache" }, "search")
+    expect(result.result).toMatchObject({ hits: [{ id: "slice-1", ranges: [[expected, 5]], count: 1 }] })
+    const afterNull = await h.service.invoke("message.search", { sessionId: id, query: "after" }, "null")
+    expect(afterNull.result).toMatchObject({ hits: [{ id: "slice-1", ranges: [[expected + 6, 5]], count: 1 }] })
+  })
+
+  test("combining accents remain searchable across SQLite read boundaries", async () => {
+    const h = harness()
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    const prefix = "x".repeat(65535)
+    h.store.insertMessage({ id: "accents", session_id: id, seq: 1, kind: "text", role: "assistant",
+      text: prefix + "e\u0301ΟΣ", created_at: 1 })
+    const result = await h.service.invoke("message.search", { sessionId: id, query: "éος" }, "s")
+    expect(result.result).toMatchObject({ hits: [{ ranges: [[65535, 4]] }] })
+  })
+
+  test("an oversized combining sequence stops within a bounded number of SQLite reads", async () => {
+    const h = harness()
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    h.store.insertMessage({ id: "cluster", session_id: id, kind: "text", role: "assistant", text: "a" + "\u0301".repeat(300_000), created_at: 1 })
+    const rows = h.store.searchPage(id, 0, Number.MAX_SAFE_INTEGER, 10)
+    const read = rows[0]!.readSlice
+    let reads = 0
+    rows[0]!.readSlice = (...args) => { reads++; return read(...args) }
+    await expect(searchPaged(() => rows, "b", 1)).rejects.toMatchObject({ code: "search_row_too_large" })
+    expect(reads).toBeLessThanOrEqual(3)
+  })
+
+  test("one stored row that exceeds the byte budget returns an explicit boundary without reading its body", async () => {
+    const h = harness()
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    h.store.insertMessage({ id: "largest", session_id: id, kind: "text", role: "assistant", text: "界".repeat(25), created_at: 1 })
+    const rows = h.store.searchPage(id, 0, Number.MAX_SAFE_INTEGER, 10)
+    expect(rows[0]?.bodyBytes).toBe(75)
+    rows[0]!.readSlice = () => { throw new Error("unexpected read") }
+    await expect(searchPaged(() => rows, "界", 10, { budget: { rows: 10, chars: 74, pageRows: 10, yieldChars: 20 } }))
+      .rejects.toMatchObject({ code: "search_row_too_large" })
   })
 
   test("finds matches across the whole history, below beforeSeq when given", async () => {
@@ -218,7 +270,9 @@ describe("message.search", () => {
     expect(third.hits.map((hit) => hit.id)).toEqual(["m25"])
     // By characters too, and over the protocol: afterSeq goes on from resumeAfterSeq.
     const byChars = await searchPaged(page, "rare", 10, { budget: { ...budget, rows: 1_000, chars: 20 } })
-    expect(byChars).toMatchObject({ truncated: true, resumeAfterSeq: 3 })
+    expect(byChars).toMatchObject({ truncated: true, resumeAfterSeq: 2 })
+    const afterBudget = await searchPaged(page, "rare", 10, { afterSeq: byChars.resumeAfterSeq, budget: { ...budget, chars: 20 } })
+    expect(afterBudget).toMatchObject({ truncated: true, resumeAfterSeq: 4 })
     const resumed = await h.service.invoke("message.search", { sessionId: id, query: "rare", afterSeq: 20 }, "r")
     expect(resumed.result).toEqual({ hits: [expect.objectContaining({ id: "m25", seq: 26 })], truncated: false })
     // The hit limit says where it stopped as well: after the last hit it returned.
@@ -344,6 +398,63 @@ describe("bounded search responses", () => {
       expect(result.hits[0]).toHaveProperty("rangesTruncated", true)
     }
   })
+
+  test("searchPaged offloads long StoredSearchRow from SQLite to cpuPool and falls back on queue_full", async () => {
+    const store = new Store(":memory:")
+    try {
+      const session = store.createSession({ title: "Search Pool", agent: "claude" })
+      const longText = `${"alpha ".repeat(6_000)}needleTarget end`
+      store.insertMessage({
+        id: "stored-long",
+        session_id: session.id,
+        kind: "text",
+        role: "assistant",
+        text: longText,
+        created_at: 100,
+      })
+
+      let execCalls = 0
+      const fakePool = {
+        exec: async (req: { needle: string; items: Array<{ id: string; text: string }> }) => {
+          execCalls += 1
+          return req.items.map((item) => {
+            const idx = item.text.toLowerCase().indexOf(req.needle)
+            return {
+              id: item.id,
+              count: idx >= 0 ? 1 : 0,
+              ranges: idx >= 0 ? [[idx, req.needle.length] as [number, number]] : [],
+              rangesTruncated: false,
+            }
+          })
+        },
+      }
+      const offloaded = await searchPaged(
+        (afterSeq, pageLimit) => store.searchPage(session.id, afterSeq, Number.MAX_SAFE_INTEGER, pageLimit),
+        "needleTarget",
+        50,
+        { cpuPool: fakePool },
+      )
+      expect(execCalls).toBe(1)
+      expect(offloaded.hits).toHaveLength(1)
+      expect(offloaded.hits[0]!.id).toBe("stored-long")
+
+      const fullPool = {
+        exec: async () => {
+          throw Object.assign(new Error("CpuWorkerPool queue full"), { code: "queue_full" })
+        },
+      }
+      const fallback = await searchPaged(
+        (afterSeq, pageLimit) => store.searchPage(session.id, afterSeq, Number.MAX_SAFE_INTEGER, pageLimit),
+        "needleTarget",
+        50,
+        { cpuPool: fullPool },
+      )
+      expect(fallback.hits).toHaveLength(1)
+      expect(fallback.hits[0]!.id).toBe("stored-long")
+    } finally {
+      store.close()
+    }
+  })
 })
 
 describe("permission rules (v48 E)", () => {
@@ -430,5 +541,49 @@ describe("permission rules (v48 E)", () => {
     const after = (await h.service.invoke("permission.rules", { sessionId: id }, "r2")).result as { rules: Array<{ id: string; enabled: boolean }> }
     expect(after.rules).toHaveLength(1)
     expect(after.rules[0]).toMatchObject({ id: rules.rules[0]!.id, enabled: true })
+  })
+
+  test("searchPage inlines bodies <= 64 KiB without readSlice and leaves > 64 KiB rows for sliced streaming", async () => {
+    const h = harness()
+    const id = h.store.createSession({ agent: "fake", cwd: h.dir }).id
+    h.store.insertMessage({
+      id: "inline-small",
+      session_id: id,
+      seq: 1,
+      kind: "text",
+      role: "assistant",
+      text: "alpha needle inline",
+      created_at: 1,
+    })
+    h.store.insertMessage({
+      id: "slice-large",
+      session_id: id,
+      seq: 2,
+      kind: "text",
+      role: "assistant",
+      text: `${"a".repeat(70_000)}needle_large`,
+      created_at: 2,
+    })
+    const rows = h.store.searchPage(id, 0, Number.MAX_SAFE_INTEGER, 10)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.id).toBe("inline-small")
+    expect(rows[0]!.body).toBeInstanceOf(Uint8Array)
+    expect(Buffer.from(rows[0]!.body!).toString("utf8")).toBe("alpha needle inline")
+    expect(rows[1]!.id).toBe("slice-large")
+    expect(rows[1]!.body).toBeUndefined()
+
+    let sliceReads = 0
+    for (const row of rows) {
+      const orig = row.readSlice
+      row.readSlice = (offset, length) => {
+        sliceReads += 1
+        return orig(offset, length)
+      }
+    }
+    const found = await searchPaged(() => rows, "needle", 10)
+    expect(found.hits.map((hit) => hit.id)).toEqual(["inline-small", "slice-large"])
+    // Only the >64 KiB row invokes readSlice; the inline <=64 KiB row runs 0 slice queries.
+    expect(sliceReads).toBeGreaterThanOrEqual(1)
+    expect(sliceReads).toBeLessThanOrEqual(2)
   })
 })

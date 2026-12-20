@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { randomBytes } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import type { AgentAdapter } from "./adapter/types"
 import { FAKE_SPEC } from "./adapter/fake"
 import { copyError, phoneCopy } from "./phone-copy"
 import {
+  dedupDevicesByEndpoint,
   firstPromptLine,
   firstSentence,
   liveAad,
@@ -12,12 +16,17 @@ import {
   parseGateway,
   PushNotifier,
   pushKey,
+  PUSH_BODY_MAX_CHARS,
   retryAfterMs,
+  RETRY_AFTER_MAX_MS,
   sealPush,
   type PushPayload,
+  isAndroidPushDevice,
 } from "./push"
+import { deviceAddedPayload, deviceAppLocale, recoveryAlertPayload } from "./account/device-notice"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 // Shared with RudderPushTests.swift: the app must open what the daemon seals.
 const VECTOR_KEY = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -66,12 +75,12 @@ const TICKET = "dGlja2V0LWZvci1waG9uZS1vbmU"
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
 
-type Call = { url: string; body: { ticket: string; ciphertext: string; collapseId?: string } }
+type Call = { url: string; body: { ticket: string; ciphertext: string; collapseId?: string; kind?: string; data?: string } }
 
 function gateway(...replies: Array<Response | Error>) {
   const calls: Call[] = []
@@ -88,6 +97,15 @@ function reply(status: number, body: Record<string, unknown>) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 }
 
+function openable(key: string, ciphertext: string): boolean {
+  try {
+    openBytes(key, ciphertext)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function pairedStore(...tickets: Array<string | null>) {
   const store = new Store(":memory:")
   for (const [index, ticket] of tickets.entries()) {
@@ -101,6 +119,18 @@ const VECTOR_LIVE_SEALED = "H8gXQYtu9o1so8CrxEmpV4fruHA2xleGNvTE1VXru7xwY3U1m12d
 const VECTOR_LIVE_BINDING = { field: "approval.summary", sessionId: "s-1", requestId: "req-1" } as const
 const VECTOR_LIVE_AAD =
   "0000000e727564646572206c69766520763200000010617070726f76616c2e73756d6d61727900000003732d31000000057265712d31"
+
+test("the shared push vectors match the daemon's reference values", async () => {
+  const vector = await Bun.file(new URL("./fixtures/vectors/push.json", import.meta.url)).json()
+  expect(vector).toEqual({
+    sessionKey: VECTOR_KEY,
+    pushKey: VECTOR_PUSH_KEY,
+    permission: { sealed: VECTOR_SEALED, payload: VECTOR_PAYLOAD },
+    done: { sealed: VECTOR_DONE_SEALED, payload: VECTOR_DONE },
+    doneBatch: { sealed: VECTOR_BATCH_SEALED, payload: VECTOR_BATCH },
+    live: { sealed: VECTOR_LIVE_SEALED, binding: VECTOR_LIVE_BINDING, aadHex: VECTOR_LIVE_AAD },
+  })
+})
 
 describe("push sealing", () => {
   test("a live field opens only under the binding it was sealed with", () => {
@@ -224,6 +254,103 @@ describe("PushNotifier", () => {
     expect(openPush(store.listDevices()[0]!.session_key, calls[0]!.body.ciphertext)).toEqual({ ...VECTOR_PAYLOAD, sentAt: expect.any(Number) })
   })
 
+  test("deviceAddedIsSealedPerDeviceInItsLanguage", async () => {
+    const store = new Store(":memory:")
+    const put = (id: string, push_token: string | null, kind: string, locale?: string) => {
+      const key = Buffer.from(id).toString("hex").padEnd(64, "a")
+      store.putDevice({ id, session_key: key, name: id, created_at: 1, push_token, kind } as never)
+      if (locale) store.setDeviceLiveStart(key, { token: "t", accountId: "a", locale, keepSeconds: 1 })
+    }
+    put("zh", "t-zh", "phone", "zh-Hans")
+    put("en", "t-en", "phone", "en")
+    put("de", "t-de", "phone", "de-DE")
+    put("tw", "t-tw", "phone", "zh-TW")
+    put("mac", "t-mac", "mac", "en")
+    put("none", null, "phone", "en")
+    const added = { memberId: "m1", publicKey: "k", name: "iPad", platform: "ipados", addedAt: 1 }
+    const { calls, fetch } = gateway()
+    await new PushNotifier(store, { gateway: "https://g", fetch }).notifyEach((device) => deviceAddedPayload(added, deviceAppLocale(device)), { collapseId: "device-m1" })
+    expect(calls).toHaveLength(4)
+    expect(calls.map((call) => call.body.collapseId)).toEqual(Array(4).fill("device-m1"))
+    const titleFor = (id: string) => {
+      const call = calls.find((c) => c.body.ticket === `t-${id}`)!
+      return openPush(store.listDevices().find((d) => d.id === id)!.session_key, call.body.ciphertext)
+    }
+    expect(titleFor("zh").title).toBe("新设备已登录你的账号")
+    expect(titleFor("en").title).toBe("New device signed in")
+    expect(titleFor("de").title).toBe("Neues Gerät hat sich angemeldet")
+    expect(titleFor("tw").title).toBe("新裝置已登入你的帳號")
+    expect(titleFor("en")).toMatchObject({ kind: "deviceAdded", memberId: "m1", deviceName: "iPad", platform: "ipados" })
+  })
+
+  describe("watch rows", () => {
+    const watchStore = () => {
+      const store = new Store(":memory:")
+      const put = (id: string, push_token: string | null, kind: string) =>
+        store.putDevice({ id, session_key: Buffer.from(id).toString("hex").padEnd(64, "a"), name: id, created_at: 1, push_token, kind } as never)
+      put("watch", "t-watch-ticket-0000", "watch")
+      put("mac", "t-mac-ticket-00000", "mac")
+      return store
+    }
+
+    test("a watch with a ticket gets the permission notice with its risk, a mac row gets nothing", async () => {
+      const store = watchStore()
+      const { calls, fetch } = gateway()
+      const payload: PushPayload = { ...VECTOR_PAYLOAD, risk: { level: "high", reasons: [] } as never }
+      await new PushNotifier(store, { gateway: "https://g", fetch }).notify(payload)
+      expect(calls).toHaveLength(1)
+      expect(calls[0]!.body.ticket).toBe("t-watch-ticket-0000")
+      const watch = store.listDevices().find((d) => d.id === "watch")!
+      expect(openPush(watch.session_key, calls[0]!.body.ciphertext).risk).toEqual(payload.risk)
+    })
+
+    test("a watch gets no deviceAdded", async () => {
+      const store = watchStore()
+      const { calls, fetch } = gateway()
+      const added = { memberId: "m1", publicKey: "k", name: "iPad", platform: "ipados", addedAt: 1 }
+      await new PushNotifier(store, { gateway: "https://g", fetch }).notifyEach((device) => deviceAddedPayload(added, deviceAppLocale(device)))
+      expect(calls).toHaveLength(0)
+    })
+
+    test("a watch gets no accountSecurity", async () => {
+      const store = watchStore()
+      const { calls, fetch } = gateway()
+      const recovery = { id: "rec-1", initiatorProvider: "google", createdAt: 1, unlockAt: 10, expiresAt: 20 }
+      await new PushNotifier(store, { gateway: "https://g", fetch }).notifyEach((device) => recoveryAlertPayload(recovery, deviceAppLocale(device), "started"))
+      expect(calls).toHaveLength(0)
+    })
+
+    test("background posts a body without ciphertext", async () => {
+      const store = watchStore()
+      const { calls, fetch } = gateway()
+      await new PushNotifier(store, { gateway: "https://g", fetch }).background(store.listDevices().find((d) => d.id === "watch")!, "abc", "watch-refresh")
+      expect(calls).toHaveLength(1)
+      expect(calls[0]!.body as unknown).toEqual({ kind: "background", ticket: "t-watch-ticket-0000", data: "abc", collapseId: "watch-refresh" })
+      expect("ciphertext" in calls[0]!.body).toBe(false)
+    })
+
+    test("background: a 400 is logged once without a retry, a 410 drops the ticket", async () => {
+      const store = watchStore()
+      const logs: string[] = []
+      const { calls, fetch } = gateway(reply(400, { error: "not_watch" }), reply(410, { error: "gone" }))
+      const notifier = new PushNotifier(store, { gateway: "https://g", fetch, retryDelayMs: 1, log: (line) => logs.push(line) })
+      const watch = store.listDevices().find((d) => d.id === "watch")!
+      expect(await notifier.background(watch, "abc")).toBe(false)
+      expect(calls).toHaveLength(1)
+      expect(logs).toHaveLength(1)
+      expect(store.listDevices().find((d) => d.id === "watch")!.push_token).not.toBeNull()
+      await notifier.background(watch, "abc")
+      expect(store.listDevices().find((d) => d.id === "watch")!.push_token).toBeNull()
+    })
+
+    test("background retries a 5xx once", async () => {
+      const store = watchStore()
+      const { calls, fetch } = gateway(reply(502, {}), reply(200, { ok: true }))
+      expect(await new PushNotifier(store, { gateway: "https://g", fetch, retryDelayMs: 1, log: () => {} }).background(store.listDevices().find((d) => d.id === "watch")!, "abc")).toBe(true)
+      expect(calls).toHaveLength(2)
+    })
+  })
+
   test("the sealed notice carries when it was first sent, and a retry resends the same ciphertext", async () => {
     const store = pairedStore(TICKET)
     const before = Date.now()
@@ -339,6 +466,54 @@ describe("PushNotifier", () => {
     expect(retryAfterMs(new Date(10_000).toUTCString(), 4_000)).toBe(6_000)
   })
 
+  test("retryAfterIsCappedAtTwentyMinutes", () => {
+    expect(retryAfterMs("2147484")).toBe(RETRY_AFTER_MAX_MS)
+    expect(retryAfterMs(new Date(Date.now() + 30 * 86_400_000).toUTCString())).toBe(RETRY_AFTER_MAX_MS)
+  })
+
+  test("aHugeRetryAfterDoesNotSpinTheLaterTimer", async () => {
+    const store = pairedStore(TICKET)
+    let listed = 0
+    const list = store.listDevices.bind(store)
+    store.listDevices = () => {
+      listed++
+      return list()
+    }
+    const limited = new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "retry-after": "99999999" } })
+    const { calls, fetch } = gateway(limited)
+    const notifier = new PushNotifier(store, { gateway: "https://g", fetch, retryDelayMs: 1, laterDelayMs: 5, log: () => {} })
+    notifier.stillWaiting = () => true
+    await notifier.notify(VECTOR_PAYLOAD)
+    await Bun.sleep(200)
+    expect(listed).toBeLessThanOrEqual(1)
+    expect(calls).toHaveLength(1)
+  })
+
+  test("aMultiMegabyteBodyIsClippedOnceAndSealedIdenticallyForEachDevice", async () => {
+    const store = pairedStore(TICKET, TICKET, TICKET)
+    const { calls, fetch } = gateway()
+    const notifier = new PushNotifier(store, { gateway: "https://g", fetch, retryDelayMs: 1, log: () => {} })
+    await notifier.notify({
+      v: 1,
+      kind: "question",
+      sessionId: "s-1",
+      title: "ask",
+      body: "问".repeat(4_000_000),
+      questionId: "q-1",
+      sentAt: 1,
+    })
+    expect(calls).toHaveLength(3)
+    const opened = store.listDevices().map((device) => {
+      const call = calls.find((c) => c.body.ticket === device.push_token && openable(device.session_key, c.body.ciphertext))
+      return openBytes(device.session_key, call!.body.ciphertext)
+    })
+    for (const plain of opened) {
+      expect(plain.equals(opened[0]!)).toBe(true)
+      expect(plain.byteLength).toBeLessThanOrEqual(1800)
+      expect([...(JSON.parse(plain.toString("utf8")) as PushPayload).body].length).toBeLessThanOrEqual(PUSH_BODY_MAX_CHARS)
+    }
+  })
+
   test("4xx other than gone is logged once and not retried", async () => {
     const store = pairedStore(TICKET)
     const logs: string[] = []
@@ -369,7 +544,7 @@ describe("session service push hook", () => {
     const sessionId = (created.result as { session: { id: string } }).session.id
     await svc.invoke("message.send", { sessionId, text: "go" }, "m")
     await waitFor(() => pushed.length === 1)
-    expect(pushed[0]).toMatchObject({ v: 1, kind: "permission", sessionId, title: "修复登录", body: "Bash: Run ls", tool: "Bash", command: "Run ls", agent: "s" })
+    expect(pushed[0]).toMatchObject({ v: 1, kind: "permission", sessionId, title: "修复登录", body: "Bash: Run ls", tool: "Bash", command: "ls", agent: "s" })
     expect(pushed[0]!.machine).toBeString()
     await svc.invoke("permission.respond", { id: pushed[0]!.permissionId, optionId: "yes" }, "p")
     await waitFor(() => pushed.length === 2)
@@ -555,6 +730,37 @@ describe("session service push hook", () => {
     }
     expect((await withPush.invoke("device.registerPush", { ticket: TICKET }, "r", { deviceKey: "nope" })).error?.code).toBe("unauthorized")
   })
+
+  test("device.registerPush stores platform android and keeps it when a later call omits it", async () => {
+    const { store, service: svc } = service(async () => {}, () => {})
+    store.putDevice({ id: "d", session_key: "k", name: "phone", created_at: 0, push_token: null })
+    const first = await svc.invoke("device.registerPush", { ticket: TICKET, platform: "android" }, "r", { deviceKey: "k" })
+    expect(first.result).toEqual({ ok: true, remote: true })
+    expect(store.deviceByKey("k")!.push_platform).toBe("android")
+    await svc.invoke("device.registerPush", { ticket: TICKET }, "r", { deviceKey: "k" })
+    expect(store.deviceByKey("k")!.push_platform).toBe("android")
+    expect(isAndroidPushDevice(store.deviceByKey("k")!)).toBe(true)
+  })
+
+  test("device.registerPush refuses platform mac and unknown values as invalid", async () => {
+    const { store, service: svc } = service(async () => {}, () => {})
+    store.putDevice({ id: "d", session_key: "k", name: "phone", created_at: 0, push_token: null })
+    const before = store.deviceByKey("k")
+    const liveStart = { token: "ab".repeat(32), accountId: "a" }
+    for (const platform of ["mac", "Android", "", null, 1]) {
+      const refused = await svc.invoke("device.registerPush", { ticket: TICKET, prefs: { done: false }, liveStart, platform }, "r", { deviceKey: "k" })
+      expect(refused.error?.code).toBe("invalid")
+    }
+    expect(store.deviceByKey("k")).toEqual(before)
+  })
+
+  test("an old app's registerPush without platform leaves push_platform null", async () => {
+    const { store, service: svc } = service(async () => {}, () => {})
+    store.putDevice({ id: "d", session_key: "k", name: "phone", created_at: 0, push_token: null })
+    await svc.invoke("device.registerPush", { ticket: TICKET }, "r", { deviceKey: "k" })
+    expect(store.deviceByKey("k")!.push_platform).toBeNull()
+    expect(isAndroidPushDevice(store.deviceByKey("k")!)).toBe(false)
+  })
 })
 
 describe("push gateway timeout", () => {
@@ -576,5 +782,346 @@ describe("push gateway timeout", () => {
     expect(calls).toBe(2)
     expect(logs).toHaveLength(1)
     expect(logs[0]).toContain("unreachable gateway")
+  })
+})
+
+describe("push_endpoint dedup, scope, and reconciliation", () => {
+  test("dedupDevicesByEndpoint keeps the most recently active row per non-null endpoint and preserves null-endpoint rows", () => {
+    const picked = dedupDevicesByEndpoint([
+      { id: "old", created_at: 100, last_seen_at: 200, push_endpoint: "ep-1" },
+      { id: "unresolved-a", created_at: 50, last_seen_at: null, push_endpoint: null },
+      { id: "newest", created_at: 150, last_seen_at: 500, push_endpoint: "ep-1" },
+      { id: "unresolved-b", created_at: 60, last_seen_at: null, push_endpoint: undefined },
+    ])
+    expect(picked.map((d) => d.id)).toEqual(["newest", "unresolved-a", "unresolved-b"])
+  })
+
+  test("notifyEach sends at most once per push_endpoint and applies returned endpoint with onEndpointClaimed", async () => {
+    const store = new Store(":memory:")
+    try {
+      store.putDevice({ id: "d1", session_key: "11".repeat(32), name: "Old", created_at: 10, last_seen_at: 10, push_token: `${TICKET}1` })
+      store.putDevice({ id: "d2", session_key: "22".repeat(32), name: "Dup", created_at: 20, last_seen_at: 20, push_token: `${TICKET}2` })
+      store.setDevicePushEndpoint("d1", `${TICKET}1`, "ep-shared", "claim")
+
+      const claimed: string[] = []
+      const sentBodies: Array<Record<string, unknown>> = []
+      const fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        sentBodies.push(body)
+        return reply(200, { ok: true, endpoint: "ep-shared" })
+      }) as unknown as typeof globalThis.fetch
+
+      const notifier = new PushNotifier(store, { gateway: "https://g", fetch })
+      notifier.onEndpointClaimed = (superseded) => claimed.push(superseded.id)
+
+      // Pre-mark d2 to share ep-shared first -> notifyEach picks only d2!
+      store.setDevicePushEndpoint("d2", `${TICKET}2`, "ep-shared", "backfill")
+      await notifier.notify(VECTOR_PAYLOAD)
+      expect(sentBodies).toHaveLength(1)
+      expect(sentBodies[0]?.ticket).toBe(`${TICKET}2`)
+      // Since d2 already has push_endpoint set, scope is omitted on routine /v1/push.
+      expect(sentBodies[0]?.scope).toBeUndefined()
+
+      // When a third device d3 has push_endpoint=null, send includes scope and claims ep-shared back from d2.
+      store.putDevice({ id: "d3", session_key: "33".repeat(32), name: "Fresh", created_at: 30, last_seen_at: 30, push_token: `${TICKET}3` })
+      sentBodies.length = 0
+      await notifier.notify(VECTOR_PAYLOAD, { includeDevice: (k) => k === "33".repeat(32) })
+      expect(sentBodies).toHaveLength(1)
+      expect(sentBodies[0]?.scope).toBe(store.pushScope())
+      expect(claimed).toContain("d2")
+      expect(store.deviceById("d2")?.push_token).toBeNull()
+      expect(store.deviceById("d3")?.push_endpoint).toBe("ep-shared")
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("send auto-downgrades, logs, and omits scope after a 400 rejecting scope", async () => {
+    const store = pairedStore(TICKET)
+    try {
+      const sentBodies: Array<Record<string, unknown>> = []
+      const logs: string[] = []
+      let call = 0
+      const fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        call++
+        sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+        if (call === 1) return reply(400, { error: "invalid_request", message: "unexpected scope" })
+        return reply(200, { ok: true })
+      }) as unknown as typeof globalThis.fetch
+
+      const notifier = new PushNotifier(store, { gateway: "https://g", fetch, log: (line) => logs.push(line) })
+      await notifier.notify(VECTOR_PAYLOAD)
+      expect(sentBodies).toHaveLength(2)
+      expect(sentBodies[0]?.scope).toBe(store.pushScope())
+      expect(sentBodies[1]?.scope).toBeUndefined()
+      expect(logs.some((line) => line.includes("gateway rejected scope"))).toBe(true)
+
+      // Subsequent notifications remember scopeRefused without extra round-trips.
+      await notifier.notify(VECTOR_PAYLOAD)
+      expect(sentBodies).toHaveLength(3)
+      expect(sentBodies[2]?.scope).toBeUndefined()
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("passive /v1/push endpoint reply uses backfill so a stale ghost row cannot hijack an active row", async () => {
+    const store = new Store(":memory:")
+    try {
+      store.putDevice({ id: "d-old", session_key: "11".repeat(32), name: "Old", created_at: 10, last_seen_at: 100, push_token: `${TICKET}old` })
+      store.putDevice({ id: "d-new", session_key: "22".repeat(32), name: "New", created_at: 20, last_seen_at: 500, push_token: `${TICKET}new` })
+      store.setDevicePushEndpoint("d-new", `${TICKET}new`, "ep-shared", "claim")
+
+      const claimed: string[] = []
+      const fetch = ((async () => reply(200, { ok: true, endpoint: "ep-shared" })) as unknown) as typeof globalThis.fetch
+      const notifier = new PushNotifier(store, { gateway: "https://g", fetch })
+      notifier.onEndpointClaimed = (superseded) => claimed.push(superseded.id)
+
+      await notifier.notify(VECTOR_PAYLOAD, { includeDevice: (k) => k === "11".repeat(32) })
+      expect(claimed).toEqual(["d-old"])
+      expect(store.deviceById("d-new")?.push_token).toBe(`${TICKET}new`)
+      expect(store.deviceById("d-new")?.push_endpoint).toBe("ep-shared")
+      expect(store.deviceById("d-old")?.push_token).toBeNull()
+      expect(store.deviceById("d-old")?.push_endpoint).toBeNull()
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("reconcileEndpoints resolves null endpoints, deduplicates older rows, drops 410 tickets, and backs off on 404", async () => {
+    const store = new Store(":memory:")
+    try {
+      store.putDevice({ id: "d-old", session_key: "11".repeat(32), name: "Old", created_at: 100, last_seen_at: 100, push_token: `${TICKET}old` })
+      store.putDevice({ id: "d-new", session_key: "22".repeat(32), name: "New", created_at: 200, last_seen_at: 500, push_token: `${TICKET}new` })
+      store.putDevice({ id: "d-dead", session_key: "33".repeat(32), name: "Dead", created_at: 50, last_seen_at: 50, push_token: `${TICKET}dead` })
+
+      const claimed: string[] = []
+      const dropped: string[] = []
+      const seenUrls: string[] = []
+      const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        seenUrls.push(String(url))
+        const body = JSON.parse(String(init?.body)) as { ticket: string }
+        if (body.ticket.endsWith("dead")) return reply(410, { error: "gone", reason: "BadDeviceToken" })
+        return reply(200, { endpoint: "ep-phone-1" })
+      }) as unknown as typeof globalThis.fetch
+
+      const notifier = new PushNotifier(store, { gateway: "https://g", fetch, log: () => {} })
+      notifier.onEndpointClaimed = (old) => claimed.push(old.id)
+      notifier.onTicketDropped = (dev) => dropped.push(dev.id)
+
+      await notifier.reconcileEndpoints()
+      expect(seenUrls.every((u) => u === "https://g/v1/ticket-endpoint")).toBe(true)
+      expect(claimed).toEqual(["d-old"])
+      expect(dropped).toEqual(["d-dead"])
+      expect(store.deviceById("d-new")?.push_endpoint).toBe("ep-phone-1")
+      expect(store.deviceById("d-old")?.push_token).toBeNull()
+      expect(store.deviceById("d-dead")?.push_token).toBeNull()
+
+      // 404 disables further /v1/ticket-endpoint lookups permanently on this notifier.
+      store.putDevice({ id: "d-404a", session_key: "44".repeat(32), name: "A", created_at: 300, push_token: `${TICKET}a` })
+      store.putDevice({ id: "d-404b", session_key: "55".repeat(32), name: "B", created_at: 400, push_token: `${TICKET}b` })
+      let hits404 = 0
+      const notifier404 = new PushNotifier(store, {
+        gateway: "https://g",
+        log: () => {},
+        fetch: ((async () => {
+          hits404++
+          return new Response("Not Found", { status: 404 })
+        }) as unknown) as typeof globalThis.fetch,
+      })
+      await notifier404.reconcileEndpoints()
+      expect(hits404).toBe(1)
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("reconcileEndpoints retries transiently failed lookups, cancels retry on close(), and logs 400 errors", async () => {
+    const store = new Store(":memory:")
+    let notifier: PushNotifier | undefined
+    let notifierClose: PushNotifier | undefined
+    let notifier400: PushNotifier | undefined
+    try {
+      store.putDevice({ id: "d-old", session_key: "11".repeat(32), name: "Old", created_at: 100, last_seen_at: 100, push_token: `${TICKET}old` })
+      store.putDevice({ id: "d-new", session_key: "22".repeat(32), name: "New", created_at: 200, last_seen_at: 500, push_token: `${TICKET}new` })
+
+      const logs: string[] = []
+      let round = 0
+      const fetch = ((async () => {
+        round++
+        if (round <= 2) return reply(502, { error: "upstream" })
+        return reply(200, { endpoint: "ep-recovered" })
+      }) as unknown) as typeof globalThis.fetch
+
+      notifier = new PushNotifier(store, {
+        gateway: "https://g",
+        fetch,
+        reconcileRetryDelayMs: 10,
+        log: (line) => logs.push(line),
+      })
+      await notifier.reconcileEndpoints()
+      expect(logs.some((line) => line.includes("endpoint lookup failed with 502"))).toBe(true)
+      expect(store.deviceById("d-new")?.push_endpoint).toBeNull()
+
+      const deadline = Date.now() + 1000
+      while (store.deviceById("d-new")?.push_endpoint !== "ep-recovered" && Date.now() < deadline) {
+        await Bun.sleep(10)
+      }
+      expect(store.deviceById("d-new")?.push_endpoint).toBe("ep-recovered")
+      expect(store.deviceById("d-old")?.push_token).toBeNull()
+      notifier.close()
+
+      // Unexpected 400 is logged and does not schedule a retry.
+      const logs400: string[] = []
+      let calls400 = 0
+      store.putDevice({ id: "d-400", session_key: "33".repeat(32), name: "BadScope", created_at: 300, push_token: `${TICKET}400` })
+      notifier400 = new PushNotifier(store, {
+        gateway: "https://g",
+        reconcileRetryDelayMs: 10,
+        log: (line) => logs400.push(line),
+        fetch: ((async () => {
+          calls400++
+          return reply(400, { error: "bad_request", message: "scope invalid" })
+        }) as unknown) as typeof globalThis.fetch,
+      })
+      await notifier400.reconcileEndpoints()
+      await Bun.sleep(40)
+      expect(calls400).toBe(1)
+      expect(logs400.some((line) => line.includes("400 bad_request scope invalid"))).toBe(true)
+      notifier400.close()
+
+      // close() clears a pending retry timer cleanly without touching the closed store.
+      let callsClose = 0
+      notifierClose = new PushNotifier(store, {
+        gateway: "https://g",
+        reconcileRetryDelayMs: 25,
+        log: () => {},
+        fetch: ((async () => {
+          callsClose++
+          return reply(502, { error: "upstream" })
+        }) as unknown) as typeof globalThis.fetch,
+      })
+      await notifierClose.reconcileEndpoints()
+      const callsBeforeClose = callsClose
+      notifierClose.close()
+      store.db.close()
+      await Bun.sleep(60)
+      expect(callsClose).toBe(callsBeforeClose)
+    } finally {
+      notifier?.close()
+      notifier400?.close()
+      notifierClose?.close()
+      try {
+        store.db.close()
+      } catch {
+        // Closed above in the close() timer test.
+      }
+    }
+  })
+
+  const MONOREPO_GATEWAY = join(import.meta.dir, "../../server/push-gateway/src/index.ts")
+  test.skipIf(!existsSync(MONOREPO_GATEWAY))("store.pushScope() and legacy base64url scopes satisfy push-gateway SCOPE contract", () => {
+    const gatewaySource = readFileSync(MONOREPO_GATEWAY, "utf8")
+    const match = gatewaySource.match(/const SCOPE = \/([^/\n]+)\//)
+    expect(match?.[1]).toBeTruthy()
+    const gatewayScope = new RegExp(match![1]!)
+
+    const store = new Store(":memory:")
+    try {
+      expect(store.pushScope()).toMatch(gatewayScope)
+      expect("fGeHUWdW9pOfYrDydaTzXA").toMatch(gatewayScope)
+      expect(randomBytes(16).toString("base64url")).toMatch(gatewayScope)
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("reconcileEndpoints rotates a legacy non-hex push_scope and clears legacy push_endpoint before filtering candidates", async () => {
+    const store = new Store(":memory:")
+    try {
+      store.putDevice({ id: "d-legacy", session_key: "11".repeat(32), name: "LegacyPhone", created_at: 100, push_token: TICKET })
+      store.setDevicePushEndpoint("d-legacy", TICKET, "ep-legacy", "claim")
+      store.db
+        .query("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run("push_scope", "fGeHUWdW9pOfYrDydaTzXA")
+
+      const requested: Array<{ ticket: string; scope: string }> = []
+      const fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        requested.push(JSON.parse(String(init?.body)) as { ticket: string; scope: string })
+        return reply(200, { endpoint: "ep-rotated" })
+      }) as unknown as typeof globalThis.fetch
+
+      const notifier = new PushNotifier(store, { gateway: "https://g", fetch, log: () => {} })
+      await notifier.reconcileEndpoints()
+
+      const rotatedScope = store.pushScope()
+      expect(rotatedScope).toMatch(/^[0-9a-f]{32}$/)
+      expect(rotatedScope).not.toBe("fGeHUWdW9pOfYrDydaTzXA")
+      expect(requested).toEqual([{ ticket: TICKET, scope: rotatedScope }])
+      expect(store.deviceById("d-legacy")?.push_endpoint).toBe("ep-rotated")
+      notifier.close()
+    } finally {
+      store.db.close()
+    }
+  })
+})
+
+describe("PushNotifier outbox spin guard", () => {
+  test("skips inflightOutbox rows in scheduleOutboxReplay and replayPendingOutbox without pruning, then reschedules after send completes", async () => {
+    const store = new Store(":memory:")
+    store.putDevice({ id: "d1", session_key: "11".repeat(32), name: "Phone", created_at: 10, push_token: TICKET })
+    let notifier: PushNotifier | undefined
+    try {
+      let fetchCalls = 0
+      const gate = Promise.withResolvers<Response>()
+      const fetch = (async () => {
+        fetchCalls += 1
+        if (fetchCalls === 1) return gate.promise
+        if (fetchCalls === 2) return reply(503, { error: "down" })
+        return reply(200, { ok: true })
+      }) as unknown as typeof globalThis.fetch
+
+      notifier = new PushNotifier(store, {
+        gateway: "https://g",
+        fetch,
+        retryDelayMs: 1,
+        outboxDelayMs: 30,
+        log: () => {},
+      })
+
+      let pruneCalls = 0
+      const origPrune = store.outbox.pruneOld.bind(store.outbox)
+      store.outbox.pruneOld = ((...args: Parameters<typeof origPrune>) => {
+        pruneCalls += 1
+        return origPrune(...args)
+      }) as typeof store.outbox.pruneOld
+
+      const inFlightSend = notifier.notify({
+        v: 1,
+        kind: "done",
+        sessionId: "s-spin",
+        title: "Build",
+        body: "Finished.",
+        eventId: "ev-inflight-spin",
+      })
+      await waitFor(() => fetchCalls === 1)
+
+      // Trigger replay while row is still in inflightOutbox: must skip it without calling pruneOld or spinning.
+      expect(await notifier.replayPendingOutbox()).toBe(0)
+      await Bun.sleep(40)
+      expect(fetchCalls).toBe(1)
+      expect(pruneCalls).toBe(0)
+
+      // Finish first attempt with 503 -> second inline attempt also returns 503 -> finally deletes from inflightOutbox and schedules replay.
+      gate.resolve(reply(503, { error: "down" }))
+      await inFlightSend
+      expect(fetchCalls).toBe(2)
+
+      await waitFor(() => store.outbox.metrics().delivered === 1, 2000)
+      expect(fetchCalls).toBe(3)
+    } finally {
+      notifier?.close()
+      store.db.close()
+    }
   })
 })

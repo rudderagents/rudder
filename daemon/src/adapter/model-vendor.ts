@@ -33,3 +33,29 @@ export function copilotMultiplier(value: unknown): number | undefined {
   const multiplier = Number(match[1])
   return Number.isFinite(multiplier) && multiplier >= 0 ? multiplier : undefined
 }
+
+/** Maps an agent and optional model ID to the shared upstream quota family (`v261` Frame 3163). */
+export function quotaFamilyForAgent(agentId: string, modelId?: string): string {
+  const model = (modelId ?? "").trim().toLowerCase()
+  if (model) {
+    if (/(?:^|[-_/])(claude|opus|sonnet|haiku)(?:$|[-_./\d])/.test(model)) return "anthropic"
+    if (/(?:^|[-_/])(gpt|codex|o1|o3|o4)(?:$|[-_./\d])/.test(model)) return "openai"
+    if (/(?:^|[-_/])gemini(?:$|[-_./\d])/.test(model)) return "google"
+    if (/(?:^|[-_/])grok(?:$|[-_./\d])/.test(model)) return "xai"
+    if (/(?:^|[-_/])kimi(?:$|[-_./\d])/.test(model)) return "moonshot"
+  }
+  const agent = agentId.trim().toLowerCase()
+  if (agent === "claude") return "anthropic"
+  if (agent === "codex") return "openai"
+  if (agent === "gemini" || agent === "antigravity") return "google"
+  if (agent === "grok") return "xai"
+  if (agent === "kimi") return "moonshot"
+  return agent
+}
+
+export function isSameQuotaFamily(
+  a: { agent: string; model?: string },
+  b: { agent: string; model?: string },
+): boolean {
+  return quotaFamilyForAgent(a.agent, a.model) === quotaFamilyForAgent(b.agent, b.model)
+}

@@ -6,9 +6,9 @@ import vector from "./fixtures/pass-vector.json"
 import { pairUrl } from "../pair"
 import { identityFrom } from "./identity"
 
-const MONOREPO_PASS = join(import.meta.dir, "../../../relay/src/pass.ts")
+const MONOREPO_PASS = join(import.meta.dir, "../../../server/relay/src/pass.ts")
 const LOCAL_PASS = join(import.meta.dir, "fixtures/verify-pass.ts")
-// Local copy of relay/src/pass.ts, so this suite passes in the public daemon-only repo. Imported by path so tsc
+// Local copy of server/relay/src/pass.ts, so this suite passes in the public daemon-only repo. Imported by path so tsc
 // does not typecheck the relay's copy against this package's lib.
 const { verifyPass } = (await import(LOCAL_PASS)) as { verifyPass: (pass: string, slot: string, device: string, nowSec: number) => Promise<boolean> }
 
@@ -40,10 +40,10 @@ describe("slot pass", () => {
   })
 
   const hasRelay = existsSync(MONOREPO_PASS)
-  test.skipIf(!hasRelay)("the local verifyPass fixture matches the monorepo relay/src/pass.ts", () => {
+  test.skipIf(!hasRelay)("the local verifyPass fixture matches the monorepo server/relay/src/pass.ts", () => {
     expect(readFileSync(LOCAL_PASS, "utf8")).toBe(readFileSync(MONOREPO_PASS, "utf8"))
     expect(readFileSync(join(import.meta.dir, "fixtures/bytes.ts"), "utf8")).toBe(
-      readFileSync(join(import.meta.dir, "../../../relay/src/bytes.ts"), "utf8"),
+      readFileSync(join(import.meta.dir, "../../../server/relay/src/bytes.ts"), "utf8"),
     )
   })
 })

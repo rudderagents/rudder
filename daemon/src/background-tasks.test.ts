@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { AdapterContext, AgentAdapter, BackgroundTask } from "./adapter/types"
 import { FAKE_SPEC } from "./adapter/fake"
-import { LiveActivityNotifier } from "./live-activity"
+import { LiveCardNotifier } from "./live-card"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 // background tasks on session.upsert, the list kept past the turn, background.stop, the lock-screen step.
 
@@ -14,7 +18,7 @@ const ACTIVITY = "ab".repeat(32)
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -29,14 +33,14 @@ function task(id: string, status: BackgroundTask["status"], extra: Partial<Backg
 
 type Script = { reply: AgentAdapter["reply"]; stopBackground?: AgentAdapter["stopBackground"]; steer?: AgentAdapter["steer"] }
 
-function harness(script: Script) {
-  const store = new Store(":memory:")
+function harness(script: Script, path = ":memory:") {
+  const store = new Store(path)
   const posts: { event: string; contentState: Record<string, unknown> }[] = []
-  const live = new LiveActivityNotifier(store, {
+  const card = new LiveCardNotifier(store, {
     gateway: "https://push.example",
     coalesceMs: 10,
     minStepIntervalMs: 10,
-    endAfterAlertMs: 0,
+    agentLabel: () => "Claude Code",
     fetch: (async (_url, init) => {
       posts.push(JSON.parse(String(init?.body)))
       return new Response(JSON.stringify({ ok: true }))
@@ -49,10 +53,10 @@ function harness(script: Script) {
     ...(script.stopBackground ? { stopBackground: script.stopBackground } : {}),
   }
   const events: Frame[] = []
-  const service = new SessionService(store, adapter, (frame) => events.push(frame), { live })
+  const service = new SessionService(store, adapter, (frame) => events.push(frame), { card, eventCursor: () => events.length })
   store.putDevice({ id: "phone", session_key: SESSION_KEY, name: "Phone", created_at: 1, push_token: "ticket-one-aaaaaaaaaaaa" })
   const upserts = () => events.filter((event) => event.name === "session.upsert").map(payload)
-  return { store, service, events, upserts, posts }
+  return { store, service, card, events, upserts, posts }
 }
 
 async function start(h: ReturnType<typeof harness>) {
@@ -60,7 +64,7 @@ async function start(h: ReturnType<typeof harness>) {
   const sessionId = (created.result as { session: { id: string } }).session.id
   await h.service.invoke(
     "liveActivity.register",
-    { sessionId, activityId: "act-bg", pushToken: ACTIVITY, keepSeconds: 900, locale: "zh" },
+    { scope: "computer", activityId: "act-bg", pushToken: ACTIVITY, keepSeconds: 900, locale: "zh" },
     "r1",
     { deviceKey: SESSION_KEY },
   )
@@ -68,6 +72,53 @@ async function start(h: ReturnType<typeof harness>) {
 }
 
 describe("background tasks on the session", () => {
+  test("full and delta freeze the public task and limit projection at the replay watermark", async () => {
+    const folder = mkdtempSync(join(tmpdir(), "rudder-background-directory-"))
+    const ready = Promise.withResolvers<AdapterContext>()
+    const finish = Promise.withResolvers<void>()
+    const h = harness({ reply: async (_text, ctx) => { ready.resolve(ctx); await finish.promise } }, join(folder, "store.db"))
+    try {
+      const id = await start(h)
+      const base = { epoch: h.store.directoryEpoch(), version: h.store.sessionVersion() }
+      await h.service.invoke("message.send", { sessionId: id, text: "go" }, "send")
+      const ctx = await ready.promise
+      const at = Date.now() + 120_000
+      h.store.setLimitResume(id, "held", at)
+      const tasks = [task("a1", "running")]
+      ctx.emit({ type: "background", open: 1, paused: false, tasks })
+      const read = async () => (await h.service.invoke("session.get", { id }, "get")).result as { session: Record<string, unknown> }
+      const before = (await read()).session
+      expect(before).toMatchObject({ backgroundOpen: 1, backgroundTasks: [task("a1", "running")], autoResumeAt: at })
+      expect(h.upserts().at(-1)).toEqual(before)
+      const sync = h.service.directorySync!
+      const budget = { id: "dir", bytes: 1024 * 1024 }
+      const full = sync.open("owner", undefined, budget)
+      const delta = sync.open("owner", base, budget)
+      const watermark = h.events.length
+      tasks[0]!.title = "adapter reused this object"
+      h.store.deleteLimitResume(id)
+      ctx.emit({ type: "background", open: 0, paused: false, tasks: [] })
+      const after = (await read()).session
+      expect(after.backgroundOpen).toBeUndefined()
+      expect(after.backgroundTasks).toBeUndefined()
+      expect(after.autoResumeAt).toBeUndefined()
+      expect(h.upserts().at(-1)).toEqual(after)
+      for (const [index, page] of (await Promise.all([full, delta])).entries()) {
+        expect(page.mode).toBe(index === 0 ? "full" : "delta")
+        expect(page.eventWatermark).toBe(watermark)
+        expect(page.records).toEqual([{ kind: "upsert", session: JSON.parse(JSON.stringify(before)) }])
+      }
+      const cleared = await sync.open("owner", base, budget)
+      expect(cleared.records).toEqual([{ kind: "upsert", session: JSON.parse(JSON.stringify(after)) }])
+    } finally {
+      finish.resolve()
+      await h.service.shutdown()
+      h.card.close()
+      h.store.db.close()
+      rmSync(folder, { force: true, recursive: true })
+    }
+  })
+
   test("counts and the list ride session.upsert; the last list outlives the turn until the next one starts", async () => {
     let release!: () => void
     const held = new Promise<void>((resolve) => {
@@ -100,7 +151,7 @@ describe("background tasks on the session", () => {
     await waitFor(() => h.posts.some((post) => post.event === "update" && post.contentState.backgroundOpen === 2))
     expect(h.posts.some((post) => post.event === "end")).toBe(false)
     release()
-    await waitFor(() => h.events.some((event) => event.name === "agent.status" && payload(event).status === "idle" && h.posts.some((p) => p.event === "end")))
+    await waitFor(() => h.events.some((event) => event.name === "agent.status" && payload(event).status === "idle") && h.posts.some((p) => p.contentState.phase === "done"))
     const last = h.upserts().at(-1)!
     expect(last.backgroundOpen).toBeUndefined()
     expect((last.backgroundTasks as BackgroundTask[]).map((t) => [t.id, t.status, t.exitCode])).toEqual([
@@ -112,6 +163,73 @@ describe("background tasks on the session", () => {
     await h.service.invoke("message.send", { sessionId, text: "next" }, "s2")
     await waitFor(() => turns === 2)
     expect(h.upserts().at(-1)!.backgroundTasks).toBeUndefined()
+  })
+
+  // Owner 2026-12-16: 「后台任务结束 · 10 个失败」 counted test runs the agent had read and fixed long before its answer.
+  describe("a failure the agent went on from is handled", () => {
+    type Emit = AdapterContext["emit"]
+    const failed = [task("b1", "failed", { exitCode: 1 })]
+    const running: BackgroundTask[] = [task("b1", "running")]
+    async function settled(script: (emit: Emit) => void) {
+      const h = harness({
+        reply: async (_text, ctx) => {
+          ctx.emit({ type: "text", id: "t1", text: "先跑测试" })
+          script(ctx.emit)
+        },
+      })
+      const sessionId = await start(h)
+      await h.service.invoke("message.send", { sessionId, text: "go" }, "s1")
+      await waitFor(() => h.events.some((event) => event.name === "agent.status" && payload(event).status === "idle"))
+      const row = h.upserts().at(-1)!
+      const got = (await h.service.invoke("session.get", { id: sessionId }, "g1")).result as { session: Record<string, unknown> }
+      expect(got.session.backgroundTasks).toEqual(row.backgroundTasks)
+      await h.service.shutdown()
+      return (row.backgroundTasks as BackgroundTask[]).map((t) => [t.id, t.status, t.handled])
+    }
+    const tool = (id: string, status: "running" | "completed" | "failed") =>
+      ({ type: "tool", id, tool: "Bash", title: id, kind: "execute", status }) as Parameters<Emit>[0]
+
+    test("by a new step or a new message after it", async () => {
+      expect(await settled((emit) => {
+        emit({ type: "background", open: 1, paused: false, tasks: running })
+        emit({ type: "background", open: 0, paused: false, tasks: failed })
+        emit({ type: "text", id: "t2", text: "改好了" })
+      })).toEqual([["b1", "failed", true]])
+      expect(await settled((emit) => {
+        emit({ type: "background", open: 1, paused: false, tasks: running })
+        emit({ type: "background", open: 0, paused: false, tasks: failed })
+        emit(tool("fix", "running"))
+        emit(tool("fix", "completed"))
+      })).toEqual([["b1", "failed", true]])
+    })
+
+    test("and stays handled when the adapter sends its whole list again", async () => {
+      expect(await settled((emit) => {
+        emit({ type: "background", open: 0, paused: false, tasks: failed })
+        emit({ type: "text", id: "t2", text: "改好了" })
+        emit({ type: "background", open: 1, paused: false, tasks: [...failed, task("b2", "running")] })
+        emit({ type: "background", open: 0, paused: false, tasks: [...failed, task("b2", "failed", { exitCode: 2 })] })
+      })).toEqual([["b1", "failed", true], ["b2", "failed", undefined]])
+    })
+
+    test("not by the rest of a message or a tool already under way", async () => {
+      expect(await settled((emit) => {
+        emit(tool("b1-card", "running"))
+        emit({ type: "background", open: 1, paused: false, tasks: running })
+        emit({ type: "background", open: 0, paused: false, tasks: failed })
+        emit(tool("b1-card", "failed"))
+        emit({ type: "text", id: "t1", text: "先跑测试，等结果" })
+      })).toEqual([["b1", "failed", undefined]])
+    })
+
+    test("a task that runs again and fails again counts again", async () => {
+      expect(await settled((emit) => {
+        emit({ type: "background", open: 0, paused: false, tasks: failed })
+        emit({ type: "text", id: "t2", text: "重跑" })
+        emit({ type: "background", open: 1, paused: false, tasks: running })
+        emit({ type: "background", open: 0, paused: false, tasks: failed })
+      })).toEqual([["b1", "failed", undefined]])
+    })
   })
 
   test("a turn that closes with a task still marked running puts it down as cancelled", async () => {
@@ -156,6 +274,39 @@ describe("background tasks on the session", () => {
     expect(idle.result).toEqual({ ok: true, stopped: 0 })
     const missing = await h.service.invoke("background.stop", { sessionId: "nope" }, "b4")
     expect(missing.type).toBe("error")
+  })
+
+  test("a late stopBackground refusal cannot stop the next turn", async () => {
+    const first = Promise.withResolvers<void>()
+    const later = Promise.withResolvers<AbortSignal>()
+    const finishLater = Promise.withResolvers<void>()
+    const called = Promise.withResolvers<void>()
+    const stopped = Promise.withResolvers<boolean>()
+    const h = harness({
+      reply: async (text, ctx) => {
+        if (text === "first") {
+          ctx.emit({ type: "background", open: 1, paused: false, tasks: [task("old", "running")] })
+          await first.promise
+        } else {
+          later.resolve(ctx.signal)
+          await finishLater.promise
+        }
+      },
+      stopBackground: () => { called.resolve(); return stopped.promise },
+    })
+    const sessionId = await start(h)
+    await h.service.invoke("message.send", { sessionId, text: "first" }, "first")
+    await waitFor(() => h.upserts().some((row) => row.backgroundOpen === 1))
+    const stopping = h.service.invoke("background.stop", { sessionId }, "stop")
+    await called.promise
+    await h.service.invoke("message.send", { sessionId, text: "second", clientMessageId: crypto.randomUUID() }, "second")
+    first.resolve()
+    const newSignal = await later.promise
+    stopped.resolve(false)
+    expect((await stopping).result).toEqual({ ok: true, stopped: 1 })
+    expect(newSignal.aborted).toBe(false)
+    finishLater.resolve()
+    await h.service.shutdown()
   })
 
   // Owner 2026-11-18: the agent had answered and was waiting for a reply; the reply sat in the queue for hours

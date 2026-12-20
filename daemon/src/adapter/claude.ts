@@ -3,30 +3,38 @@ import { join } from "node:path"
 import { readClaudeDiagnostics } from "./diagnostics"
 import { openExternalUrl } from "../platform/open-url"
 import { urlElicitation } from "./url-elicitation"
-import type { ContinuationOffer, LateAgentEvent } from "./types"
+import type { AgentCommand, AgentEvent, ContinuationOffer, LateAgentEvent } from "./types"
 import { tmpdir } from "node:os"
 import { withCarryOver } from "../carry-over"
 import { callMatch } from "../v32"
 import { AgentError, classifyAgentFailure, stderrTail } from "./agent-error"
 import { phoneCopy } from "../phone-copy"
-import { BackgroundTracker, exitCodeIn, subagentResult } from "./background"
+import { BackgroundTracker, exitCodeIn, subagentResultAsync } from "./background"
 import { nativeClaudeCommands, type ClaudeNativeCommand } from "../commands"
 import { fileContains } from "../file-search"
-import { findTranscript } from "../handoff/claude-scan"
+import { findTranscriptAsync } from "../handoff/claude-scan"
 import { claudeHandoffDirs } from "../handoff/dirs"
 import { elicitForm, formQuestions } from "./elicitation"
 import { claudeUserContent } from "./images"
 import { errorMessage, flattenAnswers, isObject, isString, num, obj, parseQuestions, str, type Json } from "./json"
 import { CLAUDE_MODES } from "./modes"
+import { createTimedWaiter, resolveRpcRequestOptions, RpcTimeoutError, type RpcRequestOptions } from "./jsonrpc"
+import { waitForProcessRelease, evaluateProcessReuse, lastTurnProgress, trackTurnProgress, type ProcessLifecycleLog, resolveRuntimePolicy } from "./process-supervisor"
 import { spawnLines, type LineProcess } from "./stdio"
-import { unavailable } from "./types"
+import { BackgroundListSkipped, unavailable, unlessAborted } from "./types"
+import type { UpstreamAttachment, UpstreamInteractionProvider, UpstreamToolResult } from "./upstream-interaction"
+import { binaryFingerprint, binaryStamp, resolvedBinary } from "./version"
 import type {
   AdapterContext,
   AgentAdapter,
   AgentModel,
   AgentQuota,
   AgentSpec,
+  ManagedProcessStats,
   PermissionOption,
+  ProcessRecycleReason,
+  ProcessRuntimePolicy,
+  QuotaReadOptions,
   QuotaWindow,
   RudderPermissionMode,
   ToolDiff,
@@ -59,9 +67,18 @@ export type ClaudeAdapterOptions = {
   continuationDeadlineMs?: number
   // Where the CLI keeps its transcripts (`<projects>/<folder>/<session>.jsonl`); a native rewind checks its cut there.
   projectsDir?: string
+  watchedBinaryFiles?: () => readonly string[]
+  diskVersion?: () => string | undefined
+  runtimePolicy?: Partial<ProcessRuntimePolicy>
+  lifecycleLog?: ProcessLifecycleLog
+  requestTimeoutMs?: number
+  usageTimeoutMs?: number
+  now?: () => number
+  upstreamInteraction?: UpstreamInteractionProvider
 }
 
-export const CLAUDE_IDLE_TIMEOUT_MS = 10 * 60_000
+// Keep used processes warm across the 1 h prompt-cache window so follow-up turns avoid --resume and SessionStart hooks.
+export const CLAUDE_IDLE_TIMEOUT_MS = 60 * 60_000
 // 2026-11-12 (perf-1112 R6): each opened Claude chat kept a warm CLI for 10 min, with no cap, so browsing chats
 // stacked processes. An unused warm one now lives 2 min and at most two are kept (the oldest is stopped).
 export const CLAUDE_WARM_IDLE_MS = 2 * 60_000
@@ -78,11 +95,45 @@ const MODELS_TIMEOUT_MS = 20_000
 const USAGE_TIMEOUT_MS = 20_000
 const USAGE_TTL_MS = 60_000
 const USAGE_RETRY_MS = 10 * 60_000
+const USAGE_TRANSIENT_RETRY_MS = 30_000
+const CLAUDE_UNSUPPORTED_USAGE_RE = /(?:unsupported control request subtype|unknown_subtype|unknown control request subtype|\bunsupported\b)/i
 const STOP_GRACE_MS = 3_000
 const STDERR_TAIL = 2_000
 
 // Shown before the reply when a stale --resume id forced a fresh Claude session.
+/** `PermissionRequest.command` / `paths` (allow-always scope): Bash's command, the file an edit tool writes. */
+function claudeScope(name: string, input: Json): { command?: string; paths?: string[] } {
+  if (name === "Bash" && typeof input.command === "string") return { command: input.command }
+  const path = name === "NotebookEdit" ? input.notebook_path : name === "Edit" || name === "MultiEdit" || name === "Write" ? input.file_path : undefined
+  return typeof path === "string" && path ? { paths: [path] } : {}
+}
+
 export const STALE_RESUME_NOTICE = phoneCopy.staleResume().text
+
+// The resumed turn's final main-chain record should be near the end of the transcript.
+const NATIVE_REWIND_PROOF_BYTES = 8 * 1024 * 1024
+
+async function nativeRewindCursor(path: string, messageId: string): Promise<{ path: string; offset: number } | undefined> {
+  const file = Bun.file(path)
+  const size = file.size
+  const start = Math.max(0, size - NATIVE_REWIND_PROOF_BYTES)
+  const bytes = Buffer.from(await file.slice(start, size).arrayBuffer())
+  const firstLine = start > 0 ? bytes.indexOf(10) : -1
+  const lastLine = bytes.lastIndexOf(10)
+  if (lastLine < 0 || (start > 0 && firstLine === lastLine)) return undefined
+  const needle = JSON.stringify(messageId)
+  const lines = bytes.subarray(firstLine + 1, lastLine).toString("utf8").split("\n")
+  const written = lines.some((line) => {
+    if (!line.includes(needle)) return false
+    try {
+      const record = obj(JSON.parse(line))
+      return record.type === "assistant" && record.uuid === messageId
+    } catch {
+      return false
+    }
+  })
+  if (written) return { path, offset: start + lastLine + 1 }
+}
 
 const STREAM_FLAGS = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
 // Probe processes (models, usage, sign-in) start often, as often as once a minute: keep the user's settings (for the
@@ -152,7 +203,7 @@ type ToolState = {
   output?: string
   exitCode?: number
 }
-type Block = { type: "text" | "thinking"; index: number; id: string; text: string; done: boolean; matched: boolean; startedAt?: number }
+type Block = { type: "text" | "thinking"; index: number; id: string; text: string; done: boolean; matched: boolean; startedAt?: number; replyGroupId?: string }
 
 // `--permission-mode` value. `claude --help` (2.1.309) lists "manual" for the asking mode; "default" is its alias.
 export function claudePermissionFlag(mode: RudderPermissionMode): string {
@@ -181,14 +232,19 @@ export function claudeRateLimit(info: Json, now = Date.now()): QuotaWindow | und
   const kind = str(info.rateLimitType)
   const status = str(info.status)
   if (!kind || !RATE_LIMIT_STATUSES.has(status)) return undefined
-  const reset = num(info.resetsAt)
+  const resetsAt = claudeResetTimestamp(info.resetsAt)
   const used = num(info.utilization)
   const window: QuotaWindow = { kind, status: status as RateLimitStatus }
-  if (reset !== undefined) window.resetsAt = reset > 1e12 ? reset : reset * 1000
+  if (resetsAt !== undefined) window.resetsAt = resetsAt
   if (used !== undefined) window.usedPercent = Math.max(0, Math.min(100, Math.round(used > 1 ? used : used * 100)))
   // A warning whose window has already reset says nothing about now.
   if (window.resetsAt !== undefined && window.resetsAt <= now) return { kind, status: "allowed" }
   return window
+}
+
+function claudeResetTimestamp(value: unknown): number | undefined {
+  const reset = num(value)
+  return reset === undefined ? undefined : reset > 1e12 ? reset : reset * 1000
 }
 
 const USAGE_WINDOWS: Record<string, number> = { five_hour: 300, seven_day: 10080, seven_day_opus: 10080, seven_day_sonnet: 10080 }
@@ -228,32 +284,300 @@ const ELICIT_CONFIRM: PermissionOption[] = [
   { id: "decline", label: "拒绝", kind: "reject_once" },
 ]
 
+const COMMANDS_CACHE_MS = 5 * 60_000
+
+function parseNativeCommands(response: Json, cwd: string): ClaudeNativeCommand[] {
+  if (!Array.isArray(response.commands)) throw new Error(`Claude initialize returned no commands catalogue for ${cwd}`)
+  const commands: ClaudeNativeCommand[] = []
+  for (const raw of response.commands) {
+    const command = obj(raw)
+    if (typeof command.name !== "string" || !command.name.trim() || /\p{Cc}/u.test(command.name) ||
+        (command.description !== undefined && typeof command.description !== "string")) {
+      throw new Error(`Claude initialize returned invalid commands metadata for ${cwd}`)
+    }
+    commands.push({ name: command.name, description: command.description })
+  }
+  return commands
+}
+
 export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter {
   let lateSink: ((event: LateAgentEvent) => Promise<void>) | undefined
   let continuationSink: ((offer: ContinuationOffer) => boolean) | undefined
   const command = options.command ?? process.env.RUDDER_CLAUDE_BIN ?? "claude"
   const argv = (base: string[]) => [command, ...(options.args ? options.args(base) : base)]
-  const idleTimeoutMs = options.idleTimeoutMs ?? CLAUDE_IDLE_TIMEOUT_MS
+  const policy = resolveRuntimePolicy(options.runtimePolicy)
+  const lifecycleLog = options.lifecycleLog
+  const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+  const idleTimeoutMs = options.idleTimeoutMs ?? (options.runtimePolicy?.processIdleMs !== undefined ? policy.processIdleMs : CLAUDE_IDLE_TIMEOUT_MS)
   const warmIdleMs = options.warmIdleMs ?? CLAUDE_WARM_IDLE_MS
   const warmLimit = options.warmLimit ?? CLAUDE_WARM_LIMIT
   const idleLimit = options.idleLimit ?? CLAUDE_IDLE_LIMIT
   const interruptTimeoutMs = options.interruptTimeoutMs ?? INTERRUPT_TIMEOUT_MS
   const continuationDeadlineMs = options.continuationDeadlineMs ?? CONTINUATION_DEADLINE_MS
   const sessions = new Map<string, ClaudeSession>()
+  const drainingSessions = new Set<ClaudeSession>()
+  const warming = new Map<string, { controller: AbortController; promise: Promise<ClaudeSession> }>()
+  let disposing = false
+  const COMMANDS_CACHE_MAX = 64
+  const PROBE_POOL_IDLE_MS = 45_000
+  const PROBE_POOL_MAX = 4
+  const commandCache = new Map<string, { at: number; commands: Promise<AgentCommand[]> }>()
+  type ProbeEntry = {
+    proc: ClaudeProcess
+    stamp: string
+    inflight: number
+    timer?: ReturnType<typeof setTimeout>
+  }
+  const probePools = new Map<string, ProbeEntry>()
+  const probeCreates = new Map<string, Promise<ProbeEntry>>()
+  const stopProbeEntry = async (cwd: string, entry: ProbeEntry) => {
+    clearTimeout(entry.timer)
+    entry.timer = undefined
+    if (probePools.get(cwd) === entry) probePools.delete(cwd)
+    await entry.proc.stop().catch(() => undefined)
+  }
+  const hasWarmProbe = (cwd = tmpdir()) => {
+    const entry = probePools.get(cwd)
+    return Boolean(entry?.proc.usable && entry.stamp === currentFingerprint())
+  }
+  const findLiveIdleSession = (cwd?: string) =>
+    [...sessions.values()].find((s) => (!cwd || s.cwd === cwd) && !s.turn && !s.closing && s.proc.usable)
+  const ensureProbeEntry = async (cwd: string, timeoutMs: number, stamp: string): Promise<ProbeEntry> => {
+    const pendingCreate = probeCreates.get(cwd)
+    if (pendingCreate) return pendingCreate
+    const createPromise = (async (): Promise<ProbeEntry> => {
+      let current = probePools.get(cwd)
+      if (current && (!current.proc.usable || current.stamp !== stamp)) {
+        await stopProbeEntry(cwd, current)
+        current = undefined
+      }
+      if (current) return current
+      if (disposing) throw new Error("Claude adapter disposed")
+      if (probePools.size >= PROBE_POOL_MAX) {
+        for (const [oldCwd, oldEntry] of probePools) {
+          if (oldEntry.inflight === 0) {
+            void stopProbeEntry(oldCwd, oldEntry)
+            if (probePools.size < PROBE_POOL_MAX) break
+          }
+        }
+      }
+      const proc = new ClaudeProcess(argv(PROBE_FLAGS), cwd, () => undefined, PROBE_ENV, timeoutMs)
+      const created: ProbeEntry = { proc, stamp, inflight: 0 }
+      probePools.set(cwd, created)
+      void proc.closed.then(() => {
+        if (probePools.get(cwd) === created) {
+          clearTimeout(created.timer)
+          probePools.delete(cwd)
+        }
+      })
+      return created
+    })().finally(() => {
+      if (probeCreates.get(cwd) === createPromise) probeCreates.delete(cwd)
+    })
+    probeCreates.set(cwd, createPromise)
+    return createPromise
+  }
+  const withProbeProcess = async <T>(
+    cwd: string,
+    timeoutMs: number,
+    fn: (proc: ClaudeProcess) => Promise<T>,
+    options: { evictIfSoleCaller?: boolean } = {},
+  ): Promise<T> => {
+    if (disposing) throw new Error("Claude adapter disposed")
+    const stamp = currentFingerprint()
+    let entry: ProbeEntry | undefined
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const existing = probePools.get(cwd)
+      if (existing && existing.proc.usable && existing.stamp === stamp && !probeCreates.has(cwd)) {
+        entry = existing
+        break
+      }
+      const created = await ensureProbeEntry(cwd, timeoutMs, stamp)
+      if (disposing) throw new Error("Claude adapter disposed")
+      if (probePools.get(cwd) === created && created.proc.usable) {
+        entry = created
+        break
+      }
+    }
+    if (!entry) throw new Error("Claude probe process exited immediately after spawn")
+    clearTimeout(entry.timer)
+    entry.timer = undefined
+    probePools.delete(cwd)
+    probePools.set(cwd, entry)
+    entry.inflight += 1
+    let transportFailure = false
+    try {
+      return await fn(entry.proc)
+    } catch (error) {
+      transportFailure = !entry.proc.usable || error instanceof RpcTimeoutError
+      const shouldEvict = transportFailure || (options.evictIfSoleCaller === true && entry.inflight === 1)
+      if (shouldEvict && probePools.get(cwd) === entry) {
+        if (entry.inflight > 1) {
+          // Detach so siblings do not lose the process mid-request; stop once inflight reaches 0.
+          clearTimeout(entry.timer)
+          entry.timer = undefined
+          probePools.delete(cwd)
+        } else {
+          await stopProbeEntry(cwd, entry)
+        }
+      }
+      throw error
+    } finally {
+      entry.inflight -= 1
+      if (!entry.proc.usable || disposing || probePools.get(cwd) !== entry) {
+        if (entry.inflight === 0) void stopProbeEntry(cwd, entry)
+      } else if (probePools.get(cwd) === entry && entry.inflight === 0) {
+        const ref = entry
+        entry.timer = setTimeout(() => {
+          if (probePools.get(cwd) === ref && ref.inflight === 0) void stopProbeEntry(cwd, ref)
+        }, PROBE_POOL_IDLE_MS)
+        entry.timer.unref?.()
+      }
+    }
+  }
+  const probeCommands = async (cwd: string): Promise<AgentCommand[]> => {
+    const probeTimeoutMs = Math.min(MODELS_TIMEOUT_MS, requestTimeoutMs === REQUEST_TIMEOUT_MS ? MODELS_TIMEOUT_MS : requestTimeoutMs)
+    return withProbeProcess(
+      cwd,
+      probeTimeoutMs,
+      async (proc) => nativeClaudeCommands(parseNativeCommands(await proc.request({ subtype: "initialize" }, probeTimeoutMs), cwd)),
+      { evictIfSoleCaller: true },
+    )
+  }
   // Sessions whose process has no running turn, least recently used first; `warmed` is the part no turn has used yet.
   const resting = new Set<string>()
   const warmed = new Set<string>()
   // Last cumulative cost seen per Rudder session; survives respawns (see turnCost).
   const costMarks = new Map<string, CostMark>()
   let models: Promise<AgentModel[]> | undefined
+  // list_models `resolvedModel` → the list's own entry (alias first), so a reported full id names a row of the list.
+  const aliases = new Map<string, { id: string; label: string }>()
   // The latest rate_limit_event per rateLimitType, from any session's process.
   const rateLimits = new Map<string, Json>()
+  const nowFn = options.now ?? Date.now
+  const usageTimeoutMs = options.usageTimeoutMs ?? USAGE_TIMEOUT_MS
   let rateLimitsAt = 0
   // Native rewinds waiting for the next process of the session: --resume-session-at cuts the CLI's own transcript
   // after that record. Kept until a turn ran on such a process, so a warm process stopped unused does not lose it.
   const resumeAt = new Map<string, { nativeId: string; uuid: string }>()
 
-  function spawn(ctx: WarmContext): ClaudeSession {
+  function currentFingerprint(): string {
+    const resolved = resolvedBinary(command) ?? command
+    return resolved ? binaryFingerprint(resolved, options.watchedBinaryFiles?.()) : ""
+  }
+
+  function recordLifecycle(
+    session: ClaudeSession,
+    reason: ProcessRecycleReason,
+    action: "closed" | "draining" | "poisoned",
+    detail?: string,
+    rssBytes?: number,
+  ) {
+    lifecycleLog?.record({
+      at: Date.now(),
+      agent: options.spec.id,
+      pid: session.proc.pid,
+      reason,
+      action,
+      ...(session.runningVersion ? { runningVersion: session.runningVersion } : {}),
+      ...(options.diskVersion ? { diskVersion: options.diskVersion() } : {}),
+      binaryChanged: session.fingerprint !== "" && session.fingerprint !== currentFingerprint(),
+      ...(rssBytes !== undefined ? { rssBytes } : {}),
+      uptimeSec: Math.max(0, Math.round((Date.now() - session.startedAt) / 1000)),
+      controlTimeouts: session.controlTimeouts,
+      activeSessions: session.turn ? 1 : 0,
+      ...(detail ? { detail } : {}),
+    })
+  }
+
+  function closeRetiredSession(
+    session: ClaudeSession,
+    reason: ProcessRecycleReason,
+    detail?: string,
+    opts?: { force?: boolean; rssBytes?: number; logClose?: boolean },
+  ): Promise<void> {
+    clearTimeout(session.idle)
+    if (sessions.get(session.sessionId) === session) sessions.delete(session.sessionId)
+    unpark(session.sessionId)
+    drainingSessions.add(session)
+    if (session.closing) return session.closing
+    if (opts?.logClose !== false) recordLifecycle(session, reason, "closed", detail, opts?.rssBytes)
+    const stopProc = opts?.force
+      ? (() => {
+          session.proc.kill()
+          return session.proc.closed.then(() => {})
+        })()
+      : session.proc.stop()
+    session.closing = Promise.all([stopProc, session.disposeUpstream()])
+      .then(() => {})
+      .finally(() => {
+        drainingSessions.delete(session)
+      })
+    return session.closing
+  }
+
+  async function retireSession(
+    session: ClaudeSession,
+    reason: ProcessRecycleReason,
+    detail?: string,
+    opts?: { force?: boolean; rssBytes?: number },
+  ): Promise<"closed" | "draining" | "missing"> {
+    if (!session.proc.alive && !session.closing) return "missing"
+    clearTimeout(session.idle)
+    if (sessions.get(session.sessionId) === session) sessions.delete(session.sessionId)
+    unpark(session.sessionId)
+    if (reason === "control_timeout") session.poisoned = true
+    if (session.turn && !opts?.force) {
+      if (!session.draining) {
+        session.draining = reason
+        drainingSessions.add(session)
+        recordLifecycle(session, reason, "draining", detail, opts?.rssBytes)
+      }
+      return "draining"
+    }
+    await closeRetiredSession(session, reason, detail, { force: opts?.force, rssBytes: opts?.rssBytes })
+    return "closed"
+  }
+
+  function poisonSession(session: ClaudeSession, error: RpcTimeoutError) {
+    // `initialize`, `get_context_usage` & `get_settings` are optional feature probes on older CLIs; `interrupt` already kills on timeout.
+    if (error.method === "initialize" || error.method === "get_context_usage" || error.method === "get_settings" || error.method === "interrupt") return
+    session.controlTimeouts += 1
+    session.poisoned = true
+    recordLifecycle(session, "control_timeout", "poisoned", `${error.method}: ${errorMessage(error)}`)
+    clearTimeout(session.idle)
+    if (sessions.get(session.sessionId) === session) sessions.delete(session.sessionId)
+    unpark(session.sessionId)
+    if (session.turn) {
+      if (!session.draining) {
+        session.draining = "control_timeout"
+        drainingSessions.add(session)
+        recordLifecycle(session, "control_timeout", "draining", `${error.method} timed out while busy`)
+      }
+      return
+    }
+    void closeRetiredSession(session, "control_timeout", `${error.method} timed out`, { logClose: false })
+  }
+
+  function evaluateSessionReuse(session: ClaudeSession) {
+    return evaluateProcessReuse(
+      {
+        startedAt: session.startedAt,
+        binaryFingerprint: session.fingerprint,
+        launchDiskVersion: session.launchDiskVersion,
+        runningVersion: session.runningVersion,
+        draining: session.draining,
+        poisoned: session.poisoned,
+      },
+      {
+        binaryFingerprint: currentFingerprint(),
+        diskVersion: options.diskVersion?.(),
+        maxAgeMs: policy.maxAgeMs,
+      },
+    )
+  }
+
+  function spawn(ctx: WarmContext, upstreamAttachment?: UpstreamAttachment): ClaudeSession {
     const nativeId = ctx.nativeId ?? crypto.randomUUID()
     const base = [...SESSION_FLAGS]
     if (ctx.permissionMode !== "native") base.push("--permission-mode", claudePermissionFlag(ctx.permissionMode))
@@ -262,13 +586,18 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     // --settings merges. Fast is a launch setting, so turning it off respawns without the flag.
     const fast = ctx.speed === "fast"
     if (fast) base.push("--settings", JSON.stringify({ fastMode: true }))
+    if (upstreamAttachment?.claudeMcpServer && options.upstreamInteraction) {
+      base.push("--mcp-config", JSON.stringify({ mcpServers: { [options.upstreamInteraction.id]: upstreamAttachment.claudeMcpServer } }))
+    }
     // A copy forks its source on the first turn; --session-id names the fork (allowed only with --fork-session).
     const fork = !ctx.nativeId && ctx.forkFrom ? ctx.forkFrom : undefined
     if (fork) base.push("--resume", fork, "--fork-session", "--session-id", nativeId)
     else base.push(ctx.nativeId ? "--resume" : "--session-id", nativeId)
     const cut = resumeAt.get(ctx.sessionId)
-    const cutAt = !fork && cut && cut.nativeId === ctx.nativeId ? cut.uuid : undefined
+    const cutAt = !fork && ctx.nativeId ? (ctx.nativeResumeAt ?? (cut?.nativeId === ctx.nativeId ? cut.uuid : undefined)) : undefined
     if (cutAt) base.push("--resume-session-at", cutAt)
+    const fingerprint = currentFingerprint()
+    const initialDiskVersion = options.diskVersion?.()
     const session = new ClaudeSession(
       {
         sessionId: ctx.sessionId,
@@ -280,6 +609,13 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
         fast,
         model: ctx.model,
         mode: ctx.permissionMode,
+        fingerprint,
+        launchDiskVersion: initialDiskVersion,
+        runningVersion: initialDiskVersion,
+        defaultTimeoutMs: requestTimeoutMs,
+        ...(options.upstreamInteraction ? { upstreamInteraction: options.upstreamInteraction } : {}),
+        ...(upstreamAttachment ? { upstreamAttachment } : {}),
+        onTimeout: (error) => poisonSession(session, error),
         onLateFrame: (frame) => {
           if (!lateSink || !session.owner || frame.type !== "assistant") return false
           const task = str(frame.task_id)
@@ -301,7 +637,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
           const kind = str(info.rateLimitType)
           if (!kind) return
           rateLimits.set(kind, info)
-          rateLimitsAt = Date.now()
+          rateLimitsAt = nowFn()
         },
       },
       argv(base),
@@ -309,22 +645,51 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     session.owner = ctx.executionIdentity
     session.proc.closed.then((code) => {
       clearTimeout(session.idle)
+      drainingSessions.delete(session)
       if (sessions.get(ctx.sessionId) === session) sessions.delete(ctx.sessionId)
       if (!sessions.has(ctx.sessionId)) unpark(ctx.sessionId)
+      if (!disposing && !session.closing) recordLifecycle(session, "process_exited", "closed", `exit code ${code}`)
+      void session.disposeUpstream()
       session.turn?.exited(code, session.proc.stderr)
     })
     sessions.set(ctx.sessionId, session)
     return session
   }
 
+  async function spawnWithUpstream(ctx: WarmContext, signal?: AbortSignal): Promise<ClaudeSession> {
+    const provider = options.upstreamInteraction
+    if (!provider) return spawn(ctx)
+    const attachment = await provider.attach({ agentId: options.spec.id, sessionId: ctx.sessionId, cwd: ctx.cwd })
+    if (signal?.aborted || disposing) {
+      await Promise.resolve(attachment.dispose()).catch((error) =>
+        console.warn(`rudderd: ${options.spec.id} upstream interaction dispose failed: ${errorMessage(error)}`),
+      )
+      throw new AbortedBeforeSpawnError()
+    }
+    try {
+      return spawn(ctx, attachment)
+    } catch (error) {
+      await Promise.resolve(attachment.dispose()).catch((disposeError) =>
+        console.warn(`rudderd: ${options.spec.id} upstream interaction dispose failed: ${errorMessage(disposeError)}`),
+      )
+      throw error
+    }
+  }
+
   // The one way a process goes idle: a stop timer, a place at the young end of the pool, and the pool trimmed to its
-  // caps (the oldest warm ones past `warmLimit`, then the oldest of any past `idleLimit`).
+  // caps (the oldest warm ones first, and only a used turn may evict the oldest used process past `idleLimit`).
   function park(session: ClaudeSession, ms: number, warm: boolean) {
     clearTimeout(session.idle)
     const stopWhenIdle = () => {
-      // A kept wake is waiting for its continuation turn; stopping the CLI would lose it.
-      if (session.keeping) session.idle = setTimeout(stopWhenIdle, ms)
-      else void session.proc.stop()
+      // A kept wake is waiting for its continuation turn; stopping the CLI would lose it (until CLAUDE_WAKE_KEEP_MS expires).
+      if (session.keeping) {
+        session.idle = setTimeout(stopWhenIdle, ms)
+        session.idle.unref?.()
+        return
+      }
+      if (!session.closing) {
+        void closeRetiredSession(session, "idle_retired", `claude session idle for ${ms} ms`)
+      }
     }
     session.idle = setTimeout(stopWhenIdle, ms)
     session.idle.unref?.()
@@ -332,17 +697,40 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     unpark(session.sessionId)
     resting.add(session.sessionId)
     if (warm) warmed.add(session.sessionId)
-    for (const id of resting) {
-      const over = resting.size > idleLimit
-      if (!over && warmed.size <= warmLimit) break
-      if (!over && !warmed.has(id)) continue
-      unpark(id)
+    const evict = (id: string): boolean => {
+      if (id === session.sessionId) return false
       const idle = sessions.get(id)
-      if (!idle || idle.turn || idle.keeping) continue
+      if (!idle || idle.turn || idle.keeping) return false
+      unpark(id)
       sessions.delete(id)
       clearTimeout(idle.idle)
-      void idle.proc.stop()
+      void closeRetiredSession(idle, "idle_retired", "evicted from idle cap")
+      return true
     }
+    for (const id of [...warmed]) {
+      if (warmed.size <= warmLimit && resting.size <= idleLimit) break
+      evict(id)
+    }
+    if (!warm) {
+      for (const id of [...resting]) {
+        if (resting.size <= idleLimit) break
+        if (warmed.has(id)) continue
+        evict(id)
+      }
+    }
+  }
+
+  function activeSession(sessionId: string): ClaudeSession | undefined {
+    const current = sessions.get(sessionId)
+    return current?.turn ? current : [...drainingSessions].find((session) => session.sessionId === sessionId && session.turn)
+  }
+
+  function findSession(sessionId: string): ClaudeSession | undefined {
+    return sessions.get(sessionId) ?? [...drainingSessions].find((session) => session.sessionId === sessionId)
+  }
+
+  function sessionsFor(sessionId: string): ClaudeSession[] {
+    return [...sessions.values(), ...drainingSessions].filter((session) => session.sessionId === sessionId)
   }
 
   function unpark(sessionId: string) {
@@ -352,10 +740,27 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
 
   // Reuses the live process when it still matches the session; otherwise respawns with --resume.
   async function acquire(ctx: AdapterContext): Promise<ClaudeSession> {
+    const pendingWarm = warming.get(ctx.sessionId)
+    if (pendingWarm) {
+      await unlessAborted(pendingWarm.promise, ctx.signal).catch(() => undefined)
+      if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
+    }
+    if ([...drainingSessions].some((session) => session.sessionId === ctx.sessionId || (ctx.nativeId && session.nativeId === ctx.nativeId))) {
+      await waitForProcessRelease(() => ![...drainingSessions].some((session) =>
+        session.sessionId === ctx.sessionId || (ctx.nativeId && session.nativeId === ctx.nativeId)), ctx.signal)
+    }
     let session = sessions.get(ctx.sessionId)
     if (session?.turn) throw new Error(`Claude session ${ctx.sessionId} already has a running turn`)
     if (session) clearTimeout(session.idle)
     unpark(ctx.sessionId)
+    if (session) {
+      const decision = evaluateSessionReuse(session)
+      if (decision !== "reuse") {
+        await retireSession(session, decision.reason, decision.detail)
+        session = undefined
+        if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
+      }
+    }
     const fast = ctx.speed === "fast"
     const matches =
       session?.proc.usable &&
@@ -364,51 +769,70 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       (session.effort === ctx.effort || ctx.effort !== undefined) &&
       (ctx.nativeId ? session.nativeId === ctx.nativeId : !session.confirmed)
     if (session && !matches) {
-      await session.proc.stop()
+      await retireSession(session, "process_exited", "session configuration changed")
       session = undefined
+      if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
+    }
+    const abortReused = (reused: ClaudeSession): never => {
+      if (reused.proc.usable && !reused.closing && !reused.draining) park(reused, idleTimeoutMs, false)
+      throw new AbortedBeforeSpawnError()
     }
     if (session && (session.effort !== ctx.effort || session.fast !== fast)) {
       try {
         // Effort and fast mode change in place, saving the ~3 s cold start a respawn costs.
-        await session.proc.request({ subtype: "apply_flag_settings", settings: { effortLevel: ctx.effort, fastMode: fast ? true : null } })
+        const reply = await unlessAborted(
+          session.proc.request({ subtype: "apply_flag_settings", settings: { effortLevel: ctx.effort, fastMode: fast ? true : null } }),
+          ctx.signal,
+        )
+        if (ctx.signal.aborted || reply === undefined) abortReused(session)
         session.effort = ctx.effort
         session.fast = fast
-      } catch {
+      } catch (error) {
+        if (error instanceof AbortedBeforeSpawnError) throw error
         // The respawn below passes --effort / --settings instead.
-        await session.proc.stop()
+        await (session.closing ?? closeRetiredSession(session, session.poisoned ? "control_timeout" : "process_exited", "apply_flag_settings failed", { logClose: !session.poisoned }))
         session = undefined
+        if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
       }
     }
     if (session && session.model !== ctx.model) {
       try {
-        await session.proc.request({ subtype: "set_model", model: ctx.model ?? "default" })
+        const reply = await unlessAborted(session.proc.request({ subtype: "set_model", model: ctx.model ?? "default" }), ctx.signal)
+        if (ctx.signal.aborted || reply === undefined) abortReused(session)
         session.model = ctx.model
-      } catch {
+      } catch (error) {
+        if (error instanceof AbortedBeforeSpawnError) throw error
         // The respawn below passes --model instead.
-        await session.proc.stop()
+        await (session.closing ?? closeRetiredSession(session, session.poisoned ? "control_timeout" : "process_exited", "set_model failed", { logClose: !session.poisoned }))
         session = undefined
+        if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
       }
     }
     const mode = ctx.permissionMode
     if (session && session.mode !== mode && LAUNCH_ONLY_MODES.has(mode)) {
-      await session.proc.stop()
+      await closeRetiredSession(session, "process_exited", "permission mode requires relaunch", { logClose: false })
       session = undefined
+      if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
     }
     if (session && session.mode !== mode) {
       try {
-        await session.proc.request({ subtype: "set_permission_mode", mode: claudeControlMode(mode) })
+        const reply = await unlessAborted(session.proc.request({ subtype: "set_permission_mode", mode: claudeControlMode(mode) }), ctx.signal)
+        if (ctx.signal.aborted || reply === undefined) abortReused(session)
         session.mode = mode
-      } catch {
+      } catch (error) {
+        if (error instanceof AbortedBeforeSpawnError) throw error
         // The respawn below passes --permission-mode instead.
-        await session.proc.stop()
+        await (session.closing ?? closeRetiredSession(session, session.poisoned ? "control_timeout" : "process_exited", "set_permission_mode failed", { logClose: !session.poisoned }))
         session = undefined
+        if (ctx.signal.aborted) throw new AbortedBeforeSpawnError()
       }
     }
-    return session ?? spawn(ctx)
+    return session ?? (options.upstreamInteraction ? spawnWithUpstream(ctx, ctx.signal) : spawn(ctx))
   }
 
   async function runTurn(session: ClaudeSession, userText: string, ctx: AdapterContext) {
-    const turn = new Turn(session, ctx, options.openUrl ?? openExternalUrl)
+    const turn = new Turn(session, trackTurnProgress(session, ctx), options.openUrl ?? openExternalUrl)
+    turn.onInitModel = (model) => void ctx.emit(effectiveEvent({ model }))
     turn.manualCompact = /^\/compact(\s|$)/.test(userText.trim())
     session.owner = ctx.executionIdentity
     session.turn = turn
@@ -419,9 +843,9 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       (error: Error) => error,
     )
     try {
-      const content = await claudeUserContent(userText, ctx.images ?? [])
+      const content = await unlessAborted(claudeUserContent(userText, ctx.images ?? []).then((value) => ({ value })), ctx.signal)
       // An interrupt sent before the user line would not stop the run that line starts.
-      if (ctx.signal.aborted) {
+      if (!content || ctx.signal.aborted) {
         ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
         return
       }
@@ -436,15 +860,19 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       } else {
         session.hear()
         session.foldWake(turn)
-        session.proc.send({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" })
+        ctx.assertLaunchCurrent?.()
+        session.proc.send({ type: "user", message: { role: "user", content: content.value }, parent_tool_use_id: null, session_id: "" })
         turn.started = true
+        void reportEffective(session, ctx)
       }
       let failure = await outcome
       turn.closeTools()
       turn.closeCompaction()
-      turn.reportNative()
+      const lastMessageId = turn.reportNative()
       const results = turn.results
-      const reported = results.map((entry) => resultFailure(entry, turn, session)).find(Boolean)
+      const reported = turn.usageLimitObserved && turn.latestOwnedResult
+        ? resultFailure(turn.latestOwnedResult, turn, session)
+        : results.map((entry) => resultFailure(entry, turn, session)).find(Boolean)
       const stale = staleResume(failure ?? reported, turn, session)
       if (stale) throw stale
       const result = mergeResults(results)
@@ -452,33 +880,56 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
         if (!turn.interrupted) {
           for (const entry of results) if (!entry.is_error && typeof entry.result === "string" && entry.result) turn.recoverResult(entry)
         }
-        const usage = await turnUsage(result, session, costMarks)
-        if (usage) ctx.emit({ type: "usage", usage })
+        const observedAt = Date.now()
+        const { used, size } = await readClaudeContext(session)
+        if (used !== undefined && size !== undefined) ctx.emit({ type: "contextSnapshot", used, size, observedAt })
+        const usage = turnUsage(result, session, costMarks)
+        if (usage) {
+          if (used !== undefined) usage.contextUsed = used
+          if (size !== undefined) usage.contextSize = size
+          ctx.emit({ type: "usage", usage })
+        }
         failure ??= reported
       }
       if (turn.interrupted && !turn.wroteText) ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
       ctx.emit({ type: "replyDisposition", value: turn.finalText ? "present" : turn.wroteText ? "unknown" : "absent", nativeMessageIds: [...turn.finalIds] })
       if (failure) throw failure
+      if (!turn.interrupted && session.confirmed && session.resumeAt && lastMessageId && lastMessageId !== session.resumeAt) {
+        const path = await findTranscriptAsync(options.projectsDir ?? claudeHandoffDirs().projectsDir, session.nativeId, { fresh: true })
+        if (path) {
+          // Initialization and stdin delivery are not evidence that the CLI persisted the cut.
+          const cursor = await Promise.race([
+            nativeRewindCursor(path, lastMessageId).catch(() => undefined),
+            Bun.sleep(1_000).then(() => undefined),
+          ])
+          if (cursor && !ctx.signal.aborted) {
+            const cut = session.resumeAt
+            await ctx.emit({ type: "native", nativeId: session.nativeId, rewindApplied: { cut, cursor } })
+            if (resumeAt.get(ctx.sessionId)?.uuid === cut) resumeAt.delete(ctx.sessionId)
+            session.resumeAt = undefined
+          }
+        }
+      }
     } finally {
       clearTimeout(deadline)
       ctx.signal.removeEventListener("abort", onAbort)
       turn.dispose()
       session.turn = undefined
-      // The CLI has written the cut transcript once a turn ran on it; resuming plainly keeps the cut from here on.
-      if (session.resumeAt && session.confirmed && turn.started && resumeAt.get(ctx.sessionId)?.uuid === session.resumeAt) {
-        resumeAt.delete(ctx.sessionId)
+      session.lastActivityAt = Date.now()
+      if (session.draining) {
+        void closeRetiredSession(session, session.draining, "drained session became idle")
+      } else if (session.proc.usable) {
+        park(session, idleTimeoutMs, false)
       }
-      if (session.proc.usable) park(session, idleTimeoutMs, false)
     }
-    ctx.emit({ type: "lifecycle", phase: "terminal", terminalStatus: turn.interrupted ? "interrupted" : "completed", pendingFinalization: false })
+    ctx.emit({ type: "lifecycle", phase: "terminal", terminalStatus: turn.interrupted ? "interrupted" : "completed", confirmedResult: turn.confirmedResult, pendingFinalization: false })
   }
 
   async function fetchModels(): Promise<AgentModel[]> {
-    // list_models is answered before any user message, so no session is created.
-    const proc = new ClaudeProcess(argv(PROBE_FLAGS), tmpdir(), () => undefined, PROBE_ENV)
-    try {
+    const requestModels = async (proc: ClaudeProcess) => {
       const response = await proc.request({ subtype: "list_models" }, MODELS_TIMEOUT_MS)
       const list = Array.isArray(response.models) ? response.models : []
+      recordAliases(list.filter(isObject))
       return list.filter(isObject).flatMap((entry) => {
         const id = str(entry.value)
         if (!id) return []
@@ -486,54 +937,141 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
         const speeds = entry.supportsFastMode === true ? CLAUDE_FAST_SPEEDS : undefined
         return [{ id, label: str(entry.displayName) || id, efforts, ...(speeds ? { speeds, defaultSpeed: "off" } : {}) }]
       })
-    } finally {
-      await proc.stop()
+    }
+    const live = findLiveIdleSession()
+    if (live) {
+      try {
+        return await requestModels(live.proc)
+      } catch {
+        // Fall through to pooled probe if the live session closed or declined meanwhile.
+      }
+    }
+    return withProbeProcess(tmpdir(), requestTimeoutMs, requestModels)
+  }
+
+  function recordAliases(list: Json[]) {
+    for (const entry of list) {
+      const id = str(entry.value)
+      const resolved = str(entry.resolvedModel)
+      if (!id || !resolved || id === "default") continue
+      const known = aliases.get(resolved)
+      // An alias (opus) names the row the picker ticks; the full id's own row (claude-opus-5-5) only when no alias does.
+      if (!known || (known.id === resolved && id !== resolved)) aliases.set(resolved, { id, label: str(entry.displayName) || id })
     }
   }
 
-  // get_usage, at most once a minute (a new rate_limit_event reads again sooner). A cold read takes about 6 s, so an
-  // older answer is returned at once while a new one is read. "unsupported": the CLI has no get_usage or it failed;
-  // asked again after USAGE_RETRY_MS.
-  let usage: { at: number; value: AgentQuota | undefined | "unsupported" } | undefined
-  let usageReading: Promise<AgentQuota | undefined | "unsupported"> | undefined
+  /** `applied` as an `effective` event: the list's id for the model, and the 1M window in its name. */
+  function effectiveEvent(applied: ClaudeApplied): Extract<AgentEvent, { type: "effective" }> {
+    const named = applied.model ? (aliases.get(applied.model) ?? { id: applied.model, label: claudeModelName(applied.model) }) : undefined
+    const label = named && applied.contextSize !== undefined && applied.contextSize >= 1_000_000 ? `${named.label} (1M)` : named?.label
+    return { type: "effective", ...(named ? { model: named.id } : {}), ...(label ? { modelLabel: label } : {}), ...(applied.effort ? { effort: applied.effort } : {}) }
+  }
 
-  function readUsage(): Promise<AgentQuota | undefined | "unsupported"> {
-    const now = Date.now()
-    if (usage && now - usage.at < (usage.value === "unsupported" ? USAGE_RETRY_MS : USAGE_TTL_MS) && usage.at > rateLimitsAt) {
-      return Promise.resolve(usage.value)
+  // Once per process and choice: what the process really runs with (flags, user and project settings, modelSettings).
+  // A CLI without get_settings reports the model its system/init named (Turn.init), effort unknown.
+  async function reportEffective(session: ClaudeSession, ctx: AdapterContext) {
+    const key = `${session.model ?? ""}\0${session.effort ?? ""}\0${session.fast}`
+    if (session.effectiveKey === key) return
+    session.effectiveKey = key
+    const applied = await readClaudeApplied(session.proc)
+    if (session.effectiveKey !== key) return
+    if (applied === "unsupported") {
+      session.settingsUnsupported = true
+      if (session.initModel) void ctx.emit(effectiveEvent({ model: session.initModel }))
+      return
+    }
+    if (!applied) {
+      // No answer this time (busy, timed out): the next turn asks again.
+      session.effectiveKey = undefined
+      return
+    }
+    // The list's aliases name the model the way the picker does (review L3): read it once if no one has yet.
+    await ensureModels().catch(() => undefined)
+    void ctx.emit(effectiveEvent(applied))
+  }
+
+  function ensureModels(): Promise<AgentModel[]> {
+    models ??= fetchModels().catch((error: unknown) => {
+      models = undefined
+      throw error
+    })
+    return models
+  }
+
+  // get_usage, at most once a minute (a new rate_limit_event reads again sooner). Real protocol "unsupported"
+  // (older CLI without get_usage) backs off for USAGE_RETRY_MS (10 min); transient timeouts/process errors back off
+  // for USAGE_TRANSIENT_RETRY_MS (30 s) and throw so readQuota keeps persisted lastQuota.
+  type UsageCache =
+    | { kind: "ok"; at: number; value: AgentQuota | undefined }
+    | { kind: "unsupported"; at: number }
+    | { kind: "transient"; at: number; error: Error }
+
+  let usage: UsageCache | undefined
+  let usageReading: Promise<UsageCache> | undefined
+  let usageSucceededAt = 0
+
+  function isUnsupportedUsageError(error: unknown): boolean {
+    if (error instanceof RpcTimeoutError) return false
+    return CLAUDE_UNSUPPORTED_USAGE_RE.test(errorMessage(error))
+  }
+
+  function readUsage(force = false, noSpawn = false): Promise<UsageCache> {
+    const current = nowFn()
+    if (!force && usage && usage.at > rateLimitsAt) {
+      const ttl =
+        usage.kind === "unsupported"
+          ? USAGE_RETRY_MS
+          : usage.kind === "transient"
+            ? USAGE_TRANSIENT_RETRY_MS
+            : USAGE_TTL_MS
+      if (current - usage.at < ttl) return Promise.resolve(usage)
+    }
+    if (!usageReading && noSpawn && !findLiveIdleSession() && !hasWarmProbe(tmpdir())) {
+      return Promise.reject(new BackgroundListSkipped("claude has no warm process to read limits"))
     }
     usageReading ??= fetchUsage()
-      .catch(() => "unsupported" as const)
-      .then((value) => {
-        usage = { at: Date.now(), value }
-        return value
+      .then((value): UsageCache => {
+        const at = nowFn()
+        if (value) usageSucceededAt = at
+        return { kind: "ok", at, value }
+      })
+      .catch((error: unknown): UsageCache => {
+        const at = nowFn()
+        if (isUnsupportedUsageError(error)) return { kind: "unsupported", at }
+        const err = error instanceof Error ? error : new Error(errorMessage(error))
+        return { kind: "transient", at, error: err }
+      })
+      .then((entry) => {
+        usage = entry
+        return entry
       })
       .finally(() => {
         usageReading = undefined
       })
-    const reading = usageReading
-    return usage && usage.value !== "unsupported" ? Promise.resolve(usage.value) : reading
+    return usageReading
   }
 
   async function fetchUsage(): Promise<AgentQuota | undefined> {
-    // Answered before any user message, like list_models: nothing is sent to the model and no session is kept.
-    const proc = new ClaudeProcess(argv(PROBE_FLAGS), tmpdir(), () => undefined, PROBE_ENV)
-    try {
-      return claudeUsage(await proc.request({ subtype: "get_usage", skip_behaviors: true }, USAGE_TIMEOUT_MS))
-    } finally {
-      await proc.stop()
+    const live = findLiveIdleSession()
+    if (live) {
+      try {
+        return claudeUsage(await live.proc.request({ subtype: "get_usage", skip_behaviors: true }, usageTimeoutMs), nowFn())
+      } catch (error) {
+        if (isUnsupportedUsageError(error) || error instanceof RpcTimeoutError) throw error
+      }
     }
+    // Shared short-lived probe process coalesces startup usage/models/account probes onto one CLI.
+    return withProbeProcess(tmpdir(), requestTimeoutMs, async (proc) =>
+      claudeUsage(await proc.request({ subtype: "get_usage", skip_behaviors: true }, usageTimeoutMs), nowFn()),
+    )
   }
 
   // The initialize reply names the account; only a definite "no credentials" counts as signed out.
   async function fetchAccount(): Promise<Json | undefined> {
-    const proc = new ClaudeProcess(argv(PROBE_FLAGS), tmpdir(), () => undefined, PROBE_ENV)
-    try {
+    return withProbeProcess(tmpdir(), requestTimeoutMs, async (proc) => {
       const response = await proc.request({ subtype: "initialize" }, MODELS_TIMEOUT_MS)
       return isObject(response.account) ? response.account : undefined
-    } finally {
-      await proc.stop()
-    }
+    })
   }
 
   return {
@@ -545,6 +1083,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       sessions.get(sessionId)?.quieten()
     },
     spec: options.spec,
+    tracksGenerationSubmission: true,
     async detect() {
       if (!Bun.which(command)) return unavailable(phoneCopy.commandMissing(command))
       const found = { available: true }
@@ -570,57 +1109,92 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       }
     },
     async listCommands(cwd) {
-      const proc = new ClaudeProcess(argv(PROBE_FLAGS), cwd, () => undefined, PROBE_ENV)
-      try {
-        const response = await proc.request({ subtype: "initialize" }, MODELS_TIMEOUT_MS)
-        if (!Array.isArray(response.commands)) throw new Error(`Claude initialize returned no commands catalogue for ${cwd}`)
-        const commands: ClaudeNativeCommand[] = []
-        for (const raw of response.commands) {
-          const command = obj(raw)
-          if (typeof command.name !== "string" || !command.name.trim() || /\p{Cc}/u.test(command.name) ||
-              (command.description !== undefined && typeof command.description !== "string")) {
-            throw new Error(`Claude initialize returned invalid commands metadata for ${cwd}`)
-          }
-          commands.push({ name: command.name, description: command.description })
-        }
-        return nativeClaudeCommands(commands)
-      } finally {
-        await proc.stop()
+      const warm = [...sessions.values()].find(session => session.cwd === cwd && session.commands && session.proc.usable)
+      if (warm?.commands) return nativeClaudeCommands(warm.commands)
+      const now = Date.now()
+      for (const [oldKey, oldEntry] of commandCache) {
+        if (now - oldEntry.at >= COMMANDS_CACHE_MS) commandCache.delete(oldKey)
       }
+      const key = `${binaryStamp(command)}\0${cwd}`
+      const hit = commandCache.get(key)
+      if (hit) {
+        commandCache.delete(key)
+        commandCache.set(key, hit)
+        return hit.commands
+      }
+      const entry = {
+        at: now,
+        commands: probeCommands(cwd).catch((error: unknown) => {
+          if (commandCache.get(key) === entry) commandCache.delete(key)
+          throw error
+        }),
+      }
+      commandCache.set(key, entry)
+      if (commandCache.size > COMMANDS_CACHE_MAX) {
+        const oldest = commandCache.keys().next().value
+        if (oldest !== undefined) commandCache.delete(oldest)
+      }
+      return entry.commands
+    },
+    effectiveConfigPaths(cwd) {
+      const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")
+      // Managed settings outrank the user's (macOS path; Linux /etc/claude-code). ANTHROPIC_MODEL is fixed for rudderd's life.
+      const managed = process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json" : "/etc/claude-code/managed-settings.json"
+      return [managed, join(root, "settings.json"), join(cwd, ".claude", "settings.json"), join(cwd, ".claude", "settings.local.json")]
+    },
+    // A probe in the folder, answered before any user message: what a session started there with no model or effort
+    // chosen runs with (user and project settings, modelSettings per model). An older CLI has nothing to say.
+    async effectiveSettings({ cwd }) {
+      if (!Bun.which(command)) return undefined
+      const applied = await withProbeProcess(cwd, requestTimeoutMs, (proc) => readClaudeApplied(proc, MODELS_TIMEOUT_MS))
+      if (applied === "unsupported") return undefined
+      // A probe that did not answer is a failed read: the cache keeps no empty answer for it.
+      if (!applied) throw new Error("Claude get_settings probe did not answer")
+      // The list's aliases name the model the way the picker does.
+      await ensureModels().catch(() => undefined)
+      const { model, modelLabel, effort } = effectiveEvent(applied)
+      return { ...(model ? { model } : {}), ...(modelLabel ? { modelLabel } : {}), ...(effort ? { effort } : {}), source: "config" as const }
     },
     listModels() {
-      models ??= fetchModels().catch((error: unknown) => {
-        models = undefined
-        throw error
-      })
-      return models
+      return ensureModels()
     },
     // The account's own windows from get_usage; a CLI without it falls back to the last rate_limit_event, with
     // empty windows until a turn on this computer reported one (the phone writes 「还没有数据」).
-    async limits(): Promise<AgentQuota | undefined> {
+    async limits(opts?: QuotaReadOptions): Promise<AgentQuota | undefined> {
       if (!Bun.which(command)) return undefined
-      const usage = await readUsage()
-      if (usage !== "unsupported") return usage
-      const now = Date.now()
-      const windows = [...rateLimits.values()].flatMap((info) => claudeRateLimit(info, now) ?? [])
-      return { windows, updatedAt: rateLimitsAt || now }
+      const result = await readUsage(opts?.force === true, opts?.noSpawn === true)
+      if (result.kind === "ok") return result.value
+      const current = nowFn()
+      const windows = [...rateLimits.values()].flatMap((info) => claudeRateLimit(info, current) ?? [])
+      if (result.kind === "transient") {
+        // Keep a previously obtained richer get_usage snapshot intact unless a newer rate_limit_event arrived.
+        if (windows.length > 0 && (usageSucceededAt === 0 || rateLimitsAt > usageSucceededAt)) {
+          return { windows, updatedAt: rateLimitsAt || current }
+        }
+        throw result.error
+      }
+      return { windows, updatedAt: rateLimitsAt || current }
     },
     async setMode(sessionId, mode) {
-      const session = sessions.get(sessionId)
+      const session = activeSession(sessionId)
       if (!session?.turn || !session.proc.usable || session.mode === mode || LAUNCH_ONLY_MODES.has(mode)) return false
       await session.proc.request({ subtype: "set_permission_mode", mode: claudeControlMode(mode) })
       session.mode = mode
       return true
     },
-    async steer(sessionId, text) {
-      const session = sessions.get(sessionId)
-      if (!session?.turn?.steerable || !session.proc.usable) return false
+    async steer(sessionId, text, images) {
+      const session = activeSession(sessionId)
+      const turn = session?.turn
+      if (!session || !turn?.steerable || !session.proc.usable) return false
+      const content = images?.length ? await claudeUserContent(text, images) : text
+      // Re-check after reading image files from disk: the turn or child process may have ended meanwhile.
+      if (session.turn !== turn || !turn.steerable || !session.proc.usable) return false
       // The CLI queues this line or folds it into the run it is in; either way the turn ends on the CLI's next idle.
       // An older CLI is counted: one more result, unless the echo shows it folded (`Turn.replayed`).
-      session.turn.expectRun(text)
+      turn.expectRun(content)
       session.proc.send({
         type: "user",
-        message: { role: "user", content: text },
+        message: { role: "user", content },
         parent_tool_use_id: null,
         session_id: "",
       })
@@ -629,64 +1203,151 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     warm(ctx) {
       // CLI start-up (hooks, plugins) took about 3 s before a turn could begin. The process waits on stdin until
       // the first message; unused, the warm idle timer stops it, and the idle pool's caps stop the oldest.
-      const live = sessions.get(ctx.sessionId)
-      if (live?.proc.usable) {
-        // Opened again: it moves to the young end with the lifetime it already had.
-        if (!live.turn && resting.delete(ctx.sessionId)) {
-          resting.add(ctx.sessionId)
-          if (warmed.delete(ctx.sessionId)) warmed.add(ctx.sessionId)
-        }
+      if ([...drainingSessions].some((session) => session.sessionId === ctx.sessionId || (ctx.nativeId && session.nativeId === ctx.nativeId))) {
         return
       }
-      park(spawn(ctx), warmIdleMs, true)
+      const live = sessions.get(ctx.sessionId)
+      if (live?.proc.usable) {
+        const decision = !live.turn ? evaluateSessionReuse(live) : "reuse"
+        if (decision !== "reuse") {
+          void retireSession(live, decision.reason, decision.detail)
+          return
+        } else {
+          // Opened again: it moves to the young end with the lifetime it already had.
+          if (!live.turn && resting.delete(ctx.sessionId)) {
+            resting.add(ctx.sessionId)
+            if (warmed.delete(ctx.sessionId)) warmed.add(ctx.sessionId)
+          }
+          return
+        }
+      }
+      const usedIdleCount = [...resting].filter((id) => !warmed.has(id)).length
+      // Never spawn a browse-only warm process if doing so would require evicting a used session.
+      if (warmLimit <= 0 || usedIdleCount >= idleLimit) return
+      if (!options.upstreamInteraction) {
+        park(spawn(ctx), warmIdleMs, true)
+        return
+      }
+      if (warming.has(ctx.sessionId)) return
+      const controller = new AbortController()
+      const entry = {
+        controller,
+        promise: spawnWithUpstream(ctx, controller.signal)
+          .then((warmedSession) => {
+            if (controller.signal.aborted || disposing) {
+              void warmedSession.proc.stop()
+              void warmedSession.disposeUpstream()
+            } else {
+              park(warmedSession, warmIdleMs, true)
+            }
+            return warmedSession
+          })
+          .finally(() => {
+            if (warming.get(ctx.sessionId) === entry) warming.delete(ctx.sessionId)
+          }),
+      }
+      entry.promise.catch(() => undefined)
+      warming.set(ctx.sessionId, entry)
     },
     async reply(userText, ctx) {
       if (ctx.signal.aborted) return
       ctx.emit({ type: "status", status: "running" })
-      const session = await acquire(ctx)
+      let session: ClaudeSession
+      try {
+        session = await acquire(ctx)
+      } catch (error) {
+        if (error instanceof AbortedBeforeSpawnError || ctx.signal.aborted) {
+          ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
+          return
+        }
+        throw error
+      }
       if (ctx.signal.aborted) {
         // No turn ran on it and acquire cleared any idle timer: left alone, the process would run until rudderd exits.
-        await session.proc.stop()
+        await Promise.all([session.proc.stop(), session.disposeUpstream()])
         ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
         return
       }
       try {
         await runTurn(session, userText, ctx)
       } catch (error) {
-        if (!(error instanceof StaleResumeError) || ctx.signal.aborted) throw error
+        if (!(error instanceof StaleResumeError) || ctx.signal.aborted || ctx.requireNativeSession) throw error
         // The resume id is gone (deleted, other machine): carry on in a fresh session, like Codex and ACP.
-        await session.proc.stop()
+        await Promise.all([session.proc.stop(), session.disposeUpstream()])
         // An abort that landed while the stale process stopped ends the turn here.
         if (ctx.signal.aborted) {
           ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
           return
         }
         const fresh = { ...ctx, nativeId: undefined, forkFrom: undefined }
+        let freshSession: ClaudeSession
+        try {
+          freshSession = options.upstreamInteraction ? await spawnWithUpstream(fresh, ctx.signal) : spawn(fresh)
+        } catch (spawnError) {
+          if (spawnError instanceof AbortedBeforeSpawnError || ctx.signal.aborted) {
+            ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
+            return
+          }
+          throw spawnError
+        }
         // A copy whose source is gone still carries the transcript over, so nothing is lost to announce.
-        if (ctx.forkFrom && !ctx.nativeId) return runTurn(spawn(fresh), withCarryOver(userText, ctx.carryOver), fresh)
+        if (ctx.forkFrom && !ctx.nativeId) return runTurn(freshSession, withCarryOver(userText, ctx.carryOver), fresh)
         // Rudder's own line, not the agent's: a notice the phone words in its own language.
         ctx.emit({ type: "text", id: crypto.randomUUID(), text: STALE_RESUME_NOTICE, notice: true, copy: phoneCopy.staleResume() })
-        await runTurn(spawn(fresh), userText, fresh)
+        await runTurn(freshSession, userText, fresh)
       }
     },
     async stopBackground(sessionId) {
-      const turn = sessions.get(sessionId)?.turn
+      const turn = activeSession(sessionId)?.turn
       if (!turn) return false
       return turn.stopBackground(REQUEST_TIMEOUT_MS)
     },
+    runtimePolicy: options.runtimePolicy,
     forks: true,
+    reportsProgress: true,
+    recoveryActivity(identity) {
+      const session = activeSession(identity.sessionId) ?? findSession(identity.sessionId)
+      if (!session?.turn || session.owner?.turnId !== identity.turnId || session.owner.generation !== identity.generation) return undefined
+      return { processExited: !session.proc.alive, openBackground: session.turn.background.open }
+    },
     processes() {
-      return [...sessions.values()]
+      const live = [...sessions.values(), ...drainingSessions]
+      return live
         .filter((session) => session.proc.alive)
         .map((session) => ({ agent: options.spec.id, pid: session.proc.pid, sessionIds: [session.sessionId], shared: false }))
     },
+    processStats(): ManagedProcessStats[] {
+      const all = [...sessions.values(), ...drainingSessions]
+      return all
+        .filter((session) => session.proc.alive)
+        .map((session) => ({
+          agent: options.spec.id,
+          pid: session.proc.pid,
+          startedAt: session.startedAt,
+          lastActivityAt: session.lastActivityAt,
+          lastTurnProgress: lastTurnProgress(session),
+          ...(session.runningVersion ? { runningVersion: session.runningVersion } : {}),
+          busy: Boolean(session.turn),
+          draining: session.draining !== undefined,
+          poisoned: session.poisoned,
+          controlTimeouts: session.controlTimeouts,
+          activeSessions: 1,
+        }))
+    },
+    async recycleProcess(pid, reason, info) {
+      const target = [...sessions.values(), ...drainingSessions].find((session) => session.proc.pid === pid)
+      if (!target) return "missing"
+      return retireSession(target, reason, info?.detail, { force: info?.force, rssBytes: info?.rssBytes })
+    },
     release(sessionId) {
+      warming.get(sessionId)?.controller.abort()
       const session = sessions.get(sessionId)
       if (!session || session.turn) return
       sessions.delete(sessionId)
       unpark(sessionId)
       clearTimeout(session.idle)
       void session.proc.stop()
+      void session.disposeUpstream()
     },
     async rewind(sessionId, cut) {
       if (!cut.keepThrough) return false
@@ -694,7 +1355,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       if (session?.turn) return false
       // The CLI exits with "No message found with message.uuid" at a record its transcript no longer has (rewound
       // or cleared in a terminal), which would fail every later turn.
-      const path = findTranscript(options.projectsDir ?? claudeHandoffDirs().projectsDir, cut.nativeId)
+      const path = await findTranscriptAsync(options.projectsDir ?? claudeHandoffDirs().projectsDir, cut.nativeId, { fresh: true })
       // Streamed (review2-1117): a long session's transcript is tens of MB, read whole just to find one uuid.
       if (!path || !(await fileContains(path, `"uuid":"${cut.keepThrough}"`))) return false
       resumeAt.set(sessionId, { nativeId: cut.nativeId, uuid: cut.keepThrough })
@@ -703,31 +1364,48 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
         sessions.delete(sessionId)
         unpark(sessionId)
         clearTimeout(session.idle)
-        await session.proc.stop()
+        await Promise.all([session.proc.stop(), session.disposeUpstream()])
       }
       return true
     },
     forget(sessionId) {
       costMarks.delete(sessionId)
       resumeAt.delete(sessionId)
-      const session = sessions.get(sessionId)
-      if (!session) return
+      warming.get(sessionId)?.controller.abort()
+      const matches = sessionsFor(sessionId)
+      if (matches.length === 0) return
       sessions.delete(sessionId)
       unpark(sessionId)
-      clearTimeout(session.idle)
-      void session.proc.stop()
+      for (const session of matches) {
+        drainingSessions.delete(session)
+        clearTimeout(session.idle)
+        void session.proc.stop()
+        void session.disposeUpstream()
+      }
     },
     async dispose() {
-      const live = [...sessions.values()]
+      disposing = true
+      const pendingWarms = [...warming.values()].map((entry) => {
+        entry.controller.abort()
+        return entry.promise.catch(() => undefined)
+      })
+      const pendingProbeCreates = [...probeCreates.values()].map((p) => p.catch(() => undefined))
+      await Promise.all(pendingProbeCreates)
+      const probes = [...probePools.entries()]
+      probePools.clear()
+      const live = [...sessions.values(), ...drainingSessions]
       sessions.clear()
+      drainingSessions.clear()
       resting.clear()
       warmed.clear()
-      await Promise.all(
-        live.map((session) => {
+      await Promise.all([
+        ...pendingWarms,
+        ...probes.map(([cwd, entry]) => stopProbeEntry(cwd, entry)),
+        ...live.map((session) => {
           clearTimeout(session.idle)
-          return session.proc.stop()
+          return Promise.all([session.closing ?? session.proc.stop(), session.disposeUpstream()])
         }),
-      )
+      ])
     },
   }
 }
@@ -738,12 +1416,19 @@ type Pending = { resolve: (response: Json) => void; reject: (error: Error) => vo
 class ClaudeProcess {
   readonly closed: Promise<number>
   alive = true
+  onTimeout?: (error: RpcTimeoutError) => void
   private stopping = false
   private readonly lines: LineProcess
   private readonly requests = new Map<string, Pending>()
   private nextRequest = 0
 
-  constructor(argv: string[], cwd: string, private readonly onFrame: (frame: Json) => void, env?: Record<string, string | undefined>) {
+  constructor(
+    argv: string[],
+    cwd: string,
+    private readonly onFrame: (frame: Json) => void,
+    env?: Record<string, string | undefined>,
+    private readonly defaultTimeoutMs: number = REQUEST_TIMEOUT_MS,
+  ) {
     this.lines = spawnLines(argv, { cwd, onLine: (line) => this.line(line), stderrMax: STDERR_TAIL, ...(env ? { env } : {}) })
     // Reported after stdout drained (bounded), so a final result line is never lost.
     this.closed = this.lines.exited.then((code) => {
@@ -772,24 +1457,29 @@ class ClaudeProcess {
     this.lines.write(JSON.stringify(frame))
   }
 
-  request(request: Json, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Json> {
+  request(request: Json, timeoutOrOptions: number | RpcRequestOptions = this.defaultTimeoutMs): Promise<Json> {
     if (!this.alive) return Promise.reject(new Error(`Claude process exited; cannot send ${String(request.subtype)}`))
+    const method = String(request.subtype)
+    const { timeoutMs, signal } = resolveRpcRequestOptions(timeoutOrOptions, this.defaultTimeoutMs)
+    if (signal?.aborted) {
+      const err = new RpcTimeoutError(method, timeoutMs ?? 0, true, `Claude aborted ${method}`)
+      this.onTimeout?.(err)
+      return Promise.reject(err)
+    }
     const id = `rudder_${++this.nextRequest}`
     return new Promise<Json>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.requests.delete(id)
-        reject(new Error(`Claude did not answer ${String(request.subtype)} within ${timeoutMs} ms`))
-      }, timeoutMs)
-      this.requests.set(id, {
-        resolve: (response) => {
-          clearTimeout(timer)
-          resolve(response)
-        },
-        reject: (error) => {
-          clearTimeout(timer)
-          reject(error)
-        },
+      const waiter = createTimedWaiter<Json>({
+        method,
+        timeoutMs,
+        signal,
+        timeoutMessage: (ms) => `Claude did not answer ${method} within ${ms} ms`,
+        abortMessage: () => `Claude aborted ${method}`,
+        onTimeout: (err) => this.onTimeout?.(err),
+        onCancel: () => this.requests.delete(id),
+        resolve,
+        reject,
       })
+      this.requests.set(id, waiter)
       this.send({ type: "control_request", request_id: id, request })
     })
   }
@@ -848,19 +1538,40 @@ type SessionInit = {
   fast: boolean
   model?: string
   mode: string
+  fingerprint: string
+  launchDiskVersion?: string
+  runningVersion?: string
+  defaultTimeoutMs?: number
+  upstreamInteraction?: UpstreamInteractionProvider
+  upstreamAttachment?: UpstreamAttachment
+  onTimeout?: (error: RpcTimeoutError) => void
   onRateLimit?: (info: Json) => void
 }
+
+class AbortedBeforeSpawnError extends Error {}
 
 // One Claude process bound to one Rudder session.
 class ClaudeSession {
   readonly proc: ClaudeProcess
+  readonly startedAt = Date.now()
+  lastActivityAt = Date.now()
+  readonly fingerprint: string
+  launchDiskVersion?: string
+  runningVersion?: string
+  draining?: ProcessRecycleReason
+  poisoned = false
+  controlTimeouts = 0
+  closing?: Promise<void>
   owner?: AdapterContext["executionIdentity"]
   private readonly onLateFrame?: (frame: Json) => boolean
+  private readonly upstreamInteraction?: UpstreamInteractionProvider
+  private upstreamAttachment?: UpstreamAttachment
+  private upstreamDispose?: Promise<void>
   readonly sessionId: string
   readonly nativeId: string
   readonly resumed: boolean
   // The --resume-session-at record this process started from, if any.
-  readonly resumeAt?: string
+  resumeAt?: string
   readonly cwd: string
   effort?: string
   fast: boolean
@@ -868,8 +1579,15 @@ class ClaudeSession {
   model?: string
   // The CLI's current mode as a Rudder id (from init / system status); ExitPlanMode approval switches it.
   mode: RudderPermissionMode
+  // The catalogue this process's initialize answered with; unset for an older CLI or a malformed answer.
+  commands?: ClaudeNativeCommand[]
   // Set by the first system/init: the CLI accepted the session id.
   confirmed = false
+  // system/init `model`: the full id this process runs (the effective model of a CLI without get_settings).
+  initModel?: string
+  // model, effort and fast the last `effective` report was read for; the CLI has no get_settings.
+  effectiveKey?: string
+  settingsUnsupported = false
   // The CLI reports its own state (initialize answered with session_state, or a session_state_changed arrived): a turn
   // ends on its `idle`. False for an older CLI, whose turns end by counting results.
   stateEvents = false
@@ -903,18 +1621,40 @@ class ClaudeSession {
     this.fast = init.fast
     this.model = init.model
     this.mode = init.mode
+    this.fingerprint = init.fingerprint
+    this.launchDiskVersion = init.launchDiskVersion
+    this.runningVersion = init.runningVersion
     this.onRateLimit = init.onRateLimit
-    this.proc = new ClaudeProcess(argv, init.cwd, (frame) => this.frame(frame), { ...process.env, ...SESSION_ENV })
+    this.upstreamInteraction = init.upstreamInteraction
+    this.upstreamAttachment = init.upstreamAttachment
+    this.proc = new ClaudeProcess(argv, init.cwd, (frame) => this.frame(frame), { ...process.env, ...SESSION_ENV }, init.defaultTimeoutMs)
+    this.proc.onTimeout = init.onTimeout
     // Answered before any user line (no model call). Without session_state this is an older CLI: no state events.
     this.proc.request({ subtype: "initialize" }).then(
       (response) => {
         if (typeof response.session_state === "string") this.stateEvents = true
+        try {
+          this.commands = parseNativeCommands(response, this.cwd)
+        } catch {
+          this.commands = undefined
+        }
       },
       () => undefined,
     )
   }
 
+  disposeUpstream(): Promise<void> {
+    if (!this.upstreamAttachment) return this.upstreamDispose ?? Promise.resolve()
+    const attachment = this.upstreamAttachment
+    this.upstreamAttachment = undefined
+    this.upstreamDispose = Promise.resolve()
+      .then(() => attachment.dispose())
+      .catch((error) => console.warn(`rudderd: ${this.sessionId} upstream interaction dispose failed: ${errorMessage(error)}`))
+    return this.upstreamDispose
+  }
+
   private frame(frame: Json) {
+    this.lastActivityAt = Date.now()
     if (frame.type === "system" && frame.subtype === "session_state_changed") this.stateEvents = true
     if (frame.type === "system" && frame.subtype === "background_tasks_changed" && !this.replaying) {
       this.tasks = (Array.isArray(frame.tasks) ? frame.tasks : []).map((task) => str(obj(task).task_id))
@@ -928,6 +1668,8 @@ class ClaudeSession {
       }
       if (frame.subtype === "init") {
         this.confirmed = true
+        if (typeof frame.model === "string" && frame.model) this.initModel = frame.model
+        if (typeof frame.claude_code_version === "string" && frame.claude_code_version) this.runningVersion = frame.claude_code_version
         if (Array.isArray(frame.capabilities)) this.capabilities = new Set(frame.capabilities.filter(isString))
       }
     }
@@ -937,6 +1679,28 @@ class ClaudeSession {
       if (request.subtype === "can_use_tool" && this.turn) return void this.turn.canUseTool(requestId, request)
       // An MCP server's form (2.1.312). With no turn there is nobody to ask.
       if (request.subtype === "elicitation") return this.turn ? void this.turn.elicit(requestId, request) : this.proc.respond(requestId, { action: "cancel" })
+      if (this.upstreamInteraction && request.subtype === "mcp_message") {
+        const serverName = str(request.server_name)
+        if (!serverName || serverName === this.upstreamInteraction.id) {
+          const msg = obj(request.message)
+          if (str(msg.method) === "tools/call") {
+            const rpcId = msg.id ?? null
+            if (!this.turn) {
+              return this.proc.respond(requestId, {
+                mcp_response: {
+                  jsonrpc: "2.0",
+                  id: rpcId,
+                  result: {
+                    content: [{ type: "text", text: JSON.stringify({ ok: false, outcome: "cancelled" }) }],
+                    isError: true,
+                  },
+                },
+              })
+            }
+            return void this.turn.upstreamToolCall(requestId, rpcId, obj(msg.params), this.upstreamInteraction)
+          }
+        }
+      }
       // Unanswered control requests block the CLI.
       return this.proc.respondError(requestId, `Unsupported control request subtype: ${str(request.subtype) || "(none)"}`)
     }
@@ -948,6 +1712,28 @@ class ClaudeSession {
   }
 
   /** A notification of a task no turn tracked, and the run the CLI starts for it, wait here for a continuation turn. */
+  private wakeAt = 0
+  private wakeBytes = 0
+  private wakeFrameSizes = new WeakMap<object, number>()
+
+  private pushWake(frame: Json) {
+    const bytes = Buffer.byteLength(JSON.stringify(frame))
+    this.wakeFrameSizes.set(frame, bytes)
+    this.wake.push(frame)
+    this.wakeBytes += bytes
+    this.wakeAt = Date.now()
+    while (this.wake.length > 1 && (this.wake.length > MAX_CLAUDE_WAKE_FRAMES || this.wakeBytes > MAX_CLAUDE_WAKE_BYTES)) {
+      const dropped = this.wake.shift()!
+      this.wakeBytes = Math.max(0, this.wakeBytes - (this.wakeFrameSizes.get(dropped) ?? 0))
+    }
+  }
+
+  private expireStaleWake() {
+    if (this.wake.length > 0 && this.wakeAt > 0 && Date.now() - this.wakeAt >= CLAUDE_WAKE_KEEP_MS) {
+      this.quieten(false)
+    }
+  }
+
   private collect(frame: Json) {
     // Not the agent speaking: the echo of a line the CLI took, or a control request's local-command output (set_model
     // on a warm process writes `<local-command-stdout>Set model to …`). Kept, it made the next prompt wait for a run
@@ -962,15 +1748,15 @@ class ClaudeSession {
     }
     if (state !== undefined) {
       // `running` opens the CLI's own run and `idle` closes it; kept, they open and end the continuation turn.
-      if (state === "running") this.wake.push(frame)
+      if (state === "running") this.pushWake(frame)
       if (state !== "idle" || this.wake.length === 0) return
       // A run that said nothing worth a turn is not kept: nothing will ask for it.
       if (!this.wakeOffered) return this.quieten(false)
-      this.wake.push(frame)
+      this.pushWake(frame)
       return
     }
     if (!WAKE_FRAMES.has(frame.type === "system" ? str(frame.subtype) : str(frame.type))) return
-    this.wake.push(frame)
+    this.pushWake(frame)
     if (this.wakeOffered) return
     const notified = this.wake.some((entry) => entry.subtype === "task_notification")
     if (!(frame.type === "assistant" && assistantText(frame)) && !(frame.type === "result" && notified)) return
@@ -985,6 +1771,7 @@ class ClaudeSession {
 
   /** Frames are waiting for a turn: the idle timer and the pool trim leave this process alone. */
   get keeping(): boolean {
+    this.expireStaleWake()
     return this.wake.length > 0
   }
 
@@ -995,6 +1782,7 @@ class ClaudeSession {
    * plus one if the kept run has not finished).
    */
   foldWake(turn: Turn) {
+    this.expireStaleWake()
     const frames = this.wake
     if (frames.length === 0) return
     if (!this.stateEvents) {
@@ -1007,8 +1795,11 @@ class ClaudeSession {
 
   /** The continuation turn takes what was kept, in arrival order. Returns how many frames it replayed. */
   replayWake(): number {
+    this.expireStaleWake()
     const frames = this.wake
     this.wake = []
+    this.wakeBytes = 0
+    this.wakeAt = 0
     this.wakeOffered = false
     this.replaying = true
     try {
@@ -1026,6 +1817,8 @@ class ClaudeSession {
   /** A stop (quiet until the next prompt), or a refused offer: forget what was kept. */
   quieten(quiet = true) {
     this.wake = []
+    this.wakeBytes = 0
+    this.wakeAt = 0
     this.wakeOffered = false
     if (quiet) this.quiet = true
   }
@@ -1035,6 +1828,10 @@ class ClaudeSession {
     this.quiet = false
   }
 }
+
+const CLAUDE_WAKE_KEEP_MS = 10 * 60_000
+const MAX_CLAUDE_WAKE_FRAMES = 512
+const MAX_CLAUDE_WAKE_BYTES = 512 * 1024
 
 // What the CLI writes on its own after a turn: a task's notification, the run it starts, and that run's result.
 const WAKE_FRAMES = new Set(["task_notification", "task_started", "task_updated", "init", "assistant", "user", "result"])
@@ -1046,13 +1843,35 @@ function localCommand(frame: Json): boolean {
   return text.trimStart().startsWith("<local-command-")
 }
 
+export function claudeReplyGroupId(nativeId: string, messageId: string): string | undefined {
+  return nativeId && messageId ? `claude:${nativeId}:${messageId}` : undefined
+}
+
 function assistantText(frame: Json): string {
   const content = obj(frame.message).content
   return (Array.isArray(content) ? content : []).map(obj).filter((block) => block.type === "text").map((block) => str(block.text)).join("")
 }
 
+function claudeReplayKey(content: unknown): string | undefined {
+  if (typeof content === "string") return `s:${content}`
+  if (!Array.isArray(content)) return undefined
+  return `b:${JSON.stringify(content.map((block) => {
+    const b = obj(block)
+    if (b.type === "text") return ["t", str(b.text)]
+    if (b.type === "image") {
+      const source = obj(b.source)
+      return ["i", str(source.media_type), str(source.data)]
+    }
+    return b
+  }))}`
+}
+
 // Maps one turn's frames to AgentEvents. Event ids are fresh UUIDs; native ids only key the maps.
+const PROGRESS_EVERY_MS = 5_000
+
 class Turn {
+  // An older CLI's system/init model, reported as this turn's effective model (set by runTurn).
+  onInitModel?: (model: string) => void
   readonly done: Promise<void>
   readonly results: Json[] = []
   started = false
@@ -1075,9 +1894,12 @@ class Turn {
   private readonly steers: string[] = []
   // The first result arrived while a background task was still open. The concluding result settles the turn.
   private speechPaused = false
+  private contextRevision = 0
+  private contextPending = false
   // 全部停止 asked the CLI to stop the open tasks.
   private stoppingBackground = false
   // Tasks the CLI marked is_backgrounded (at start, or later by task_updated). A foreground task never enters.
+  private workNotedAt = 0
   readonly background = new BackgroundTracker((event) => this.ctx.emit(event), () => this.speechPaused)
   // Foreground task_started frames, kept so a later move to the background has its description and tool id.
   private readonly foreground = new Map<string, Json>()
@@ -1086,6 +1908,23 @@ class Turn {
   private readonly hiddenTools = new Set<string>()
   private readonly withdrawals = new Map<string, AbortController>()
   private currentMessage = ""
+  private readonly syntheticStreams = new Set<string>()
+  private idleBeforeLimitResult = false
+  private pendingSubagentReads = 0
+  private pendingResultSettle = false
+  private pendingStateSettle = false
+  observedLimitReset?: number
+  private resultCountAtLimit?: number
+  get confirmedResult() {
+    const last = this.latestOwnedResult
+    return !!last && last.subtype === "success" && !last.is_error
+      && (!last.terminal_reason || last.terminal_reason === "completed") && !resultFailure(last, this, this.session)
+  }
+  get latestOwnedResult() {
+    if (this.results.length <= (this.resultCountAtLimit ?? 0)) return undefined
+    return this.results.at(-1)
+  }
+  get usageLimitObserved() { return this.resultCountAtLimit !== undefined }
   private nativeSent = false
   private killTimer?: ReturnType<typeof setTimeout>
   // The user sent /compact; the CLI's status frame does not say whether a compaction is manual.
@@ -1155,6 +1994,7 @@ class Turn {
         ...(after !== undefined ? { tokensAfter: after } : {}),
       })
       this.compactionId = undefined
+      this.refreshContext()
       return
     }
     if (frame.type === "system" && frame.subtype === "api_retry") {
@@ -1176,16 +2016,28 @@ class Turn {
     if (frame.type === "stream_event" && frame.parent_tool_use_id == null) return this.stream(frame)
     if (frame.type === "assistant") return this.assistant(frame)
     if (frame.type === "user") return frame.isReplay === true ? this.replayed(frame) : this.toolResults(frame)
-    if (frame.type === "result") {
+    if (frame.type === "result" && frame.parent_tool_use_id == null) {
       this.runOpen = false
       this.results.push(frame)
+      if (this.usageLimitObserved && !this.interrupted && !this.stopped && num(frame.api_error_status) === 429) {
+        this.observeLimit(claudeTurnLimitReset(frame, str(frame.result)))
+      }
       // The CLI says this speech is done while a background command is still running. Keep the turn so the
       // later task_notification and the follow-up sentence land here. An interrupt still settles.
       if (this.background.open > 0 && !this.interrupted) return this.pause()
       // With state events a result is not the end: queued lines and the background loop run on until idle.
-      if (this.session.stateEvents) return
+      if (this.session.stateEvents) {
+        this.settleLateLimitResult()
+        return
+      }
       // After an interrupt the CLI may drop queued lines, so the first result ends the turn.
-      if (this.interrupted || this.results.length >= this.runs) this.settle()
+      if (this.interrupted || this.results.length >= this.runs) {
+        if (!this.interrupted && this.pendingSubagentReads > 0) {
+          this.pendingResultSettle = true
+          return
+        }
+        this.settle()
+      }
     }
   }
 
@@ -1195,16 +2047,55 @@ class Turn {
    * the speech is done, and the CLI goes running and idle again when a task ends (or is stopped).
    */
   private stateChanged(state: string) {
-    if (state !== "idle" || !this.started) return
-    // Only this turn's own tasks hold it: one an earlier turn left running (a dev server) would hold every later turn.
-    if (this.interrupted || !this.session.tasks.some((id) => this.background.knows(id))) return this.settle()
+    if (!this.started) return
+    this.idleBeforeLimitResult = state === "idle" && (this.idleBeforeLimitResult || (this.usageLimitObserved && !this.latestOwnedResult))
+    if (state !== "idle") {
+      this.pendingStateSettle = false
+      return
+    }
+    // A bare idle can precede the terminal result. Keep consuming the owning process until result, exit, or stop.
+    if (this.idleBeforeLimitResult && !this.interrupted && !this.stopped) {
+      this.settleLateLimitResult()
+      return
+    }
+    // A task must still be open in both this turn and the session snapshot. A terminal notification can arrive before
+    // the CLI refreshes its list.
+    if (this.interrupted || !this.session.tasks.some((id) => this.background.has(id))) {
+      if (!this.interrupted && this.pendingSubagentReads > 0) {
+        this.pendingStateSettle = true
+        return
+      }
+      return this.settle()
+    }
     this.pause()
+  }
+
+  private settleLateLimitResult() {
+    if (this.idleBeforeLimitResult && this.latestOwnedResult && this.background.open === 0 && this.pendingSubagentReads === 0) {
+      this.settle()
+    }
   }
 
   private pause() {
     if (this.speechPaused) return
     this.speechPaused = true
     this.background.publish()
+    this.refreshContext()
+  }
+
+  private refreshContext() {
+    this.contextRevision++
+    if (this.contextPending || this.settled || this.interrupted) return
+    this.contextPending = true
+    const revision = this.contextRevision
+    const observedAt = Date.now()
+    void readClaudeContext(this.session).then(({ used, size }) => {
+      if (revision === this.contextRevision && !this.settled && !this.interrupted && used !== undefined && size !== undefined)
+        this.ctx.emit({ type: "contextSnapshot", used, size, observedAt })
+    }).finally(() => {
+      this.contextPending = false
+      if (this.contextRevision !== revision) this.refreshContext()
+    })
   }
 
   private noteBackground(frame: Json) {
@@ -1246,18 +2137,38 @@ class Turn {
     const summary = str(frame.summary)
     const exitCode = exitCodeIn(summary)
     const subagent = this.background.kind(taskId) === "subagent"
-    // Read before end(): ending the last task can let the follow-up result settle the turn.
-    const result = subagent ? subagentResult(str(frame.output_file)) : undefined
+    const outputFile = subagent ? str(frame.output_file) : ""
     this.background.end(taskId, status === "failed" ? "failed" : status === "stopped" ? "cancelled" : "done", exitCode)
-    const state = toolId ? this.tools.get(toolId) : undefined
-    // An async Agent's card was answered at launch; its notification is the real result.
-    if (state && (state.status === "pending" || state.status === "running" || (subagent && state.status === "completed"))) {
-      state.status = status === "failed" ? "failed" : status === "stopped" ? "cancelled" : "completed"
-      if (result || summary) state.output = result || summary
-      if (exitCode !== undefined) state.exitCode = exitCode
-      this.emitTool(state)
+    const applyFinish = (result: string | undefined) => {
+      if (this.settled || this.interrupted) return
+      const state = toolId ? this.tools.get(toolId) : undefined
+      // An async Agent's card was answered at launch; its notification is the real result.
+      if (state && (state.status === "pending" || state.status === "running" || (subagent && state.status === "completed"))) {
+        state.status = status === "failed" ? "failed" : status === "stopped" ? "cancelled" : "completed"
+        if (result || summary) state.output = result || summary
+        if (exitCode !== undefined) state.exitCode = exitCode
+        this.emitTool(state)
+      }
+      this.settleLateLimitResult()
+      this.settleIfStopped()
     }
-    this.settleIfStopped()
+    if (!outputFile) {
+      applyFinish(undefined)
+      return
+    }
+    this.pendingSubagentReads += 1
+    void subagentResultAsync(outputFile)
+      .catch(() => undefined)
+      .then((result) => {
+        this.pendingSubagentReads = Math.max(0, this.pendingSubagentReads - 1)
+        applyFinish(result)
+        if (this.settled || this.interrupted || this.pendingSubagentReads > 0) return
+        if (this.pendingResultSettle && this.background.open === 0 && this.results.length >= this.runs) {
+          this.settle()
+        } else if (this.pendingStateSettle && this.background.open === 0 && !this.session.tasks.some((id) => this.background.has(id))) {
+          this.settle()
+        }
+      })
   }
 
   /** Stop all: `stop_task` per running task (Claude Code 2.1.312 stops one task and reports it stopped). */
@@ -1285,8 +2196,8 @@ class Turn {
    */
   private replayed(frame: Json) {
     if (this.session.stateEvents) return
-    const content = obj(frame.message).content
-    const index = typeof content === "string" ? this.steers.indexOf(content) : -1
+    const key = claudeReplayKey(obj(frame.message).content)
+    const index = key !== undefined ? this.steers.indexOf(key) : -1
     if (index < 0) return
     this.steers.splice(index, 1)
     if (this.runOpen) {
@@ -1299,17 +2210,22 @@ class Turn {
   // Older CLI only: with state events the CLI writes idle again once the stopped tasks are gone.
   private settleIfStopped() {
     if (this.session.stateEvents) return
-    if (this.stoppingBackground && this.speechPaused && this.background.open === 0) this.settle()
+    if (this.stoppingBackground && this.speechPaused && this.background.open === 0 && this.pendingSubagentReads === 0) {
+      this.settle()
+    }
   }
 
   get steerable() {
     return this.started && !this.settled && !this.interrupted
   }
 
-  expectRun(steer?: string) {
+  expectRun(steer?: string | Json[]) {
+    this.pendingStateSettle = false
+    this.idleBeforeLimitResult = false
     if (!this.session.stateEvents) {
       this.runs += 1
-      if (steer !== undefined) this.steers.push(steer)
+      const key = steer === undefined ? undefined : claudeReplayKey(steer)
+      if (key !== undefined) this.steers.push(key)
     }
     // A line written while only background work held the turn: the agent is working again from here, whether its
     // answer opens with words or with a tool.
@@ -1346,6 +2262,37 @@ class Turn {
     if (this.ctx.permissionMode !== "native") this.ctx.emit({ type: "mode", mode })
   }
 
+  async upstreamToolCall(requestId: string, rpcId: unknown, params: Json, provider: UpstreamInteractionProvider) {
+    const withdraw = new AbortController()
+    this.withdrawals.set(requestId, withdraw)
+    const signal = AbortSignal.any([withdraw.signal, this.ctx.signal])
+    const reply = (result: UpstreamToolResult) => {
+      if (withdraw.signal.aborted) return
+      this.session.proc.respond(requestId, {
+        mcp_response: {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+            ...(result.ok ? {} : { isError: true }),
+          },
+        },
+      })
+    }
+    try {
+      const result = await provider.handleToolCall(
+        { name: str(params.name) || str(params.tool), args: params.arguments ?? params.args },
+        { askQuestion: this.ctx.askQuestion, askPermission: this.ctx.askPermission },
+        signal,
+      )
+      reply(result)
+    } catch {
+      reply({ ok: false, outcome: signal.aborted ? "cancelled" : "invalid" })
+    } finally {
+      this.withdrawals.delete(requestId)
+    }
+  }
+
   async canUseTool(requestId: string, request: Json) {
     const withdraw = new AbortController()
     this.withdrawals.set(requestId, withdraw)
@@ -1363,6 +2310,8 @@ class Turn {
   }
 
   recoverResult(result: Json) {
+    // Some CLI versions echo a structured 429 in a success envelope with is_error unset.
+    if (this.usageLimitObserved && num(result.api_error_status) === 429) return
     const text = str(result.result)
     if (!text || this.recoveredTexts.has(text)) return
     this.recoveredTexts.add(text)
@@ -1405,37 +2354,56 @@ class Turn {
 
   dispose() {
     clearTimeout(this.killTimer)
+    for (const withdraw of this.withdrawals.values()) withdraw.abort()
+    this.withdrawals.clear()
   }
 
   reportNative() {
     if (this.lastMessageId) this.ctx.emit({ type: "nativeTurn", nativeId: this.session.nativeId, lastMessageId: this.lastMessageId })
+    return this.lastMessageId
   }
 
   private init(frame: Json) {
+    // An older CLI (no get_settings): system/init names the model this process runs.
+    if (this.session.settingsUnsupported && typeof frame.model === "string" && frame.model) this.onInitModel?.(frame.model)
     const nativeId = str(frame.session_id)
     if (!nativeId || this.nativeSent || nativeId === this.ctx.nativeId) return
     this.nativeSent = true
     this.ctx.emit({ type: "native", nativeId })
   }
 
+  private noteWork() {
+    const now = Date.now()
+    if (now - this.workNotedAt < PROGRESS_EVERY_MS) return
+    this.workNotedAt = now
+    this.ctx.emit({ type: "progress" })
+  }
+
   private stream(frame: Json) {
     const event = obj(frame.event)
     if (event.type === "message_start") {
-      this.currentMessage = str(obj(event.message).id) || str(frame.api_message_id)
+      const message = obj(event.message)
+      this.currentMessage = str(message.id) || str(frame.api_message_id)
+      // Synthetic partials lack the error kind; their whole assistant frame carries it.
+      if (this.started && !this.settled && message.model === "<synthetic>") this.syntheticStreams.add(this.currentMessage)
       return
     }
-    const list = this.blockList(str(frame.api_message_id) || this.currentMessage)
+    const messageId = str(frame.api_message_id) || this.currentMessage
+    if (this.syntheticStreams.has(messageId)) return
+    const list = this.blockList(messageId)
     const index = typeof event.index === "number" ? event.index : -1
     if (event.type === "content_block_start") {
       const type = obj(event.content_block).type
       if (type === "text" || type === "thinking") {
-        list.push({ type, index, id: crypto.randomUUID(), text: "", done: false, matched: false, startedAt: Date.now() })
+        list.push({ type, index, id: crypto.randomUUID(), text: "", done: false, matched: false, startedAt: Date.now(), replyGroupId: claudeReplyGroupId(this.session.nativeId, messageId) })
       }
       return
     }
     const block = list.find((entry) => entry.index === index)
-    if (!block) return
+    // A tool call's arguments stream for minutes (a whole file being written) and no other event shows it.
+    if (!block) return this.noteWork()
     if (event.type === "content_block_stop") {
+      if (block.type === "text") this.ctx.emit({ type: "progress" })
       if (block.type === "thinking") this.setThinking(block, block.text, true)
       return
     }
@@ -1447,22 +2415,39 @@ class Turn {
     if (block.type === "thinking" && delta.type === "signature_delta") this.setThinking(block, block.text, true)
   }
 
+  private observeLimit(resetsAt?: number) {
+    if (this.usageLimitObserved && (resetsAt === undefined || resetsAt === this.observedLimitReset)) return
+    this.resultCountAtLimit ??= this.results.length
+    this.observedLimitReset = resetsAt
+    this.ctx.emit({ type: "usage_limit_observed", ...(resetsAt !== undefined ? { resetsAt } : {}) })
+  }
+
   // Whole assistant messages carry one block each; blocks of one API call share message.id.
   private assistant(frame: Json) {
     const message = obj(frame.message)
     const main = frame.parent_tool_use_id == null
     if (main && typeof frame.uuid === "string" && frame.uuid) this.lastMessageId = frame.uuid
+    // A wake folded into a new prompt is replayed before that prompt starts its turn.
+    if (this.started && !this.settled && frame.parent_tool_use_id === null
+      && frame.error === "rate_limit" && frame.is_api_error_message === true && message.model === "<synthetic>") {
+      if (!this.interrupted && !this.stopped) {
+        const resetsAt = this.usageLimitObserved ? structuredTurnLimitReset(frame) : claudeTurnLimitReset(frame, assistantText(frame))
+        this.observeLimit(resetsAt)
+      }
+      return
+    }
     const content = Array.isArray(message.content) ? message.content : []
+    const messageId = str(message.id)
     for (const block of content.filter(isObject)) {
       if (block.type === "tool_use") {
         if (main) this.openTool(str(block.id), str(block.name), obj(block.input))
         continue
       }
       if (!main || (block.type !== "text" && block.type !== "thinking")) continue
-      const list = this.blockList(str(message.id))
+      const list = this.blockList(messageId)
       let entry = list.find((candidate) => candidate.type === block.type && !candidate.matched)
       if (!entry) {
-        entry = { type: block.type, index: -1, id: crypto.randomUUID(), text: "", done: false, matched: false }
+        entry = { type: block.type, index: -1, id: crypto.randomUUID(), text: "", done: false, matched: false, replyGroupId: claudeReplyGroupId(this.session.nativeId, messageId) }
         list.push(entry)
       }
       entry.matched = true
@@ -1508,6 +2493,7 @@ class Turn {
         ...(info.diffs ? { diffs: info.diffs } : {}),
         ...(state ? { toolId: state.id } : {}),
         match: callMatch(name, input),
+        ...claudeScope(name, input),
       },
       withdraw,
     )
@@ -1598,7 +2584,7 @@ class Turn {
     if (!text) return
     this.resumeSpeech()
     this.wroteText = true
-    this.ctx.emit({ type: "text", id: block.id, text })
+    this.ctx.emit({ type: "text", id: block.id, text, ...(block.replyGroupId ? { replyGroupId: block.replyGroupId } : {}) })
   }
 
   // Empty thinking (default display, low effort) never produces an event.
@@ -1687,7 +2673,7 @@ function resultFailure(result: Json, turn: Turn, session: ClaudeSession): Error 
     // without is_error (judged as T3 Code's Claude adapter does, MIT).
     const status = num(result.api_error_status)
     if (status === 429) {
-      const resetsAt = resetAfter(said)
+      const resetsAt = turn.observedLimitReset ?? claudeTurnLimitReset(result, said)
       return new AgentError(`Claude: ${said || "API rate limit reached"}`, { code: "usage_limit", ...(resetsAt ? { resetsAt } : {}) })
     }
     if (status === 529) return new Error("Claude API is overloaded (529). Try again shortly.")
@@ -1737,6 +2723,19 @@ function terminalReasonText(reason: unknown): string | undefined {
   }
 }
 
+function structuredTurnLimitReset(frame: Json): number | undefined {
+  const info = obj(obj(frame.api_error_params).rate_limit_info)
+  const structured = claudeResetTimestamp(info.resetsAt)
+  return structured !== undefined && structured > 0 && Number.isFinite(new Date(structured).getTime()) ? structured : undefined
+}
+
+function claudeTurnLimitReset(frame: Json, text: string): number | undefined {
+  const structured = structuredTurnLimitReset(frame)
+  if (structured !== undefined) return structured
+  const legacy = classifyAgentFailure("claude", text)
+  return (legacy?.code === "usage_limit" ? legacy.resetsAt : undefined) ?? resetAfter(text)
+}
+
 // A gateway's 429 carries its reset only as text: "... (reset after 1h 2m 3s)". Ms on the daemon clock.
 function resetAfter(text: string): number | undefined {
   const match = /\(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/.exec(text)
@@ -1767,7 +2766,41 @@ function staleResume(failure: Error | undefined, turn: Turn, session: ClaudeSess
   return new StaleResumeError(failure.message, { cause: failure })
 }
 
-async function turnUsage(result: Json, session: ClaudeSession, marks: Map<string, CostMark>): Promise<TurnUsage | undefined> {
+type ClaudeApplied = { model?: string; effort?: string; contextSize?: number }
+
+// Claude Code get_settings (2.1.346; 2.1.312 answers "Unsupported control request subtype"): `applied` is what the
+// process runs with. Its model drops the [1m] suffix, so the 1M window comes from get_context_usage maxTokens.
+// "unsupported": the CLI said it has no get_settings. undefined: no answer this time (timeout, closed), ask again later.
+async function readClaudeApplied(proc: ClaudeProcess, timeoutMs = CONTEXT_TIMEOUT_MS): Promise<ClaudeApplied | "unsupported" | undefined> {
+  let unsupported = false
+  const settings = await proc.request({ subtype: "get_settings" }, timeoutMs).catch((error: unknown) => {
+    unsupported = /Unsupported control request subtype/i.test(errorMessage(error))
+    return undefined
+  })
+  if (unsupported) return "unsupported"
+  const applied = obj(settings?.applied)
+  const model = str(applied.model) || undefined
+  const effort = str(applied.effort) || undefined
+  if (!model && !effort) return undefined
+  const context = await proc.request({ subtype: "get_context_usage", detail: "summary" }, CONTEXT_TIMEOUT_MS).catch(() => undefined)
+  const contextSize = num(context?.maxTokens)
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(contextSize !== undefined ? { contextSize } : {}) }
+}
+
+/** claude-opus-5-5 → "Opus 5.5", for a full id the model list did not name. Anything else stays as it is. */
+export function claudeModelName(id: string): string {
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id)
+  if (!match) return id
+  const family = match[1]!
+  return `${family[0]!.toUpperCase()}${family.slice(1)} ${match[2]}${match[3] ? `.${match[3]}` : ""}`
+}
+
+async function readClaudeContext(session: ClaudeSession) {
+  const context = await session.proc.request({ subtype: "get_context_usage", detail: "summary" }, CONTEXT_TIMEOUT_MS).catch(() => undefined)
+  return { used: num(context?.totalTokens), size: num(context?.maxTokens) }
+}
+
+function turnUsage(result: Json, session: ClaudeSession, marks: Map<string, CostMark>): TurnUsage | undefined {
   if (!isObject(result.usage)) return undefined
   const raw = result.usage
   const usage: TurnUsage = {}
@@ -1783,12 +2816,6 @@ async function turnUsage(result: Json, session: ClaudeSession, marks: Map<string
     const number = num(value)
     if (number !== undefined) usage[key] = number
   }
-  // get_context_usage reports the live context window; without it the ring is simply not updated.
-  const context = await session.proc.request({ subtype: "get_context_usage", detail: "summary" }, CONTEXT_TIMEOUT_MS).catch(() => undefined)
-  const used = num(context?.totalTokens)
-  const size = num(context?.maxTokens)
-  if (used !== undefined) usage.contextUsed = used
-  if (size !== undefined) usage.contextSize = size
   return usage
 }
 

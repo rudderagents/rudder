@@ -5,11 +5,23 @@
 export async function streamContains(stream: AsyncIterable<Uint8Array>, needle: string): Promise<boolean> {
   const target = Buffer.from(needle, "utf8")
   if (target.length === 0) return true
+  const overlap = target.length - 1
   let carry = Buffer.alloc(0)
   for await (const chunk of stream) {
-    const window = carry.length > 0 ? Buffer.concat([carry, chunk]) : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-    if (window.indexOf(target) !== -1) return true
-    carry = Buffer.from(window.subarray(Math.max(0, window.length - (target.length - 1))))
+    if (chunk.byteLength === 0) continue
+    const view = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    if (carry.length > 0) {
+      const head = view.subarray(0, Math.min(view.length, overlap))
+      if (Buffer.concat([carry, head]).indexOf(target) !== -1) return true
+    }
+    if (view.indexOf(target) !== -1) return true
+    if (overlap === 0) continue
+    if (view.length >= overlap) {
+      carry = Buffer.from(view.subarray(view.length - overlap))
+    } else {
+      const joined = Buffer.concat([carry, view])
+      carry = joined.length > overlap ? Buffer.from(joined.subarray(joined.length - overlap)) : joined
+    }
   }
   return false
 }

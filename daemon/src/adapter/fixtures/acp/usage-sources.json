@@ -1,0 +1,44 @@
+{
+  "initialize": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } },
+  "newSession": { "configOptions": [] },
+  "turns": {
+    "chunks": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "a" }, "_meta": { "usage": { "inputTokens": 100, "outputTokens": 10, "totalTokens": 110, "thoughtTokens": 2, "cachedReadTokens": 50 } } } },
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "b" }, "_meta": { "usage": { "inputTokens": 120, "outputTokens": 5, "totalTokens": 125, "thoughtTokens": 0, "cachedReadTokens": 100 } } } },
+      { "result": { "stopReason": "end_turn" } }
+    ],
+    "chunks-and-result": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "a" }, "_meta": { "usage": { "inputTokens": 100, "outputTokens": 10, "totalTokens": 110, "thoughtTokens": 2, "cachedReadTokens": 50 } } } },
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "b" }, "_meta": { "usage": { "inputTokens": 120, "outputTokens": 5, "totalTokens": 125, "thoughtTokens": 0, "cachedReadTokens": 100 } } } },
+      { "result": { "stopReason": "end_turn", "usage": { "inputTokens": 7, "outputTokens": 3 } } }
+    ],
+    "cost-1": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "a" } } },
+      { "update": { "sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": { "amount": 0.01, "currency": "USD" } } },
+      { "result": { "stopReason": "end_turn" } }
+    ],
+    "cost-2": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "b" } } },
+      { "update": { "sessionUpdate": "usage_update", "used": 20, "size": 100, "cost": { "amount": 0.03, "currency": "USD" } } },
+      { "result": { "stopReason": "end_turn" } }
+    ],
+    "cost-1-late": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "a" } } },
+      { "update": { "sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": { "amount": 0.01, "currency": "USD" } } },
+      { "result": { "stopReason": "end_turn" }, "continue": true },
+      { "sleep": 50 },
+      { "update": { "sessionUpdate": "usage_update", "used": 12, "size": 100, "cost": { "amount": 0.015, "currency": "USD" } } }
+    ],
+    "context-late": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "a" } } },
+      { "result": { "stopReason": "end_turn" }, "continue": true },
+      { "sleep": 50 },
+      { "update": { "sessionUpdate": "usage_update", "used": 12, "size": 100 } }
+    ],
+    "cost-3": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "c" } } },
+      { "update": { "sessionUpdate": "usage_update", "used": 30, "size": 100, "cost": { "amount": 0.06, "currency": "USD" } } },
+      { "result": { "stopReason": "end_turn" } }
+    ]
+  }
+}

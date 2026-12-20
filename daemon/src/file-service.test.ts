@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs"
+import * as fsp from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
-import { FileService, openSealed, parseSipsSize, resolveInside, seal, type ToolRunner } from "./file-service"
+import { attachmentDir, saveAttachment } from "./attachments"
+import { FileService, MAX_PREVIEW_QUEUE, openSealed, parseSipsSize, resolveInside, seal, type ToolRunner } from "./file-service"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
 import { WORKSPACE_ROOT } from "./workspace"
@@ -138,6 +140,21 @@ describe("resolveInside", () => {
 })
 
 describe("file.stat and file.get", () => {
+  test("a previously resolved file keeps its original workspace identity", async () => {
+    const root = join(folder, "root-proof")
+    const original = root + "-original"
+    mkdirSync(root)
+    writeFileSync(join(root, "note.txt"), "original")
+    const files = new FileService({ cacheDir: cacheRoot, blobBase: "https://blob.test" })
+    const located = await files.locate(root, "session-a", { path: "note.txt" })
+    renameSync(root, original)
+    mkdirSync(root)
+    writeFileSync(join(root, "note.txt"), "new workspace")
+    await expect(files.slice(located, "original", 0, 8)).rejects.toThrow()
+    const current = await files.locate(root, "session-a", { path: "note.txt" })
+    expect((await files.slice(current, "original", 0, 8)).data).toBe(Buffer.from("new work").toString("base64"))
+  })
+
   test("stat names the kind; get windows assemble the file; outside paths are forbidden over the RPC", async () => {
     const files = new FileService({ cacheDir: join(cacheRoot, "a"), blobBase: "https://blob.test", platform: "linux" })
     const { service, sessionId } = await serviceWith(files)
@@ -222,8 +239,8 @@ describe("thumbnails and screen copies (macOS tools)", () => {
     expect(thumb.width).toBe(360)
     const before = runs
     await service.invoke("file.thumb", { sessionId, path: "big.png" }, "t2")
-    // A hit only reads the cached JPEG's size.
-    expect(runs - before).toBe(1)
+    // A hit reads dimensions from the cached JPEG without starting a process.
+    expect(runs - before).toBe(0)
 
     const stat = (await service.invoke("file.stat", { sessionId, path: "big.png" }, "s")).result as { width: number; height: number }
     expect(stat).toMatchObject({ width: 3000, height: 1500 })
@@ -256,6 +273,23 @@ describe("thumbnails and screen copies (macOS tools)", () => {
     await files.trim()
     expect(existsSync(join(dir, "old.jpg"))).toBe(false)
     expect(existsSync(join(dir, "new.jpg"))).toBe(true)
+  })
+
+  test("a newly built preview remains pinned until its caller has read it", async () => {
+    const source = join(folder, "pinned.png")
+    writeFileSync(source, PNG)
+    const dir = join(cacheRoot, "pinned")
+    const files = new FileService({
+      cacheDir: dir, cacheLimitBytes: 1, blobBase: "https://blob.test", platform: "darwin",
+      run: async (argv) => {
+        writeFileSync(argv.at(-1)!, PNG)
+        return { code: 0, stdout: "", timedOut: false }
+      },
+    })
+    const thumb = await files.thumb({ path: source, name: "pinned.png" })
+    expect(thumb).toMatchObject({ data: PNG.toString("base64"), width: 1, height: 1 })
+    await files.trim()
+    expect(readdirSync(dir)).toEqual([])
   })
 
   test("an upload thumb or screen copy refuses another name and a symlink before any tool", async () => {
@@ -385,6 +419,167 @@ describe("file.ship and attachment.fetch", () => {
     expect(bad.error?.code).toBe("invalid")
   })
 
+  test("an oversized source is rejected before invoking an image converter", async () => {
+    const source = join(folder, "oversized-preview.png")
+    writeFileSync(source, "")
+    truncateSync(source, 50 * 1024 * 1024 + 1)
+    let conversions = 0
+    const files = new FileService({ cacheDir: join(cacheRoot, "bounded"), blobBase: "https://blob.test", platform: "darwin",
+      run: async () => { conversions += 1; return { code: 1, stdout: "", timedOut: false } },
+    })
+    expect(await failure(files.thumb({ path: source, name: "oversized-preview.png" }))).toBe("too_large")
+    expect(conversions).toBe(0)
+    expect(existsSync(join(cacheRoot, "bounded")) ? readdirSync(join(cacheRoot, "bounded")) : []).toEqual([])
+  })
+
+  test("preview slots queue boundedly and release cleanly when full or when a converter fails", async () => {
+    const sources = ["first", "second", "third", "fourth", "fifth", "sixth"].map((name) => {
+      const path = join(folder, `preview-${name}.png`)
+      writeFileSync(path, PNG)
+      return { path, name: `preview-${name}.png` }
+    })
+    const ready = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let started = 0
+    let active = 0
+    let maxActive = 0
+    const bounded = new FileService({
+      cacheDir: join(cacheRoot, "preview-slots-bounded"), blobBase: "https://blob.test", platform: "darwin", maxPreviewQueue: 1,
+      run: async () => {
+        started += 1
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        if (started === 4) ready.resolve()
+        try {
+          await release.promise
+          return { code: 1, stdout: "", timedOut: false }
+        } finally {
+          active -= 1
+        }
+      },
+    })
+    const activeBatch = [0, 1, 2, 3].map((i) => failure(bounded.thumb(sources[i]!)))
+    let queued!: Promise<string | undefined>
+    try {
+      await ready.promise
+      queued = failure(bounded.thumb(sources[4]!))
+      while ((bounded as unknown as { buildWaiters: unknown[] }).buildWaiters.length < 1) {
+        await Bun.sleep(1)
+      }
+      expect(await failure(bounded.thumb(sources[5]!))).toBe("busy")
+    } finally {
+      release.resolve()
+      expect(await Promise.all([...activeBatch, queued])).toEqual([
+        "unsupported", "unsupported", "unsupported", "unsupported", "unsupported",
+      ])
+    }
+    expect(maxActive).toBe(4)
+    expect(started).toBe(5)
+    expect(await failure(bounded.thumb(sources[5]!))).toBe("unsupported")
+    expect(readdirSync(join(cacheRoot, "preview-slots-bounded"))).toEqual([])
+
+    let defaultRunning = 0
+    let defaultMax = 0
+    const queuedAll = new FileService({
+      cacheDir: join(cacheRoot, "preview-slots-default"), blobBase: "https://blob.test", platform: "darwin",
+      run: async (argv) => {
+        defaultRunning += 1
+        defaultMax = Math.max(defaultMax, defaultRunning)
+        await Bun.sleep(10)
+        defaultRunning -= 1
+        writeFileSync(argv.at(-1)!, Buffer.from([0xff, 0xd8, 0xff, 0xe0]))
+        return { code: 0, stdout: "", timedOut: false }
+      },
+    })
+    expect(MAX_PREVIEW_QUEUE).toBe(32)
+    const results = await Promise.all(sources.slice(0, 4).map((src) => queuedAll.thumb(src)))
+    expect(results).toHaveLength(4)
+    expect(defaultMax).toBe(4)
+  })
+
+  test("a session can still open and remove attachments saved before it changed folders", async () => {
+    const files = new FileService({ cacheDir: cacheRoot, blobBase: "https://blob.test", platform: "linux" })
+    const { service, sessionId } = await serviceWith(files)
+    const previous = await saveAttachment(folder, sessionId, "legacy.png", PNG)
+    const next = join(folder, "moved-attachments")
+    mkdirSync(next, { recursive: true })
+    try {
+      expect((await service.invoke("session.patch", { id: sessionId, cwd: next }, "move")).type).toBe("result")
+      const reply = await service.invoke("attachment.get", { sessionId, attachmentId: previous.id }, "read-old")
+      expect(reply.result).toMatchObject({ data: PNG.toString("base64") })
+      expect(await service.readAttachment(sessionId, previous.id)).toMatchObject({ mediaType: "image/png" })
+      const info = await service.invoke("file.stat", { sessionId, attachmentId: previous.id }, "stat-old")
+      expect(info.result).toMatchObject({ name: "legacy.png" })
+      await service.uploadAttachment(sessionId, "new.png", PNG)
+      expect((await service.invoke("session.delete", { id: sessionId }, "delete")).type).toBe("result")
+      expect(existsSync(attachmentDir(folder, sessionId))).toBe(false)
+      expect(existsSync(attachmentDir(next, sessionId))).toBe(false)
+    } finally {
+      await service.shutdown()
+    }
+  })
+
+  test("a pinned file window refuses to append bytes from a replacement", async () => {
+    const files = new FileService({ cacheDir: cacheRoot, blobBase: "https://blob.test", platform: "linux" })
+    const { service, sessionId } = await serviceWith(files)
+    const path = "versioned-window.txt"
+    writeFileSync(join(folder, path), "abcdef")
+    const first = await service.invoke("file.get", { sessionId, path, offset: 0, length: 3 }, "first")
+    const version = (first.result as { version: string }).version
+    expect(version).toMatch(/^[a-f0-9]{64}$/)
+    expect(first.result).toMatchObject({ bytes: 6, offset: 0 })
+    writeFileSync(join(folder, "new-window.txt"), "UVWXYZ")
+    renameSync(join(folder, "new-window.txt"), join(folder, path))
+    const next = await service.invoke("file.get", { sessionId, path, offset: 3, length: 3, version }, "next")
+    expect(next.error?.code).toBe("file_changed")
+    const legacy = await service.invoke("file.get", { sessionId, path, offset: 3, length: 3 }, "legacy")
+    expect(legacy.result).toMatchObject({ data: Buffer.from("XYZ").toString("base64") })
+    await service.shutdown()
+  })
+
+  test("a blob retry is scoped to its original attachment destination", async () => {
+    const lane = fakeBlobLane()
+    const files = new FileService({ cacheDir: join(cacheRoot, "scoped"), blobBase: "https://blob.test", platform: "linux", fetch: lane.impl })
+    const { service, sessionId } = await serviceWith(files)
+    const other = await service.invoke("session.create", { cwd: folder, title: "other" }, "other")
+    const otherId = (other.result as { session: { id: string } }).session.id
+    const sourceId = "blob-scoped-00000000"
+    lane.stored.set(sourceId, seal(PNG, key, nonce))
+    const fetch = (target: string, request: string, token = "down") => service.invoke(
+      "attachment.fetch", { sessionId: target, name: "fixture.png", blob: blob(sourceId, "downloadToken", token) }, request, { deviceKey: "device" },
+    )
+    const [first, second, retry] = await Promise.all([fetch(sessionId, "a"), fetch(otherId, "b"), fetch(sessionId, "retry")])
+    const left = (first.result as { attachment: { id: string } }).attachment
+    const right = (second.result as { attachment: { id: string } }).attachment
+    expect(left.id).not.toBe(right.id)
+    expect(retry.result).toEqual(first.result)
+    expect(lane.calls).toHaveLength(2)
+    expect((await service.invoke("attachment.get", { sessionId: otherId, attachmentId: right.id }, "read")).type).toBe("result")
+    expect((await fetch(sessionId, "changed", "different")).error?.code).toBe("conflict")
+    expect(lane.calls).toHaveLength(2)
+    await service.shutdown()
+  })
+
+  test("blob body deadlines release slots and never save an unfinished download", async () => {
+    let cancelled = 0
+    let saved = 0
+    const files = new FileService({
+      cacheDir: cacheRoot, blobBase: "https://blob.test", transferTimeoutMs: 35,
+      fetch: (async () => new Response(new ReadableStream({
+        cancel() { cancelled += 1 },
+      }))) as unknown as typeof fetch,
+    })
+    const destination = { deviceKey: "device", sessionId: "session", cwd: folder, name: "fixture.png", generation: 1 }
+    const save = async () => { saved += 1; return { id: "attachment", name: "fixture.png", bytes: 0 } }
+    const begin = (id: string) => failure(files.fetchAttachment(destination, blob(id, "downloadToken", "down"), save))
+    const active = ["first", "second", "third", "fourth"].map((n) => begin(`blob-budget-${n.padEnd(8, "0")}`))
+    expect(await begin("blob-budget-fifth000")).toBe("busy")
+    expect(await Promise.all(active)).toEqual(["blob_timeout", "blob_timeout", "blob_timeout", "blob_timeout"])
+    expect(await begin("blob-budget-fifth000")).toBe("blob_timeout")
+    expect(cancelled).toBe(5)
+    expect(saved).toBe(0)
+  })
+
   // Third review: the whole blob was buffered before the 50 MB cap was checked.
   test("fetch stops reading an oversized blob at the cap instead of buffering it", async () => {
     const chunk = new Uint8Array(1024 * 1024)
@@ -402,7 +597,8 @@ describe("file.ship and attachment.fetch", () => {
       )) as unknown as typeof fetch
     const files = new FileService({ cacheDir: join(cacheRoot, "oversized"), blobBase: "https://blob.test", platform: "linux", fetch: oversized })
     let saved = false
-    const code = await failure(files.fetchAttachment(blob("blob-oversized-00000", "downloadToken", "down"), async () => {
+    const destination = { deviceKey: "fixture", sessionId: "session", generation: 0, cwd: folder, name: "fixture.png" }
+    const code = await failure(files.fetchAttachment(destination, blob("blob-oversized-00000", "downloadToken", "down"), async () => {
       saved = true
       return { id: "x", name: "x", bytes: 0 }
     }))
@@ -412,10 +608,10 @@ describe("file.ship and attachment.fetch", () => {
 
     const declared = (async () => new Response("x", { headers: { "content-length": String(60 * 1024 * 1024) } })) as unknown as typeof fetch
     const early = new FileService({ cacheDir: join(cacheRoot, "declared"), blobBase: "https://blob.test", platform: "linux", fetch: declared })
-    expect(await failure(early.fetchAttachment(blob("blob-declared-000000", "downloadToken", "down"), async () => ({ id: "x", name: "x", bytes: 0 })))).toBe("too_large")
+    expect(await failure(early.fetchAttachment(destination, blob("blob-declared-000000", "downloadToken", "down"), async () => ({ id: "x", name: "x", bytes: 0 })))).toBe("too_large")
   })
 
-  test("fetch pulls, decrypts and saves once per blob id; a tampered blob is refused", async () => {
+  test("fetch pulls, decrypts and saves once per identical request; a tampered blob is refused", async () => {
     const lane = fakeBlobLane()
     const files = new FileService({ cacheDir: join(cacheRoot, "g"), blobBase: "https://blob.test", platform: "linux", fetch: lane.impl })
     const { service, sessionId } = await serviceWith(files)
@@ -436,4 +632,259 @@ describe("file.ship and attachment.fetch", () => {
     const refused = await service.invoke("attachment.fetch", { ...params, blob: blob("blob-tampered-000000", "downloadToken", "down") }, "f3")
     expect(refused.error?.code).toBe("invalid")
   })
+})
+
+describe("UNC paths on Windows (a `//` spelling stands in; macOS reads it as `/`)", () => {
+  test("a UNC path outside the session folder is refused before any lookup", async () => {
+    // A lookup of a missing host answers not_found; the guard answers forbidden without one.
+    for (const unc of ["//evil.example/share/a.png", "//evil.example/share/notes.txt"]) {
+      expect(await failure(resolveInside(folder, unc, { windows: false }))).toBe("not_found")
+      const refused = await resolveInside(folder, unc, { windows: true }).catch((error: { code?: string; message: string }) => error)
+      expect(refused).toMatchObject({ code: "forbidden", message: `${unc.split("/").pop()} is outside the session folder` })
+    }
+  })
+
+  test("an NT namespace path is refused before any lookup", async () => {
+    for (const path of ["\\??\\UNC\\host\\share\\x.png", "\\??\\C:\\x.png", "\\\\?\\UNC\\host\\share\\x.png"]) {
+      expect(await failure(resolveInside(folder, path, { windows: false }))).toBe("not_found")
+      expect(await failure(resolveInside(folder, path, { windows: true }))).toBe("forbidden")
+    }
+  })
+
+  test("a UNC path inside a UNC session folder still resolves", async () => {
+    const uncFolder = `/${folder}`
+    expect(await resolveInside(uncFolder, `${uncFolder}/shot.png`, { windows: true })).toEndWith("/shot.png")
+  })
+})
+
+describe("stat and the preview cache stop redoing whole-file work", () => {
+  const tinyRun = (calls: string[]): ToolRunner => async (argv) => {
+    calls.push(argv[0]!)
+    if (argv.includes("--out")) writeFileSync(argv.at(-1)!, PNG)
+    return { code: 0, stdout: "pixelWidth: 7\n  pixelHeight: 9\n", timedOut: false }
+  }
+  const mac = (dir: string, run: ToolRunner, extra: Record<string, unknown> = {}) =>
+    new FileService({ cacheDir: join(cacheRoot, dir), blobBase: "https://blob.test", platform: "darwin", run, ...extra })
+
+  test("statOfAPngReadsTheHeaderWithoutACopy", async () => {
+    const calls: string[] = []
+    const stat = await mac("hdr", tinyRun(calls)).stat({ path: join(folder, "shot.png"), name: "shot.png" })
+    expect(calls).toEqual([])
+    expect(stat).toMatchObject({ width: 1, height: 1 })
+  })
+
+  test("aRepeatedStatIsServedFromTheMetadataCache", async () => {
+    const video = join(folder, "clip.mp4")
+    writeFileSync(video, "not really a video")
+    const calls: string[] = []
+    const files = mac("meta", async (argv) => {
+      calls.push(argv[0]!)
+      return { code: 0, stdout: "kMDItemDurationSeconds = 2.5;\n", timedOut: false }
+    })
+    const located = { path: video, name: "clip.mp4" }
+    const first = await files.stat(located)
+    const second = await files.stat(located)
+    expect(calls.filter((c) => c.endsWith("mdimport"))).toHaveLength(1)
+    expect(second.durationMs).toBe(2500)
+    expect(first.durationMs).toBe(2500)
+  })
+
+  test("aThirdConcurrentStatWaitsInsteadOfDroppingDimensions", async () => {
+    const paths = [0, 1, 2].map((i) => {
+      const path = join(folder, `wait-${i}.heic`)
+      writeFileSync(path, `heic-${i}`)
+      return { path, name: `wait-${i}.heic` }
+    })
+    const files = mac("wait", async () => {
+      await new Promise((done) => setTimeout(done, 30))
+      return { code: 0, stdout: "pixelWidth: 7\n  pixelHeight: 9\n", timedOut: false }
+    })
+    const stats = await Promise.all(paths.map((located) => files.stat(located)))
+    expect(stats.map((s) => s.width)).toEqual([7, 7, 7])
+  })
+
+  test("aHungMetadataProbeTimesOutInsteadOfBlockingLaterStats", async () => {
+    const paths = [0, 1, 2].map((i) => {
+      const path = join(folder, `hung-${i}.heic`)
+      writeFileSync(path, `heic-${i}`)
+      return { path, name: `hung-${i}.heic` }
+    })
+    let calls = 0
+    // The first two probes never answer (an offline NAS); they fill both slots.
+    const files = mac("hung", async () => {
+      calls += 1
+      if (calls <= 2) await new Promise(() => {})
+      return { code: 0, stdout: "pixelWidth: 7\n  pixelHeight: 9\n", timedOut: false }
+    }, { metadataTimeoutMs: 150 })
+    const hung = [files.stat(paths[0]!), files.stat(paths[1]!)]
+    while (calls < 2) await Bun.sleep(5)
+    const third = await Promise.race([files.stat(paths[2]!), Bun.sleep(3_000).then(() => "blocked" as const)])
+    expect(third).not.toBe("blocked")
+    expect((third as { width?: number }).width).toBe(7)
+    // A timed-out probe still answers the stat, without dimensions.
+    expect((await hung[0]!).width).toBeUndefined()
+    await hung[1]
+  })
+
+  test("buildsUnderTheBudgetDoNotRescanTheCache", async () => {
+    const dir = join(cacheRoot, "budget")
+    const files = new FileService({ cacheDir: dir, blobBase: "https://blob.test", platform: "darwin", run: tinyRun([]) })
+    const spy = spyOn(fsp, "readdir")
+    try {
+      for (let i = 0; i < 10; i++) {
+        const path = join(folder, `budget-${i}.png`)
+        writeFileSync(path, Buffer.concat([PNG, Buffer.from([i])]))
+        await files.thumb({ path, name: `budget-${i}.png` })
+      }
+      await Bun.sleep(100)
+      expect(spy.mock.calls.filter(([d]) => d === dir)).toHaveLength(1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test.skipIf(!onMac)("high-res 720px bubble thumbs keep distinct cache entries, avoid upscaling, skip sips on small normal JPEGs, and stat exposes cached screenSize only", async () => {
+    const commands: string[][] = []
+    const trackingRun: ToolRunner = async (argv, timeoutMs) => {
+      commands.push(argv)
+      const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "ignore", timeout: timeoutMs })
+      const stdout = await new Response(proc.stdout).text()
+      return { code: await proc.exited, stdout, timedOut: false }
+    }
+    const big = join(folder, "big-720.png")
+    Bun.spawnSync(["sips", "-z", "1200", "1600", join(folder, "shot.png"), "--out", big])
+    const smallJpg = join(folder, "small-normal.jpg")
+    Bun.spawnSync(["sips", "-s", "format", "jpeg", "-z", "200", "320", join(folder, "shot.png"), "--out", smallJpg])
+    const files = new FileService({ cacheDir: join(cacheRoot, "thumb720"), blobBase: "https://blob.test", run: trackingRun })
+    const { service, sessionId } = await serviceWith(files)
+
+    // Initial stat has no cached screenSize and runs zero sips subprocesses.
+    const statBefore = (await service.invoke("file.stat", { sessionId, path: "big-720.png" }, "s1")).result as Record<string, unknown>
+    expect(statBefore.screenSize).toBeUndefined()
+    expect(commands).toHaveLength(0)
+
+    const t360 = (await service.invoke("file.thumb", { sessionId, path: "big-720.png" }, "t360")).result as { width: number; data: string }
+    const t720 = (await service.invoke("file.thumb", { sessionId, path: "big-720.png", maxEdge: 720 }, "t720")).result as { width: number; data: string }
+    expect(t360.width).toBe(360)
+    expect(t720.width).toBe(720)
+    expect(Buffer.from(t720.data, "base64").byteLength).toBeLessThanOrEqual(128 * 1024)
+
+    // Building screen copy skips `sips -g` via headerDimensions, and subsequent original stat reports cached screenSize.
+    const commandsBeforeScreen = commands.length
+    const screen = (await service.invoke("file.stat", { sessionId, path: "big-720.png", variant: "screen" }, "ss")).result as { size: number }
+    const screenCommands = commands.slice(commandsBeforeScreen)
+    expect(screenCommands.some((argv) => argv.includes("-g"))).toBe(false)
+    const statAfter = (await service.invoke("file.stat", { sessionId, path: "big-720.png" }, "s2")).result as Record<string, unknown>
+    expect(statAfter.screenSize).toBe(screen.size)
+
+    // Small normal-orientation JPEG <= 720px and <= 128 KB passes straight through without spawning sips.
+    const commandsBeforeSmall = commands.length
+    const smallThumb = (await service.invoke("file.thumb", { sessionId, path: "small-normal.jpg", maxEdge: 720 }, "ts")).result as { width: number; height: number; data: string }
+    expect(commands.length - commandsBeforeSmall).toBe(0)
+    expect(smallThumb.width).toBe(320)
+    expect(smallThumb.height).toBe(200)
+    expect(Buffer.from(smallThumb.data, "base64")).toEqual(readFileSync(smallJpg))
+  }, 30_000)
+
+  test("makeThumb skips -Z when source dimensions are already <= target edge and screenBytes downsizes large PNGs", async () => {
+    const argvSeen: string[][] = []
+    const files = new FileService({
+      cacheDir: join(cacheRoot, "no-upscale"), blobBase: "https://blob.test", platform: "darwin",
+      run: async (argv) => {
+        argvSeen.push(argv)
+        writeFileSync(argv.at(-1)!, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]))
+        return { code: 0, stdout: "", timedOut: false }
+      },
+    })
+    const smallPng = join(folder, "small-100.png")
+    const head = Buffer.alloc(24)
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(head)
+    head.writeUInt32BE(13, 8)
+    head.write("IHDR", 12, "ascii")
+    head.writeUInt32BE(100, 16)
+    head.writeUInt32BE(80, 20)
+    writeFileSync(smallPng, Buffer.concat([head, Buffer.alloc(32)]))
+    await files.thumb({ path: smallPng, name: "small-100.png" }, 720)
+    expect(argvSeen).toHaveLength(1)
+    expect(argvSeen[0]).not.toContain("-Z")
+
+    const hugePng = Buffer.concat([head, Buffer.alloc(300 * 1024)])
+    hugePng.writeUInt32BE(4000, 16)
+    hugePng.writeUInt32BE(3000, 20)
+    const screen = await files.screenBytes(hugePng, "huge.png", "s:t:after:huge.png")
+    expect(screen.byteLength).toBeLessThan(hugePng.byteLength)
+    expect(argvSeen[1]).toContain("-Z")
+    expect(argvSeen[1]).toContain("2048")
+  })
+
+  test("blob.base strictly enforces allowedBlobBases origins and blocks SSRF targets", async () => {
+    const requested: string[] = []
+    const files = new FileService({
+      cacheDir: join(cacheRoot, "blob-allowlist"),
+      blobBase: "https://api.rudderagents.com",
+      allowedBlobBases: ["https://relay-hk.rudderagents.com"],
+      platform: "linux",
+      fetch: (async (url: string | URL | Request) => {
+        requested.push(String(url))
+        return new Response(JSON.stringify({ id: "blob-allow-00000000" }), { status: 201 })
+      }) as unknown as typeof fetch,
+    })
+    const { service, sessionId } = await serviceWith(files)
+    const blobArg = {
+      id: "blob-allow-00000000",
+      uploadToken: "tok",
+      key: Buffer.alloc(32, 1).toString("base64"),
+      nonce: Buffer.alloc(12, 2).toString("base64"),
+    }
+    try {
+      const ok = await service.invoke("file.ship", {
+        sessionId,
+        path: "shot.png",
+        blob: { ...blobArg, base: "https://relay-hk.rudderagents.com" },
+      }, "ok")
+      expect(ok.type).toBe("result")
+      expect(requested).toEqual(["https://relay-hk.rudderagents.com/v1/blob/blob-allow-00000000"])
+
+      for (const bad of [
+        "https://evil.example",
+        "https://relay-hk.rudderagents.com/extra",
+        "https://relay-hk.rudderagents.com?q=1",
+        "https://user@relay-hk.rudderagents.com",
+        123,
+      ]) {
+        const res = await service.invoke("file.ship", {
+          sessionId,
+          path: "shot.png",
+          blob: { ...blobArg, base: bad },
+        }, `bad-${String(bad)}`)
+        expect(res.type).toBe("error")
+        expect(res.error?.code).toBe("invalid")
+      }
+      expect(requested).toHaveLength(1)
+    } finally {
+      await service.shutdown()
+    }
+  })
+
+  test.skipIf(!onMac)("native ImageIO FFI encodes thumbs and screen copies without spawning sips and reports passthrough screenSize", async () => {
+    const big = join(folder, "native-big.png")
+    Bun.spawnSync(["sips", "-z", "1200", "1600", join(folder, "shot.png"), "--out", big])
+    const smallJpg = join(folder, "native-small.jpg")
+    Bun.spawnSync(["sips", "-s", "format", "jpeg", "-z", "200", "320", join(folder, "shot.png"), "--out", smallJpg])
+
+    const files = new FileService({ cacheDir: join(cacheRoot, "native-imageio"), blobBase: "https://blob.test" })
+    const { service, sessionId } = await serviceWith(files)
+    try {
+      const t720 = await service.invoke("file.thumb", { sessionId, path: "native-big.png", maxEdge: 720 }, "t720")
+      expect(t720.type).toBe("result")
+      const jpg = Buffer.from((t720.result as { data: string }).data, "base64")
+      expect(jpg.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]))
+      expect((t720.result as { width: number }).width).toBe(720)
+
+      const smallStat = (await service.invoke("file.stat", { sessionId, path: "native-small.jpg" }, "ss")).result as Record<string, unknown>
+      expect(smallStat.screenSize).toBe(readFileSync(smallJpg).byteLength)
+    } finally {
+      await service.shutdown()
+    }
+  }, 30_000)
 })

@@ -1,6 +1,7 @@
-import { readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
+import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { TerminalLocale } from "./qr"
+import type { UpdateLevel } from "./update/types"
 
 /**
  * The tap's formula on GitHub (the distribution notes): its `version "x.y.z"` is what
@@ -115,9 +116,13 @@ export function readUpdateCache(dataDir: string): UpdateCache | null {
 
 function writeUpdateCache(dataDir: string, cache: UpdateCache) {
   const path = join(dataDir, CACHE_FILE)
-  const temporary = `${path}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(cache)}\n`, { mode: 0o600 })
-  renameSync(temporary, path)
+  const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  try {
+    writeFileSync(temporary, `${JSON.stringify(cache)}\n`, { mode: 0o600 })
+    renameSync(temporary, path)
+  } finally {
+    rmSync(temporary, { force: true })
+  }
 }
 
 export type UpdateCheckOptions = {
@@ -156,6 +161,7 @@ export async function latestVersion(options: UpdateCheckOptions): Promise<string
       headers: { "user-agent": "rudderd update check" },
     })
     if (answer.ok) latest = windows ? manifestVersion(await answer.text()) : formulaVersion(await answer.text())
+    else void answer.body?.cancel().catch(() => undefined)
   } catch {
     latest = null
   }
@@ -172,12 +178,21 @@ export function newerVersion(latest: string | null, current: string): string | n
   return latest && compareVersions(latest, current) > 0 ? latest : null
 }
 
-/** The amber terminal line, after the pairing code. */
-export function updateNotice(latest: string, current: string, locale: TerminalLocale, command = defaultUpgradeCommand()): string {
+/** The amber terminal line, after the pairing code. A critical update says so up front; important stays as before. */
+export function updateNotice(
+  latest: string,
+  current: string,
+  locale: TerminalLocale,
+  command = defaultUpgradeCommand(),
+  level: UpdateLevel = "normal",
+): string {
+  const critical = level === "critical"
   const text =
-    locale === "zh"
-      ? `⬆ 有新版本：rudder ${latest}（现在 ${current}）· 运行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
-      : `⬆ rudder ${latest} is available (you have ${current}) · run ${BOLD_WHITE}${command}${RESET}${AMBER}`
+    locale === "zh-Hant"
+      ? `⬆ ${critical ? "重要：" : ""}有新版本：rudder ${latest}（目前為 ${current}）· 執行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
+      : locale === "zh"
+      ? `⬆ ${critical ? "重要：" : ""}有新版本：rudder ${latest}（当前为 ${current}）· 运行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
+      : `⬆ ${critical ? "Important: " : ""}rudder ${latest} is available (you have ${current}) · run ${BOLD_WHITE}${command}${RESET}${AMBER}`
   return `${AMBER}${text}${RESET}`
 }
 
@@ -195,4 +210,19 @@ export function shouldCheckForUpdates(
 ): boolean {
   if (platform === "win32") return updateCheckEnabled(env) && manifestUrl !== null && installChannel(executable, (path) => path, platform) !== null
   return updateCheckEnabled(env) && isHomebrewInstall(executable)
+}
+
+/**
+ * `rudder status` only: the newest version the daemon's coordinator saved in `update/state.json` (`available`),
+ * or null when the file is missing or corrupt. A CLI process, not the daemon hot path, so a sync read is fine.
+ */
+export function readAvailableUpdate(dataDir: string): { version: string; level: UpdateLevel } | null {
+  try {
+    const raw = JSON.parse(readFileSync(join(dataDir, "update", "state.json"), "utf8")) as { available?: { version?: unknown; level?: unknown } | null }
+    const a = raw.available
+    if (!a || typeof a.version !== "string") return null
+    return a.level === "normal" || a.level === "important" || a.level === "critical" ? { version: a.version, level: a.level } : null
+  } catch {
+    return null
+  }
 }

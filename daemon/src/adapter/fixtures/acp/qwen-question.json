@@ -1,0 +1,116 @@
+{
+ "initialize": {
+  "protocolVersion": 1,
+  "agentCapabilities": {
+   "loadSession": true,
+   "promptCapabilities": {
+    "image": true,
+    "audio": true,
+    "embeddedContext": true
+   },
+   "sessionCapabilities": {
+    "list": {},
+    "resume": {}
+   }
+  }
+ },
+ "newSession": {},
+ "turns": {
+  "ask": [
+   {
+    "update": {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "call_q",
+     "status": "pending",
+     "title": "AskUserQuestion",
+     "kind": "think",
+     "rawInput": {},
+     "_meta": {
+      "toolName": "ask_user_question",
+      "provenance": "builtin",
+      "phase": "preparing"
+     }
+    }
+   },
+   {
+    "request": {
+     "method": "session/request_permission",
+     "params": {
+      "options": [
+       {
+        "optionId": "proceed_once",
+        "name": "Submit",
+        "kind": "allow_once"
+       },
+       {
+        "optionId": "cancel",
+        "name": "Cancel",
+        "kind": "reject_once"
+       }
+      ],
+      "toolCall": {
+       "toolCallId": "call_q",
+       "status": "pending",
+       "title": "Ask user 1 question",
+       "content": [],
+       "locations": [],
+       "kind": "think",
+       "rawInput": {
+        "questions": [
+         {
+          "question": "Which color?",
+          "header": "Color",
+          "options": [
+           {
+            "label": "red",
+            "description": "Choose red."
+           },
+           {
+            "label": "blue",
+            "description": "Choose blue."
+           }
+          ]
+         }
+        ]
+       },
+       "_meta": {
+        "toolName": "ask_user_question",
+        "qwenInteractionKind": "user_question",
+        "qwenQuestions": [
+         {
+          "question": "Which color?",
+          "header": "Color",
+          "options": [
+           {
+            "label": "red",
+            "description": "Choose red."
+           },
+           {
+            "label": "blue",
+            "description": "Choose blue."
+           }
+          ]
+         }
+        ]
+       }
+      }
+     }
+    }
+   },
+   {
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "Noted."
+     }
+    }
+   },
+   {
+    "result": {
+     "stopReason": "end_turn"
+    }
+   }
+  ]
+ }
+}

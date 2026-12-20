@@ -1,0 +1,9 @@
+{"initialize":{"session_state":"idle"}}
+{"await":"user"}
+{"type":"system","subtype":"init","cwd":"/tmp/ws","session_id":"$SID","model":"claude-haiku-5-5","permissionMode":"default","tools":["Bash"],"slash_commands":[]}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"$SID"}
+{"type":"system","subtype":"task_started","task_id":"t-1","tool_use_id":"tool-bg","task_type":"local_bash","is_backgrounded":true,"session_id":"$SID"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t-1"}],"session_id":"$SID"}
+{"type":"system","subtype":"task_notification","task_id":"t-1","status":"completed","summary":"done","session_id":"$SID"}
+{"type":"result","subtype":"success","is_error":false,"session_id":"$SID","result":"Finished.","stop_reason":"end_turn"}
+{"type":"system","subtype":"session_state_changed","state":"idle","session_id":"$SID"}

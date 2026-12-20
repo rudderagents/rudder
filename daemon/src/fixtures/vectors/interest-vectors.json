@@ -1,0 +1,78 @@
+{
+  "$comment": "Shared vectors for the interest protocol. `client`: what a client sends in interest.set for a UI state. focus = (focused && chatOnScreen != null && chatOnScreen == openSession) ? openSession : null; visible = dedupe(visible) minus focus, first 5 (WATCH_LIMIT). `hub`: rudderd routing; a socket negotiates interest and tailPush, optional `profile` (default full); `interest` steps call interest.set, `publish` steps send a frame (message.* go to the focused socket, session.tail to watchers); delivered lists the frames the socket received as name@session.",
+  "client": [
+    {
+      "name": "focused with the chat on screen",
+      "state": { "focused": true, "chatOnScreen": "s1", "openSession": "s1", "visible": [] },
+      "expect": { "focus": "s1", "visible": [] }
+    },
+    {
+      "name": "focused but the chat was left",
+      "state": { "focused": true, "chatOnScreen": null, "openSession": "s1", "visible": ["a"] },
+      "expect": { "focus": null, "visible": ["a"] }
+    },
+    {
+      "name": "not focused with the chat on screen",
+      "state": { "focused": false, "chatOnScreen": "s1", "openSession": "s1", "visible": ["a"] },
+      "expect": { "focus": null, "visible": ["a"] }
+    },
+    {
+      "name": "visible contains the focused session",
+      "state": { "focused": true, "chatOnScreen": "s1", "openSession": "s1", "visible": ["s1", "a", "b"] },
+      "expect": { "focus": "s1", "visible": ["a", "b"] }
+    },
+    {
+      "name": "more than five visible ids, with duplicates",
+      "state": { "focused": false, "chatOnScreen": null, "openSession": null, "visible": ["a", "b", "a", "c", "d", "e", "f", "g"] },
+      "expect": { "focus": null, "visible": ["a", "b", "c", "d", "e"] }
+    },
+    {
+      "name": "no open session",
+      "state": { "focused": true, "chatOnScreen": "s1", "openSession": null, "visible": ["a"] },
+      "expect": { "focus": null, "visible": ["a"] }
+    }
+  ],
+  "hub": [
+    {
+      "name": "interest.set moves and clears the focus that gates message.*",
+      "steps": [
+        { "interest": { "seq": 1, "focus": "s1", "visible": [] } },
+        { "publish": { "name": "message.append", "session": "s1" } },
+        { "interest": { "seq": 2, "focus": null, "visible": [] } },
+        { "publish": { "name": "message.append", "session": "s1" } }
+      ],
+      "expect": { "delivered": ["message.append@s1"] }
+    },
+    {
+      "name": "a stale seq is refused and leaves the interest unchanged",
+      "steps": [
+        { "interest": { "seq": 5, "focus": "s1", "visible": [] } },
+        { "interest": { "seq": 4, "focus": "s2", "visible": [] } },
+        { "publish": { "name": "message.append", "session": "s1" } },
+        { "publish": { "name": "message.append", "session": "s2" } }
+      ],
+      "expect": { "delivered": ["message.append@s1"] }
+    },
+    {
+      "name": "visible ids feed tail push, capped at five and never the focus",
+      "steps": [
+        { "interest": { "seq": 1, "focus": "s1", "visible": ["s1", "a", "b", "c", "d", "e", "f"] } },
+        { "publish": { "name": "session.tail", "session": "s1" } },
+        { "publish": { "name": "session.tail", "session": "a" } },
+        { "publish": { "name": "session.tail", "session": "e" } },
+        { "publish": { "name": "session.tail", "session": "f" } }
+      ],
+      "expect": { "delivered": ["session.tail@a", "session.tail@e"] }
+    },
+    {
+      "name": "a glance profile never takes a focus",
+      "profile": "glance",
+      "steps": [
+        { "interest": { "seq": 1, "focus": "s1", "visible": ["a"] } },
+        { "publish": { "name": "message.append", "session": "s1" } },
+        { "publish": { "name": "session.tail", "session": "a" } }
+      ],
+      "expect": { "delivered": ["session.tail@a"] }
+    }
+  ]
+}

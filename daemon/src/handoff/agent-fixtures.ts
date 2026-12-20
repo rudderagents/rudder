@@ -19,10 +19,10 @@ export function codexThread(overrides: Json): Json {
 }
 
 /** A fake-app-server script: the handshake, then the given directives. */
-export function codexScript(dir: string, directives: Json[]): string {
+export function codexScript(dir: string, directives: Json[], codexHome = "/tmp/codex-home"): string {
   const path = join(dir, `script-${crypto.randomUUID()}.jsonl`)
   const lines = [
-    { expect: "initialize", result: { userAgent: "rudder/0.170.0", codexHome: "/tmp/codex-home", platformFamily: "unix", platformOs: "macos" } },
+    { expect: "initialize", result: { userAgent: "rudder/0.170.0", codexHome, platformFamily: "unix", platformOs: "macos" } },
     { expect: "initialized" },
     ...directives,
   ]

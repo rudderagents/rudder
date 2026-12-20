@@ -1,10 +1,11 @@
 // Live machine and agent-process performance for the phone's panel (perf.* RPCs, the implementation notes).
-// macOS first: four short-lived commands per reading (vm_stat, sysctl, netstat, ps). Linux reads /proc and runs ps.
+// macOS first: vm_stat, netstat and ps per sample; sysctl periodically. Linux reads /proc and runs ps.
 // Windows asks one long-lived PowerShell (platform/win32-perf.ts).
 import { readFile, statfs } from "node:fs/promises"
 import os from "node:os"
 import type { AgentProcess } from "./adapter/types"
 import { createSampleWorker, identityArgv, parseWindowsIdentity, parseWindowsSample } from "./platform/win32-perf"
+import { windowsPowerShellEnv } from "./platform/run"
 
 export type CpuTimes = { user: number; nice: number; sys: number; idle: number; irq: number }
 export type MemoryPressure = "normal" | "warn" | "critical"
@@ -131,16 +132,18 @@ export function pressureLevel(value: string | undefined): MemoryPressure | null 
 }
 
 const UNIT: Record<string, number> = { K: 1024, M: 1024 ** 2, G: 1024 ** 3 }
+const SWAP_TOTAL_RE = /total = ([\d.]+)([KMG])/
+const SWAP_USED_RE = /used = ([\d.]+)([KMG])/
 
 // vm.swapusage: "total = 12288.00M  used = 11102.69M  free = 1185.31M  (encrypted)".
 export function swapUsage(value: string | undefined): { totalBytes: number; usedBytes: number } | null {
   if (!value) return null
-  const field = (name: string) => {
-    const match = new RegExp(`${name} = ([\\d.]+)([KMG])`).exec(value)
+  const field = (re: RegExp) => {
+    const match = re.exec(value)
     return match ? Math.round(Number(match[1]) * UNIT[match[2]!]!) : NaN
   }
-  const totalBytes = field("total")
-  const usedBytes = field("used")
+  const totalBytes = field(SWAP_TOTAL_RE)
+  const usedBytes = field(SWAP_USED_RE)
   return Number.isFinite(totalBytes) && Number.isFinite(usedBytes) ? { totalBytes, usedBytes } : null
 }
 
@@ -175,9 +178,16 @@ export function isTunnel(name: string): boolean {
 
 // ---------- Linux ----------
 
+const MEMINFO_PATTERNS = {
+  MemTotal: /^MemTotal:\s+(\d+) kB/m,
+  MemAvailable: /^MemAvailable:\s+(\d+) kB/m,
+  SwapTotal: /^SwapTotal:\s+(\d+) kB/m,
+  SwapFree: /^SwapFree:\s+(\d+) kB/m,
+} as const
+
 export function parseMeminfo(text: string) {
-  const kib = (key: string) => {
-    const match = new RegExp(`^${key}:\\s+(\\d+) kB`, "m").exec(text)
+  const kib = (key: keyof typeof MEMINFO_PATTERNS) => {
+    const match = MEMINFO_PATTERNS[key].exec(text)
     if (!match) throw new Error(`/proc/meminfo lacks ${key}`)
     return Number(match[1]) * 1024
   }
@@ -321,6 +331,7 @@ type Reading = {
 // A reading older than this is not diffed against: the sample takes a fresh baseline first.
 const BASELINE_MAX_AGE_MS = 10_000
 const RSS_WARN_SHARE = 0.1
+const PRESSURE_SWAP_REFRESH_MS = 6_000
 const DISK_REFRESH_MS = 30_000
 
 export function parseDarwinMachineName(text: string): string | undefined {
@@ -405,7 +416,8 @@ export async function readHomeDisk(): Promise<DiskUsage | undefined> {
 const COMMAND_TIMEOUT_MS = 5_000
 
 export async function runCommand(argv: string[], timeoutMs = COMMAND_TIMEOUT_MS): Promise<CommandResult> {
-  const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+  const env = argv[0] === "powershell.exe" ? windowsPowerShellEnv(process.env) : undefined
+  const child = Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true, ...(env ? { env } : {}) })
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
@@ -464,6 +476,9 @@ export function createPerfSampler(options: PerfSamplerOptions) {
   let last: Reading | undefined
   let inflight: Promise<PerfSample> | undefined
   let identityPromise: Promise<MachineIdentity> | undefined
+  let identityRetryAt = 0
+  let sysctlCached: { at: number; text: string } | undefined
+  let model: string | undefined
   let diskCached: { at: number; value: Promise<DiskUsage | undefined> } | undefined
   let fullPsAt = Number.NEGATIVE_INFINITY
   let knownGroups = new Set<number>()
@@ -479,8 +494,15 @@ export function createPerfSampler(options: PerfSamplerOptions) {
   }
 
   function loadIdentity(): Promise<MachineIdentity> {
-    identityPromise ??= readIdentity().catch(() => ({}))
-    return identityPromise
+    if (identityPromise && (identityRetryAt === 0 || now() < identityRetryAt)) return identityPromise
+    const attempt = readIdentity()
+      .catch((): MachineIdentity => ({}))
+      .then((identity) => {
+        identityRetryAt = identity.model || identity.osVersion ? 0 : now() + 60_000
+        return identity
+      })
+    identityPromise = attempt
+    return attempt
   }
 
   function loadDisk(): Promise<DiskUsage | undefined> {
@@ -495,7 +517,7 @@ export function createPerfSampler(options: PerfSamplerOptions) {
     return value
   }
 
-  async function read(): Promise<Reading> {
+  async function read(baseline = false): Promise<Reading> {
     const errors: string[] = []
     const spawnedPids = new Set<number>()
     let childCpuMicros = 0
@@ -528,8 +550,12 @@ export function createPerfSampler(options: PerfSamplerOptions) {
     if (platform === "darwin") {
       const listing = darwinPs()
       const [vmText, sysctlText, netText, psOut] = await Promise.all([
-        command("vm_stat", DARWIN.vmStat),
-        command("sysctl", DARWIN.sysctl),
+        baseline ? null : command("vm_stat", DARWIN.vmStat),
+        baseline ? null : sysctlCached && now() - sysctlCached.at < PRESSURE_SWAP_REFRESH_MS
+          ? sysctlCached.text : command("sysctl", DARWIN.sysctl).then((text) => {
+            sysctlCached = text === null ? undefined : { at: now(), text }
+            return text
+          }),
         command("netstat", DARWIN.netstat),
         command("ps", listing.argv),
       ])
@@ -627,8 +653,10 @@ export function createPerfSampler(options: PerfSamplerOptions) {
     }
     const result: PerfProcess[] = []
     for (const root of roots) {
-      const pids = tree.collect(root.pid, new Set([...rootPids].filter((pid) => pid !== root.pid)))
-      if (pids.length > 0 && !claimed.has(root.pid)) result.push(row(root, pids))
+      if (claimed.has(root.pid)) continue
+      // `tree.collect` starts with `root.pid` and only consults `skip` on descendants, so `rootPids` can be passed directly.
+      const pids = tree.collect(root.pid, rootPids)
+      if (pids.length > 0) result.push(row(root, pids))
     }
     // rudderd: itself plus children no adapter claimed (model probes), never the sampler's own commands.
     const own = tree.collect(selfPid, new Set([...rootPids, ...claimed, ...next.spawnedPids]))
@@ -652,11 +680,12 @@ export function createPerfSampler(options: PerfSamplerOptions) {
     }
     const physical = interfaces.filter((entry) => !entry.tunnel)
     const cpu = cpuUsage(prev.cpus, next.cpus)
+    model ??= cpuModel()
     const machine: PerfSample["machine"] = {
       name: options.machineName(),
       platform,
       arch: options.arch ?? process.arch,
-      cpuModel: cpuModel(),
+      cpuModel: model,
       cores: next.cpus.length,
       memoryBytes: next.memory.totalBytes,
       uptimeSec: Math.round(uptime()),
@@ -681,13 +710,15 @@ export function createPerfSampler(options: PerfSamplerOptions) {
     return sample
   }
 
-  async function produce(): Promise<PerfSample> {
+  async function produce(needed: () => boolean): Promise<PerfSample> {
     // system_profiler must finish before ps, or its pid is counted as a child of rudderd.
     const identity = await loadIdentity()
+    if (!needed()) throw new Error("perf sample no longer requested")
     const diskPromise = loadDisk()
     if (!last || now() - last.at > BASELINE_MAX_AGE_MS) {
-      last = await read()
+      last = await read(true)
       await sleep(baselineMs)
+      if (!needed()) throw new Error("perf sample no longer requested")
     }
     const started = performance.now()
     const selfBefore = process.cpuUsage()
@@ -708,11 +739,15 @@ export function createPerfSampler(options: PerfSamplerOptions) {
 
   return {
     /** One sample; concurrent callers share it. */
-    sample(): Promise<PerfSample> {
-      inflight ??= produce().finally(() => {
+    sample(needed = () => true): Promise<PerfSample> {
+      inflight ??= produce(needed).finally(() => {
         inflight = undefined
       })
       return inflight
+    },
+    close(): void {
+      worker?.close()
+      worker = undefined
     },
   }
 }

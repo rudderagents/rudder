@@ -12,6 +12,10 @@ export const RelayClose = {
   protocol: 4000,
   revoked: 4001,
   handshake: 4003,
+  /** Sent by the relay, never by rudderd: the computer did not answer the phone's handshake in time. */
+  noAnswer: 4408,
+  /** The computer's own network changed and it redialed; not a revocation (4001). */
+  networkChanged: 4010,
   freeLimit: 4402,
   offline: 4404,
   full: 4429,

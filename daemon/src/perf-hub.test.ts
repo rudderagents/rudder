@@ -2,16 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { FAKE_SPEC } from "./adapter/fake"
 import type { AgentAdapter } from "./adapter/types"
 import { currentPairingToken, redeemPairing } from "./pair"
-import type { PerfSample } from "./perf"
+import { createPerfSampler, type PerfSample } from "./perf"
 import { PerfHub, type PerfSource } from "./perf-hub"
 import { invokeFrame, type Frame } from "./protocol"
 import { startServer, type ServerOptions } from "./server"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
@@ -97,6 +98,31 @@ describe("PerfHub", () => {
     hub.detach(b)
     expect(hub.subscribers).toBe(0)
     expect(hub.active).toBe(false)
+  })
+
+  test("unsubscribing during the baseline spawns no further commands unless a snapshot is pending", async () => {
+    for (const keepSnapshot of [false, true]) {
+      const baseline = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      let commands = 0
+      const hub = make(createPerfSampler({
+        machineName: () => "test", processes: () => [], platform: "darwin",
+        run: async () => ({ stdout: "", pid: ++commands, cpuMicros: 0 }),
+        sleep: () => { baseline.resolve(); return resume.promise },
+        readDisk: async () => undefined, readIdentity: async () => ({}),
+      }))
+      const socket = fakeSocket()
+      hub.subscribe(socket, 20)
+      await baseline.promise
+      const initial = commands
+      const snapshot = keepSnapshot ? hub.snapshot() : undefined
+      hub.detach(socket)
+      resume.resolve()
+      if (snapshot) expect((await snapshot).machine.name).toBe("test")
+      await waitFor(() => !hub.active)
+      expect(commands - initial).toBe(keepSnapshot ? 4 : 0)
+      expect(socket.sent).toHaveLength(0)
+    }
   })
 
   test("interval: defaults to 2000, clamps to the minimum and to 60 s, rejects non-numbers", () => {
@@ -197,6 +223,27 @@ describe("perf.* over the websocket", () => {
     expect(bad.type).toBe("error")
     expect(bad.error?.code).toBe("invalid")
     await other.close()
+  })
+
+  test("the server hands the hub's demand check through to the sampler", async () => {
+    const seen: Array<(() => boolean) | undefined> = []
+    const source: PerfSource = {
+      async sample(needed) {
+        seen.push(needed)
+        return { at: seen.length } as PerfSample
+      },
+    }
+    const { started, port, key } = boot({ perf: { source, minIntervalMs: 20 } })
+    const phone = await connect(port, key())
+    await phone.call("perf.subscribe", { intervalMs: 20 })
+    await waitFor(() => phone.samples().length >= 1)
+    const needed = seen.at(-1)
+    expect(typeof needed).toBe("function")
+    expect(needed?.()).toBe(true)
+    await phone.call("perf.unsubscribe")
+    expect(started.perf.active).toBe(false)
+    expect(needed?.()).toBe(false)
+    await phone.close()
   })
 
   test("snapshot: one real sample with machine name, rudderd and the agents' processes", async () => {

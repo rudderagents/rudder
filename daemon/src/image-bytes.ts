@@ -87,12 +87,20 @@ function sniffJpeg(bytes: Uint8Array): { width: number; height: number } | null 
 export function jpegOrientation(bytes: Uint8Array): number {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1
   let i = 2
-  while (i + 3 < bytes.length && bytes[i] === 0xff) {
-    const marker = bytes[i + 1]!
-    const length = (bytes[i + 2]! << 8) | bytes[i + 3]!
-    if (marker === 0xda || marker === 0xd9 || length < 2) return 1
-    if (marker === 0xe1 && ascii(bytes, i + 4, 6) === "Exif\0\0") return tiffOrientation(bytes, i + 10, i + 2 + length)
-    i += 2 + length
+  while (i + 1 < bytes.length) {
+    if (bytes[i] !== 0xff) return 1
+    while (i < bytes.length && bytes[i] === 0xff) i++
+    if (i >= bytes.length) return 1
+    const marker = bytes[i]!
+    i++
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue
+    if (marker === 0xda || marker === 0xd9 || i + 1 >= bytes.length) return 1
+    const length = (bytes[i]! << 8) | bytes[i + 1]!
+    if (length < 2 || i + length > bytes.length) return 1
+    if (marker === 0xe1 && length >= 8 && ascii(bytes, i + 2, 6) === "Exif\0\0") {
+      return tiffOrientation(bytes, i + 8, i + length)
+    }
+    i += length
   }
   return 1
 }
@@ -139,11 +147,11 @@ function sniffWebp(bytes: Uint8Array): { width: number; height: number } | null 
     return positive((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1)
   }
   if (chunk === "VP8 ") {
-    const start = indexOf(bytes, [0x9d, 0x01, 0x2a], 20)
-    if (start < 0 || start + 7 > bytes.length) return null
-    const at = start + 3
-    const width = (bytes[at]! | (bytes[at + 1]! << 8)) & 0x3fff
-    const height = (bytes[at + 2]! | (bytes[at + 3]! << 8)) & 0x3fff
+    // RFC 6386 §9.1: 3-byte frame tag at 20..22 (bit 0 === 0 for keyframe), start code 0x9d 0x01 0x2a at 23..25.
+    if (bytes.length < 30 || (bytes[20]! & 1) !== 0) return null
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null
+    const width = (bytes[26]! | (bytes[27]! << 8)) & 0x3fff
+    const height = (bytes[28]! | (bytes[29]! << 8)) & 0x3fff
     return positive(width, height)
   }
   return null

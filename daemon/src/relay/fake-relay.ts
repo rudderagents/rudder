@@ -7,7 +7,7 @@ import { NoiseHandshake, pairingPsk, relayPrologue, relayPsk } from "./noise"
 
 /**
  * Test support only: a Bun relay with the multiplexing and close-code rules of the relay design notes (the
- * Cloudflare one lives in relay/), and a phone that speaks Noise through it. Tokens are skipped: the phone names its
+ * Cloudflare one lives in server/relay/), and a phone that speaks Noise through it. Tokens are skipped: the phone names its
  * tier in the query. Every byte the relay forwards is kept in `seen`, so tests can prove it never held plaintext.
  */
 
@@ -21,7 +21,7 @@ export type FakeRelay = {
   seen: Buffer[]
   daemonConnects: number
   /** Drops the daemon's connection (a relay deploy); phones go with it. */
-  dropDaemon(slot: string): void
+  dropDaemon(slot: string, code?: number, reason?: string): void
   stop(): void
 }
 
@@ -136,11 +136,11 @@ export function startFakeRelay(): FakeRelay {
     },
     url: `ws://127.0.0.1:${server.port}`,
     server,
-    dropDaemon(slot: string) {
+    dropDaemon(slot: string, code = 4502, reason = "relay restarting") {
       const daemon = daemons.get(slot)
       daemons.delete(slot)
       closePhones(slot)
-      daemon?.close(4502, "relay restarting")
+      daemon?.close(code, reason)
     },
     stop() {
       server.stop(true)

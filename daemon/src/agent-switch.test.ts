@@ -5,11 +5,12 @@ import type { AdapterContext, AgentAdapter } from "./adapter/types"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }

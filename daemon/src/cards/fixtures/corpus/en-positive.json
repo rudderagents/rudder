@@ -1,0 +1,82 @@
+[
+  {
+    "id": "en-p1-bold-claude",
+    "model": "Claude",
+    "rule": "P1",
+    "text": "All tests pass and I recommend **Merge into `main` and delete branch**. How should we proceed:\n- **Merge into `main` and delete branch**\n- **Keep branch**\n- **Discard**",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "Merge into main and delete branch", "recommended": true, "sendText": "Merge into main and delete branch" },
+        { "label": "Keep branch", "sendText": "Keep branch" },
+        { "label": "Discard", "sendText": "Discard" }
+      ]
+    }
+  },
+  {
+    "id": "en-p1-ordered-codex",
+    "model": "Codex",
+    "rule": "P1",
+    "text": "Choose one of the following options:\n1. **Commit and push** (Recommended) — Pushes to feat/login\n2. **Commit only**\n3. **Don't commit yet** — I'll check later",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "Commit and push", "detail": "Pushes to feat/login", "marker": "1", "recommended": true, "sendText": "Commit and push" },
+        { "label": "Commit only", "marker": "2", "sendText": "Commit only" },
+        { "label": "Don't commit yet", "detail": "I'll check later", "marker": "3", "sendText": "Don't commit yet" }
+      ]
+    }
+  },
+  {
+    "id": "en-p2-ordered-grok",
+    "model": "Grok",
+    "rule": "P2",
+    "text": "1. Retry with backoff\n2. Fail fast on timeout\n\nWhich option should we use?",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "Retry with backoff", "marker": "1", "sendText": "Retry with backoff" },
+        { "label": "Fail fast on timeout", "marker": "2", "sendText": "Fail fast on timeout" }
+      ]
+    }
+  },
+  {
+    "id": "en-p3-paren-gemini",
+    "model": "Gemini",
+    "rule": "P3",
+    "text": "Please choose one: (A) Run unit tests only (fast), (B) Run full simulator suite",
+    "expected": {
+      "kind": "choice",
+      "options": [
+        { "label": "Run unit tests only (fast)", "marker": "(A)", "sendText": "Run unit tests only (fast)" },
+        { "label": "Run full simulator suite", "marker": "(B)", "sendText": "Run full simulator suite" }
+      ]
+    }
+  },
+  {
+    "id": "en-p4-confirm-copilot",
+    "model": "Copilot",
+    "rule": "P4",
+    "text": "Shall I commit and push these changes now?",
+    "expected": {
+      "kind": "confirm",
+      "options": [
+        { "id": "yes", "label": "Continue", "sendText": "Yes, go ahead" },
+        { "id": "no", "label": "Not now", "sendText": "No, hold off for now" }
+      ]
+    }
+  },
+  {
+    "id": "en-p4-confirm-drop-antigravity",
+    "model": "Antigravity",
+    "rule": "P4",
+    "text": "Nothing uses the old session table anymore. Would you like me to drop it?",
+    "expected": {
+      "kind": "confirm",
+      "options": [
+        { "id": "yes", "label": "Continue", "sendText": "Yes, go ahead" },
+        { "id": "no", "label": "Not now", "sendText": "No, hold off for now" }
+      ]
+    }
+  }
+]

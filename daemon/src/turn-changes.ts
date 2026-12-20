@@ -9,13 +9,14 @@
 // (`ownFiles`): a tool named it, or its mtime falls in a window when one of the turn's tools was running (agents
 // change files only through their tools). A file another session's tool named in an overlapping window is that
 // session's. A deleted file has no mtime: it stays when named, or when the turn ran a shell command at all.
-import { existsSync } from "node:fs"
-import { lstat, realpath, rm, stat } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, unlink, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ToolDiff } from "./adapter/types"
 import { sniffImage } from "./image-bytes"
-import { asGitOperation, hardenedGit, repoView, resolveSafe, spelledUnder, WORKSPACE_ROOT } from "./workspace"
+import { sharedGitQueue } from "./worker-pool"
+import { asGitOperation, hardenedGit, repoView, resolveSafeAsync, spelledUnder, WORKSPACE_ROOT } from "./workspace"
 
 export type TurnFileStatus = "M" | "A" | "D"
 
@@ -44,6 +45,8 @@ export type TurnChanges = {
   root: string
   base?: string
   head?: string
+  archive?: { objects: string; base: string; head: string }
+  snapshotUnavailable?: true
   startedAt: number
   endedAt: number
   files: TurnFile[]
@@ -67,7 +70,7 @@ export const TURN_PREVIEW_LIMIT = 2 * 1024 * 1024
 /** Image files the binary page shows as before / after pictures; the bytes are still checked by magic when sent. */
 const PREVIEW_EXTENSIONS = /\.(png|jpe?g|gif|webp)$/i
 /** A snapshot slower than this is given up; the turn then falls back to tool diffs. */
-const SNAPSHOT_TIMEOUT_MS = 5000
+export const SNAPSHOT_TIMEOUT_MS = 5000
 /**
  * perf-1112 round two (R6): an untracked file bigger than this stays out of the snapshots (a 300 MB file took 4.9 s
  * to hash and grew `.git` by 288 MB per turn). A turn whose skipped files changed is marked `approx`; a rewind keeps
@@ -78,25 +81,45 @@ const SNAPSHOT_SKIP_MAX = 200
 
 type Run = { stdout: string; stderr: string; code: number; truncated: boolean }
 
-async function run(argv: string[], options: { env?: Record<string, string>; stdin?: string; limit?: number; timeoutMs?: number } = {}): Promise<Run> {
-  const limit = options.limit ?? 16 * 1024 * 1024
-  const proc = Bun.spawn(argv, {
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: options.stdin === undefined ? "ignore" : new Blob([options.stdin]),
-    env: options.env ? { ...process.env, ...options.env } : undefined,
-  })
-  const timer = options.timeoutMs ? setTimeout(() => proc.kill(), options.timeoutMs) : undefined
-  try {
-    const [out, err] = await Promise.all([readCapped(proc.stdout, limit, () => proc.kill()), new Response(proc.stderr).text()])
-    const code = await proc.exited
-    return { stdout: out.text, stderr: err, code, truncated: out.over }
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
+const STDERR_LIMIT = 64 * 1024
+
+async function run(argv: string[], options: { env?: Record<string, string>; stdin?: string; limit?: number; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Run> {
+  return sharedGitQueue().run(
+    async (queueSignal) => {
+      const signal = options.signal ? AbortSignal.any([options.signal, queueSignal]) : queueSignal
+      signal.throwIfAborted()
+      const limit = options.limit ?? 16 * 1024 * 1024
+      const proc = Bun.spawn(argv, {
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: options.stdin === undefined ? "ignore" : new Blob([options.stdin]),
+        env: options.env ? { ...process.env, ...options.env } : undefined,
+        signal,
+      })
+      let killTimer: ReturnType<typeof setTimeout> | undefined
+      const timer = options.timeoutMs
+        ? setTimeout(() => {
+            proc.kill()
+            killTimer = setTimeout(() => proc.kill("SIGKILL"), 2000)
+            killTimer.unref?.()
+          }, options.timeoutMs)
+        : undefined
+      timer?.unref?.()
+      try {
+        const [out, err] = await Promise.all([readCapped(proc.stdout, limit, () => proc.kill()), readCapped(proc.stderr, STDERR_LIMIT, () => {})])
+        const code = await proc.exited
+        signal.throwIfAborted()
+        return { stdout: out.text, stderr: err.text, code, truncated: out.over }
+      } finally {
+        if (timer) clearTimeout(timer)
+        if (killTimer) clearTimeout(killTimer)
+      }
+    },
+    { signal: options.signal, timeoutMs: options.timeoutMs },
+  )
 }
 
-async function readCapped(stream: ReadableStream<Uint8Array>, limit: number, stop: () => void) {
+export async function readCapped(stream: ReadableStream<Uint8Array>, limit: number, stop: () => void) {
   const chunks: Uint8Array[] = []
   let size = 0
   let over = false
@@ -111,18 +134,12 @@ async function readCapped(stream: ReadableStream<Uint8Array>, limit: number, sto
     chunks.push(chunk)
     size += chunk.length
   }
-  let bytes = Buffer.concat(chunks)
-  // Never split a UTF-8 sequence at the cut.
-  if (over) {
-    let end = bytes.length
-    while (end > 0 && ((bytes[end - 1] ?? 0) & 0xc0) === 0x80) end--
-    if (end > 0 && (bytes[end - 1] ?? 0) >= 0xc0) bytes = bytes.subarray(0, end - 1)
-  }
-  return { text: bytes.toString("utf8"), over }
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+  return { text: decoder.decode(Buffer.concat(chunks), { stream: over }), over }
 }
 
 async function git(args: string[], options: Parameters<typeof run>[1] = {}, okCodes = [0]) {
-  const result = await run(await hardenedGit(args), options)
+  const result = await run(await hardenedGit(args, options.signal), options)
   if (!result.truncated && !okCodes.includes(result.code)) {
     throw Object.assign(new Error(result.stderr.trim() || `git ${args[2] ?? ""} failed`), { code: "git" })
   }
@@ -130,10 +147,10 @@ async function git(args: string[], options: Parameters<typeof run>[1] = {}, okCo
 }
 
 /** Whether `dir` or a parent holds `.git`: checked without spawning git, so a turn outside a repository starts at once. */
-export function insideGitRepo(dir: string): boolean {
+export async function insideGitRepo(dir: string): Promise<boolean> {
   let current = resolve(dir)
   for (;;) {
-    if (existsSync(join(current, ".git"))) return true
+    if (await access(join(current, ".git")).then(() => true, () => false)) return true
     const parent = dirname(current)
     if (parent === current) return false
     current = parent
@@ -147,36 +164,47 @@ export function insideGitRepo(dir: string): boolean {
  * "now", and `git add -u` would then trust the stat cache for a same-size rewrite whose mtime still matches the index
  * entry once this snapshot runs in a later second (racy-git).
  */
-async function snapshotTreeOnce(cwd: string, workspace = WORKSPACE_ROOT): Promise<TurnSnapshot | null> {
+async function snapshotTreeOnce(cwd: string, workspace = WORKSPACE_ROOT, options: { signal?: AbortSignal } = {}): Promise<TurnSnapshot | null> {
+  const signal = options.signal ?? AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS)
   let view: Awaited<ReturnType<typeof repoView>>
   try {
-    view = await repoView(resolveSafe(cwd, workspace), workspace)
+    signal.throwIfAborted()
+    if (!(await insideGitRepo(cwd))) return null
+    view = await repoView(await resolveSafeAsync(cwd, workspace), workspace, signal)
   } catch {
     return null
   }
   const index = join(tmpdir(), `rudder-turn-${crypto.randomUUID()}.index`)
   try {
-    const real = resolve(view.top, (await git(["-C", view.top, "rev-parse", "--git-path", "index"])).stdout.trim())
-    const hasIndex = await stat(real).then(() => true, () => false)
-    if (hasIndex) {
-      // `cp -p` keeps the real index's stamps; `copyFile` would make the throwaway newer than a racy rewrite.
-      const copied = await run(["cp", "-p", real, index])
-      if (copied.code !== 0) throw Object.assign(new Error(copied.stderr.trim() || "cp index failed"), { code: "git" })
+    const real = resolve(view.top, (await git(["-C", view.top, "rev-parse", "--git-path", "index"], { signal })).stdout.trim())
+    const info = await stat(real).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return undefined
+      throw err
+    })
+    if (info) {
+      await copyFile(real, index)
+      await utimes(index, info.atimeMs / 1000, Math.floor(info.mtimeMs) / 1000)
     }
     const env = { GIT_INDEX_FILE: index }
-    const timeoutMs = SNAPSHOT_TIMEOUT_MS
-    const untracked = await untrackedFiles(view.top, view.scope)
+    const untracked = await untrackedFiles(view.top, view.scope, signal)
     if (!untracked) return null
     const { big, small } = untracked
     // `add -A` without the big ones: pathspecs are literal (hardenedGit), so the small untracked files are named.
-    await git(["-C", view.top, "add", "-u", "--", view.scope || "."], { env, timeoutMs })
-    if (small.length > 0) {
-      await git(["-C", view.top, "add", "--pathspec-from-file=-", "--pathspec-file-nul"], { env, timeoutMs, stdin: small.join("\0") })
+    if (info) {
+      if (!view.scope) await git(["-C", view.top, "add", "-u"], { env, signal })
+      else {
+        const tracked = await git(["-C", view.top, "ls-files", "--", view.scope], { env, signal, limit: 1024 })
+        if (tracked.stdout) await git(["-C", view.top, "add", "-u", "--", view.scope], { env, signal })
+      }
     }
-    const tree = (await git(["-C", view.top, "write-tree"], { env, timeoutMs })).stdout.trim()
+    if (small.length > 0) {
+      await git(["-C", view.top, "add", "--pathspec-from-file=-", "--pathspec-file-nul"], { env, signal, stdin: small.join("\0") })
+    }
+    const tree = (await git(["-C", view.top, "write-tree"], { env, signal })).stdout.trim()
     if (!/^[0-9a-f]{40,64}$/.test(tree)) return null
     return { ...view, tree, ...(big.length > 0 ? { skipped: big.map((file) => file.sign) } : {}) }
   } catch (error) {
+    if (signal.aborted) return null
     console.warn(`rudderd: turn snapshot in ${cwd} failed:`, error instanceof Error ? error.message : error)
     return null
   } finally {
@@ -190,13 +218,14 @@ export const snapshotTree = asGitOperation(snapshotTreeOnce)
  * a path / size / mtime signature) and the `small` rest. Null when more than `SNAPSHOT_SKIP_MAX` are big or the list
  * is cut.
  */
-async function untrackedFiles(top: string, scope: string): Promise<{ big: { path: string; sign: string }[]; small: string[] } | null> {
-  const listed = await git(["-C", top, "ls-files", "-o", "--exclude-standard", "-z", "--", scope || "."], { timeoutMs: SNAPSHOT_TIMEOUT_MS })
+async function untrackedFiles(top: string, scope: string, signal?: AbortSignal): Promise<{ big: { path: string; sign: string }[]; small: string[] } | null> {
+  const listed = await git(["-C", top, "ls-files", "-o", "--exclude-standard", "-z", "--", scope || "."], { timeoutMs: SNAPSHOT_TIMEOUT_MS, signal })
   if (listed.truncated) return null
   const paths = listed.stdout.split("\0").filter(Boolean)
   const big: { path: string; sign: string }[] = []
   const small: string[] = []
   for (let start = 0; start < paths.length; start += 64) {
+    signal?.throwIfAborted()
     const batch = paths.slice(start, start + 64)
     const infos = await Promise.all(batch.map((path) => lstat(join(top, path)).catch(() => undefined)))
     for (const [offset, info] of infos.entries()) {
@@ -212,11 +241,11 @@ async function untrackedFiles(top: string, scope: string): Promise<{ big: { path
 /** Whether a file left out of the end snapshot was new or changed since the start one: its line counts are unknown. */
 export function skippedChanged(start: TurnSnapshot, end: TurnSnapshot): boolean {
   const before = new Set(start.skipped ?? [])
-  return (end.skipped ?? []).some((sign) => !before.has(sign))
+  return before.size !== (end.skipped ?? []).length || (end.skipped ?? []).some((sign) => !before.has(sign))
 }
 
 /** The files left out of either snapshot that the turn added, changed or removed, listed by size only. */
-function skippedFiles(start: TurnSnapshot, end: TurnSnapshot): TurnFile[] {
+async function skippedFiles(start: TurnSnapshot, end: TurnSnapshot): Promise<TurnFile[]> {
   const parse = (signs: string[] | undefined) =>
     new Map((signs ?? []).map((sign) => {
       const [path = "", size = "0"] = sign.split("\0")
@@ -241,8 +270,17 @@ function skippedFiles(start: TurnSnapshot, end: TurnSnapshot): TurnFile[] {
     files.push(file(path, was ? "M" : "A", now.size, was ? { oldBytes: was.size, newBytes: now.size } : { newBytes: now.size }))
   }
   // Gone at the end, and not because it shrank into the snapshot.
-  for (const [path, was] of before) {
-    if (!after.has(path) && !existsSync(join(start.top, path))) files.push(file(path, "D", was.size, { oldBytes: was.size }))
+  const deletedMissing = [...before.entries()].filter(([path]) => !after.has(path))
+  if (deletedMissing.length > 0) {
+    const existsFlags = await Promise.all(
+      deletedMissing.map(([path]) => access(join(start.top, path)).then(() => true, () => false)),
+    )
+    for (let i = 0; i < deletedMissing.length; i += 1) {
+      if (!existsFlags[i]) {
+        const [path, was] = deletedMissing[i]!
+        files.push(file(path, "D", was.size, { oldBytes: was.size }))
+      }
+    }
   }
   return files
 }
@@ -306,7 +344,7 @@ export function snapshotToRestore(changes: TurnChanges[]): string | null {
 async function restoreWorktreeOnce(cwd: string, tree: string, workspace = WORKSPACE_ROOT): Promise<boolean> {
   let view: Awaited<ReturnType<typeof repoView>>
   try {
-    view = await repoView(resolveSafe(cwd, workspace), workspace)
+    view = await repoView(await resolveSafeAsync(cwd, workspace), workspace)
   } catch {
     return false
   }
@@ -322,13 +360,425 @@ async function restoreWorktreeOnce(cwd: string, tree: string, workspace = WORKSP
 }
 export const restoreWorktree = asGitOperation(restoreWorktreeOnce)
 
+type GitFileVersion = { blob: string; executable: boolean }
+type OwnedRestore = { path: string; absolute: string; base: string; archive?: TurnChanges["archive"]; before: GitFileVersion | null; after: GitFileVersion | null }
+
+function sameVersion(a: GitFileVersion | null, b: GitFileVersion | null): boolean {
+  return a?.blob === b?.blob && a?.executable === b?.executable
+}
+
+async function treeFilesBatch(
+  top: string,
+  tree: string,
+  paths: string[],
+  archive?: TurnChanges["archive"],
+): Promise<Map<string, GitFileVersion | "invalid"> | null> {
+  const out = new Map<string, GitFileVersion | "invalid">()
+  if (paths.length === 0) return out
+  const { stdout, truncated } = await git(["-C", top, "ls-tree", "-r", "-z", tree, "--", ...paths], { env: archiveEnvironment(archive) })
+  if (truncated) return null
+  const pathSet = new Set(paths)
+  for (const record of stdout.split("\0")) {
+    if (!record) continue
+    const tab = record.indexOf("\t")
+    if (tab < 0) continue
+    const meta = record.slice(0, tab)
+    const entryPath = record.slice(tab + 1)
+    const parsed = /^(100644|100755) blob ([0-9a-f]{40,64})$/.exec(meta)
+    if (pathSet.has(entryPath)) {
+      out.set(entryPath, parsed ? { blob: parsed[2]!, executable: parsed[1] === "100755" } : "invalid")
+    } else {
+      for (const requested of pathSet) {
+        if (entryPath.startsWith(`${requested}/`)) out.set(requested, "invalid")
+      }
+    }
+  }
+  return out
+}
+
+async function worktreeFile(top: string, absolute: string): Promise<GitFileVersion | null | undefined> {
+  const info = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  if (!info) return null
+  if (!info.isFile() || info.nlink !== 1 || await realpath(absolute) !== absolute) return undefined
+  const { stdout } = await git(["-C", top, "hash-object", "--", absolute])
+  const blob = stdout.trim()
+  if (!/^[0-9a-f]{40,64}$/.test(blob)) return undefined
+  return { blob, executable: (info.mode & 0o100) !== 0 }
+}
+
+async function worktreeFilesBatch(top: string, entries: OwnedRestore[]): Promise<Map<string, GitFileVersion | null> | null> {
+  const versions = new Map<string, GitFileVersion | null>()
+  if (entries.length === 0) return versions
+  const present: Array<{ entry: OwnedRestore; executable: boolean }> = []
+  let invalid = false
+  await Promise.all(
+    entries.map(async (entry) => {
+      const info = await lstat(entry.absolute).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null
+        throw error
+      })
+      if (!info) {
+        versions.set(entry.path, null)
+        return
+      }
+      if (!info.isFile() || info.nlink !== 1 || (await realpath(entry.absolute)) !== entry.absolute) {
+        invalid = true
+        return
+      }
+      present.push({ entry, executable: (info.mode & 0o100) !== 0 })
+    }),
+  )
+  if (invalid) return null
+  if (present.length === 0) return versions
+  if (present.some((item) => item.entry.absolute.includes("\n"))) {
+    const hashed = await Promise.all(
+      present.map(async (item) => ({ item, version: await worktreeFile(top, item.entry.absolute) })),
+    )
+    for (const { item, version } of hashed) {
+      if (version === undefined) return null
+      versions.set(item.entry.path, version)
+    }
+    return versions
+  }
+  const { stdout } = await git(["-C", top, "hash-object", "--stdin-paths"], {
+    stdin: `${present.map((item) => item.entry.absolute).join("\n")}\n`,
+  })
+  const ids = stdout.split("\n")
+  for (let i = 0; i < present.length; i++) {
+    const blob = ids[i]?.trim() ?? ""
+    if (!/^[0-9a-f]{40,64}$/.test(blob)) return null
+    const { entry, executable } = present[i]!
+    versions.set(entry.path, { blob, executable })
+  }
+  return versions
+}
+
+/**
+ * Only files attributed to the removed turns participate. A drift in a participating file keeps the worktree,
+ * and staged changes are never rewritten. A partial write is an explicit error so the caller keeps the transcript.
+ */
+async function restoreOwnedPathsOnce(
+  cwd: string,
+  changes: TurnChanges[],
+  workspace = WORKSPACE_ROOT,
+  recordWrite?: (path: string, phase: "before" | "after") => void,
+): Promise<"restored" | "kept"> {
+  if (!changes.length || changes.some((change) => change.source !== "git" || change.snapshotUnavailable || !change.base || !change.head)) return "kept"
+  const folder = await realpath(await resolveSafeAsync(cwd, workspace))
+  const root = await realpath(workspace)
+  const view = await repoView(folder, root)
+  const changeRoot = await realpath(view.root)
+  type PendingOwnedFile = {
+    path: string
+    absolute: string
+    base: string
+    head: string
+    archive?: TurnChanges["archive"]
+    expectedBefore?: string
+    expectedAfter?: string
+  }
+  const pending: PendingOwnedFile[] = []
+  const seenPaths = new Set<string>()
+  const treeRequests = new Map<string, { tree: string; archive?: TurnChanges["archive"]; paths: Set<string> }>()
+  const requestTreePath = (tree: string, archive: TurnChanges["archive"], path: string) => {
+    const key = archive ? `${tree}\0${archive.objects}` : tree
+    let req = treeRequests.get(key)
+    if (!req) {
+      req = { tree, archive, paths: new Set() }
+      treeRequests.set(key, req)
+    }
+    req.paths.add(path)
+    return key
+  }
+  for (const change of changes) {
+    if (await realpath(change.root) !== changeRoot) return "kept"
+    for (const file of change.files) {
+      if (isAbsolute(file.path)) return "kept"
+      const absolute = resolve(view.root, file.path)
+      const withinFolder = relative(folder, absolute)
+      if (!withinFolder || withinFolder === ".." || withinFolder.startsWith(`..${sep}`) || isAbsolute(withinFolder)) continue
+      if ((!file.before && file.status !== "A") || (!file.after && file.status !== "D") || (!file.before && !file.after)) return "kept"
+      await resolveSafeAsync(absolute, root)
+      const path = relative(view.top, absolute).split(sep).join("/")
+      if (!seenPaths.has(path)) {
+        if (seenPaths.size >= TURN_FILE_LIMIT) return "kept"
+        seenPaths.add(path)
+      }
+      const base = change.archive?.base ?? change.base!
+      const head = change.archive?.head ?? change.head!
+      requestTreePath(base, change.archive, path)
+      requestTreePath(head, change.archive, path)
+      pending.push({ path, absolute, base, head, archive: change.archive, expectedBefore: file.before, expectedAfter: file.after })
+    }
+  }
+  if (!pending.length) return "kept"
+  const treeEntries = [...treeRequests.entries()]
+  const treeResults = new Map<string, Map<string, GitFileVersion | "invalid">>()
+  try {
+    const loaded = await Promise.all(
+      treeEntries.map(async ([key, req]) => [key, await treeFilesBatch(view.top, req.tree, [...req.paths], req.archive)] as const),
+    )
+    for (const [key, map] of loaded) {
+      if (!map) return "kept"
+      treeResults.set(key, map)
+    }
+  } catch {
+    return "kept"
+  }
+  const readTreeVersion = (
+    tree: string,
+    archive: TurnChanges["archive"],
+    path: string,
+    expected: string | undefined,
+  ): GitFileVersion | null | undefined => {
+    const key = archive ? `${tree}\0${archive.objects}` : tree
+    const found = treeResults.get(key)?.get(path)
+    if (found === "invalid") return undefined
+    if (expected === undefined) return found === undefined ? null : undefined
+    return found !== undefined && found.blob === expected ? found : undefined
+  }
+  const entries = new Map<string, OwnedRestore>()
+  for (const item of pending) {
+    const before = readTreeVersion(item.base, item.archive, item.path, item.expectedBefore)
+    const after = readTreeVersion(item.head, item.archive, item.path, item.expectedAfter)
+    const prior = entries.get(item.path)
+    if (before === undefined || after === undefined || (prior && !sameVersion(prior.after, before))) return "kept"
+    entries.set(item.path, {
+      path: item.path,
+      absolute: item.absolute,
+      base: prior?.base ?? item.base,
+      archive: prior ? prior.archive : item.archive,
+      before: prior ? prior.before : before,
+      after,
+    })
+  }
+  if (!entries.size) return "kept"
+  const worktreeVersions = await worktreeFilesBatch(view.top, [...entries.values()])
+  if (!worktreeVersions) return "kept"
+  const writes: OwnedRestore[] = []
+  for (const entry of entries.values()) {
+    const current = worktreeVersions.get(entry.path)
+    if (current === undefined) return "kept"
+    if (sameVersion(current, entry.before)) continue
+    if (!sameVersion(current, entry.after)) return "kept"
+    writes.push(entry)
+  }
+  if (writes.length > 0) {
+    const staged = await git(["-C", view.top, "diff", "--cached", "--name-only", "-z", "--", ...writes.map((entry) => entry.path)])
+    if (staged.stdout.length > 0) return "kept"
+  }
+  let writeStarted = false
+  try {
+    for (const entry of writes) {
+      const current = await worktreeFile(view.top, entry.absolute)
+      if (current === undefined || !sameVersion(current, entry.after)) {
+        if (!writeStarted) return "kept"
+        throw new Error(`worktree changed while restoring ${entry.path}`)
+      }
+      recordWrite?.(entry.path, "before")
+      writeStarted = true
+      if (entry.before) await git(["-C", view.top, "restore", "--worktree", "--source", entry.base, "--", entry.path], { env: archiveEnvironment(entry.archive) })
+      else await unlink(entry.absolute)
+      recordWrite?.(entry.path, "after")
+    }
+    return "restored"
+  } catch (error) {
+    if (!writeStarted) throw error
+    throw Object.assign(new Error("File restoration did not finish. The conversation was kept; review the worktree before retrying.", { cause: error }), { code: "restore_incomplete" })
+  }
+}
+export const restoreOwnedPaths = asGitOperation(restoreOwnedPathsOnce)
+
+const ARCHIVE_BYTE_LIMIT = 64 * 1024 * 1024
+
+function archiveSessionDirectory(database: string, session: string) {
+  return join(dirname(resolve(database)), "turn-snapshots", createHash("sha256").update(session).digest("hex"))
+}
+
+function archiveEnvironment(archive: TurnChanges["archive"]): Record<string, string> | undefined {
+  // Git parses this as a path list and accepts C-style quoted entries.
+  return archive ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(archive.objects) } : undefined
+}
+
+export async function snapshotAvailable(changes: TurnChanges): Promise<boolean> {
+  if (changes.source !== "git") return true
+  if (changes.snapshotUnavailable || !changes.base || !changes.head) return false
+  if (changes.archive) return await stat(join(changes.archive.objects, "pack")).then((info) => info.isDirectory(), () => false)
+  // Older rows have no private pack. Git reports both trees in one bounded lookup.
+  try {
+    const { stdout } = await git(["-C", changes.root, "cat-file", "--batch-check=%(objecttype)"],
+      { stdin: `${changes.base}\n${changes.head}\n`, signal: AbortSignal.timeout(500), limit: 512 })
+    return stdout === "tree\ntree\n"
+  } catch {
+    return false
+  }
+}
+
+export async function discardSnapshotArchive(archive: TurnChanges["archive"]) {
+  if (archive) await rm(dirname(archive.objects), { recursive: true, force: true })
+}
+
+export const TURN_SNAPSHOT_RETENTION = {
+  maxBytes: 512 * 1024 * 1024,
+  maxAgeMs: 14 * 24 * 60 * 60_000,
+}
+
+const PRUNE_COOLDOWN_MS = 5 * 60_000
+const lastSnapshotPruneByRoot = new Map<string, number>()
+
+async function measureDirectory(path: string): Promise<{ bytes: number; mtimeMs: number }> {
+  let bytes = 0
+  let newestMs = 0
+  try {
+    const rootStat = await lstat(path)
+    newestMs = rootStat.mtimeMs
+    const entries = await readdir(path, { withFileTypes: true })
+    for (const entry of entries) {
+      const child = join(path, entry.name)
+      if (entry.isDirectory()) {
+        const sub = await measureDirectory(child)
+        bytes += sub.bytes
+        if (sub.mtimeMs > newestMs) newestMs = sub.mtimeMs
+      } else {
+        const st = await lstat(child).catch(() => null)
+        if (st) {
+          bytes += st.size
+          if (st.mtimeMs > newestMs) newestMs = st.mtimeMs
+        }
+      }
+    }
+  } catch {
+    return { bytes: 0, mtimeMs: 0 }
+  }
+  return { bytes, mtimeMs: newestMs }
+}
+
+export async function pruneTurnSnapshotArchives(
+  database: string,
+  opts: { maxBytes?: number; maxAgeMs?: number; now?: number } = {},
+): Promise<void> {
+  if (database === ":memory:") return
+  const root = join(dirname(resolve(database)), "turn-snapshots")
+  const maxBytes = opts.maxBytes ?? TURN_SNAPSHOT_RETENTION.maxBytes
+  const maxAgeMs = opts.maxAgeMs ?? TURN_SNAPSHOT_RETENTION.maxAgeMs
+  const now = opts.now ?? Date.now()
+
+  const sessionDirs = await readdir(root, { withFileTypes: true }).catch(() => [])
+  const archives: Array<{ sessionDir: string; turnDir: string; bytes: number; mtimeMs: number }> = []
+  let totalBytes = 0
+
+  for (const sessionEntry of sessionDirs) {
+    if (!sessionEntry.isDirectory()) continue
+    const sessionDir = join(root, sessionEntry.name)
+    const turnDirs = await readdir(sessionDir, { withFileTypes: true }).catch(() => [])
+    for (const turnEntry of turnDirs) {
+      if (!turnEntry.isDirectory()) continue
+      const turnDir = join(sessionDir, turnEntry.name)
+      const measured = await measureDirectory(turnDir)
+      if (maxAgeMs >= 0 && now - measured.mtimeMs > maxAgeMs) {
+        await rm(turnDir, { recursive: true, force: true }).catch(() => {})
+        continue
+      }
+      totalBytes += measured.bytes
+      archives.push({ sessionDir, turnDir, ...measured })
+    }
+  }
+
+  if (totalBytes > maxBytes) {
+    archives.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    for (const entry of archives) {
+      if (totalBytes <= maxBytes) break
+      await rm(entry.turnDir, { recursive: true, force: true }).catch(() => {})
+      totalBytes = Math.max(0, totalBytes - entry.bytes)
+    }
+  }
+
+  for (const sessionEntry of sessionDirs) {
+    if (!sessionEntry.isDirectory()) continue
+    const sessionDir = join(root, sessionEntry.name)
+    const remaining = await readdir(sessionDir).catch(() => null)
+    if (remaining && remaining.length === 0) {
+      await rm(sessionDir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+}
+
+function scheduleSnapshotPrune(database: string) {
+  if (database === ":memory:") return
+  const root = dirname(resolve(database))
+  const now = Date.now()
+  if (now - (lastSnapshotPruneByRoot.get(root) ?? 0) < PRUNE_COOLDOWN_MS) return
+  lastSnapshotPruneByRoot.set(root, now)
+  void pruneTurnSnapshotArchives(database).catch(() => {})
+}
+
+export async function removeSnapshotArchives(database: string, session: string) {
+  if (database !== ":memory:") await rm(archiveSessionDirectory(database, session), { recursive: true, force: true })
+}
+
+/** Preserve just the paths the turn owns. No refs in the user's repository can publish these objects. */
+export async function archiveTurnSnapshot(database: string, change: TurnChanges, view: TurnSnapshot): Promise<TurnChanges["archive"]> {
+  if (database === ":memory:" || !change.base || !change.head) return undefined
+  const paths = change.files.filter((file) => file.before || file.after)
+  // Limit disk work by the sum of unique input blob sizes, before running pack-objects.
+  const blobs = new Map<string, number>()
+  for (const file of paths) {
+    if (file.before) blobs.set(file.before, file.oldBytes ?? Infinity)
+    if (file.after) blobs.set(file.after, file.newBytes ?? Infinity)
+  }
+  if (!paths.length || paths.length > 2_000 || [...blobs.values()].reduce((sum, size) => sum + size, 0) > ARCHIVE_BYTE_LIMIT) return undefined
+  const signal = AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS)
+  const directory = archiveSessionDirectory(database, change.sessionId)
+  let temporary: string | undefined
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    // The archive directory is private even if the database lives under a shared parent.
+    const parent = dirname(directory)
+    if (!(await lstat(parent)).isDirectory() || !(await lstat(directory)).isDirectory()) return undefined
+    await chmod(parent, 0o700)
+    await chmod(directory, 0o700)
+    temporary = await mkdtemp(join(directory, "turn-"))
+    const objects = join(temporary, "objects")
+    const pack = join(objects, "pack", "pack")
+    await mkdir(dirname(pack), { recursive: true, mode: 0o700 })
+    const include = paths.map((file) => view.scope ? `${view.scope}/${file.path}` : file.path)
+    const trees: string[] = []
+    for (const [index, tree] of [change.base, change.head].entries()) {
+      const listing = await git(["-C", view.top, "ls-tree", "--full-tree", "-r", "-z", tree, "--", ...include], { signal, limit: 2 * 1024 * 1024 })
+      if (listing.truncated) throw new Error("snapshot path listing exceeds its budget")
+      const env = { GIT_INDEX_FILE: join(temporary, `index-${index}`) }
+      await git(["-C", view.top, "update-index", "-z", "--index-info"], { signal, env, stdin: listing.stdout })
+      const oid = (await git(["-C", view.top, "write-tree"], { signal, env })).stdout.trim()
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid)) throw new Error("snapshot tree has an invalid object ID")
+      trees.push(oid)
+      await unlink(env.GIT_INDEX_FILE)
+    }
+    await git(["-C", view.top, "pack-objects", "--revs", "--window=0", "--threads=1", pack],
+      { signal, stdin: `${trees.join("\n")}\n` })
+    temporary = undefined
+    scheduleSnapshotPrune(database)
+    return { objects, base: trees[0]!, head: trees[1]! }
+  } catch (error) {
+    console.warn("rudderd: could not retain turn snapshots:", error)
+    return undefined
+  } finally {
+    if (temporary) await rm(temporary, { recursive: true, force: true })
+  }
+}
+
 /** Files changed between the two snapshots, relative to the workspace view's root. */
-async function diffSnapshotsOnce(start: TurnSnapshot, end: TurnSnapshot): Promise<TurnFile[]> {
+export class IncompleteSnapshotDiff extends Error {}
+
+async function diffSnapshotsOnce(start: TurnSnapshot, end: TurnSnapshot, limit?: number): Promise<TurnFile[]> {
   const scope = start.scope ? ["--", start.scope] : []
   const [raw, numstat] = await Promise.all([
-    git(["-C", start.top, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", start.tree, end.tree, ...scope]),
-    git(["-C", start.top, "diff", "--numstat", "-z", "--no-renames", start.tree, end.tree, ...scope]),
+    git(["-C", start.top, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", start.tree, end.tree, ...scope], { limit }),
+    git(["-C", start.top, "diff", "--numstat", "-z", "--no-renames", start.tree, end.tree, ...scope], { limit }),
   ])
+  if (raw.truncated || numstat.truncated) throw new IncompleteSnapshotDiff("Turn snapshot diff exceeds the output limit")
   const counts = new Map<string, { added: number; removed: number; binary: boolean }>()
   for (const record of numstat.stdout.split("\0")) {
     const [added, removed, ...rest] = record.split("\t")
@@ -356,12 +806,22 @@ async function diffSnapshotsOnce(start: TurnSnapshot, end: TurnSnapshot): Promis
     const was = sizeOnly.get(prefix + file.path)
     if (file.status === "A" && was !== undefined) Object.assign(file, { status: "M", oldBytes: was, before: undefined })
   }
-  for (const skipped of skippedFiles(start, end)) {
+  for (const skipped of await skippedFiles(start, end)) {
     const tracked = byPath.get(skipped.path)
     if (!tracked) files.push(skipped)
     else if (tracked.status === "D" && skipped.status === "A") Object.assign(tracked, { status: "M", bytes: skipped.bytes, newBytes: skipped.bytes, binary: true, added: 0, removed: 0 })
   }
-  return files
+  // A file still on disk was not deleted: it left the end snapshot because it became ignored (a `.gitignore` edit).
+  const deletedFiles = files.filter((file) => file.status === "D")
+  if (deletedFiles.length === 0) return files
+  const stillOnDisk = new Set<TurnFile>()
+  await Promise.all(
+    deletedFiles.map(async (file) => {
+      const exists = await lstat(join(start.top, prefix + file.path)).then(() => true, () => false)
+      if (exists) stillOnDisk.add(file)
+    }),
+  )
+  return stillOnDisk.size === 0 ? files : files.filter((file) => !stillOnDisk.has(file))
 }
 export const diffSnapshots = asGitOperation(diffSnapshotsOnce)
 
@@ -397,9 +857,46 @@ async function commonLines(a: string[], b: string[]): Promise<number> {
   }
   if (aEnd === start || bEnd === start) return fixed
 
+  // Lines absent from the other interior cannot contribute to any common subsequence.
+  const workPerYield = 32_768
+  let remaining = workPerYield
+  if ((aEnd - start) * (bEnd - start) > workPerYield) {
+    const rightLines = new Set<string>()
+    const shared = new Set<string>()
+    for (let i = start; i < bEnd; i++) {
+      rightLines.add(b[i]!)
+      if (--remaining === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        remaining = workPerYield
+      }
+    }
+    let write = start
+    for (let i = start; i < aEnd; i++) {
+      const line = a[i]!
+      if (rightLines.has(line)) {
+        shared.add(line)
+        a[write++] = line
+      }
+      if (--remaining === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        remaining = workPerYield
+      }
+    }
+    aEnd = write
+    if (aEnd === start) return fixed
+    write = start
+    for (let i = start; i < bEnd; i++) {
+      if (shared.has(b[i]!)) b[write++] = b[i]!
+      if (--remaining === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        remaining = workPerYield
+      }
+    }
+    bEnd = write
+  }
+
   const width = bEnd - start
   const row = new Uint32Array(width + 1)
-  let remaining = 32_768
   for (let i = start; i < aEnd; i++) {
     let diagonal = 0
     for (let j = 1; j <= width; j++) {
@@ -408,7 +905,7 @@ async function commonLines(a: string[], b: string[]): Promise<number> {
       diagonal = above
       if (--remaining === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve))
-        remaining = 32_768
+        remaining = workPerYield
       }
     }
   }
@@ -439,8 +936,11 @@ export async function summarizeToolDiffs(diffs: Map<string, ToolDiff[]>, root: s
 
 /** Hunks in a unified diff (`@@`), plus one edit for each binary file the two trees disagree on. */
 export function editsInTurn(diff: string, files: { binary: boolean }[]) {
-  const hunks = diff.split("\n").filter((line) => line.startsWith("@@ ")).length
-  return hunks + files.filter((file) => file.binary).length
+  let hunks = diff.startsWith("@@ ") ? 1 : 0
+  for (let at = diff.indexOf("\n@@ "); at !== -1; at = diff.indexOf("\n@@ ", at + 4)) hunks += 1
+  let binaries = 0
+  for (const file of files) if (file.binary) binaries += 1
+  return hunks + binaries
 }
 
 /** `paths` (repository-relative) limits the count to those files; absent counts the whole difference. */
@@ -500,38 +1000,143 @@ export async function ownFiles(
 }
 
 export function changesTotals(files: TurnFile[]) {
-  return files.reduce((sum, file) => ({ files: sum.files + 1, added: sum.added + file.added, removed: sum.removed + file.removed }), { files: 0, added: 0, removed: 0 })
+  let added = 0
+  let removed = 0
+  for (const file of files) {
+    added += file.added
+    removed += file.removed
+  }
+  return { files: files.length, added, removed }
+}
+
+/** The first files' base names, in `turn.changes` order: the 本轮改动 card's second line (the phone shows three). */
+export function changesNames(files: TurnFile[], limit = 3) {
+  return files.slice(0, limit).map((file) => file.path.slice(file.path.lastIndexOf("/") + 1))
 }
 
 /** The turn-end file, from the recorded blob. The worktree is not read: it may have moved on. */
-async function headBlob(root: string, id: string | undefined): Promise<string | undefined> {
+async function headBlob(root: string, id: string | undefined, archive?: TurnChanges["archive"]): Promise<string | undefined> {
   if (!id) return undefined
   try {
-    const { stdout } = await git(["-C", root, "cat-file", "blob", id], { limit: 256_000 })
+    const { stdout } = await git(["-C", root, "cat-file", "blob", id], { limit: 256_000, env: archiveEnvironment(archive) })
     return stdout
   } catch {
     return undefined
   }
 }
 
-/** One file's patch between the two snapshots, capped at 64 KB. `snapshot` is the file at the end of the turn. */
-async function snapshotPatchOnce(changes: TurnChanges, path: string, workspace = WORKSPACE_ROOT) {
+const TURN_LIVE_SNAPSHOT_LIMIT = 256_000
+
+/** Bounded async UTF-8 read of a live worktree file for `turn.diff { live: true }`. */
+async function readLiveText(absPath: string, limit: number): Promise<{ text: string; truncated: boolean; binary: boolean }> {
+  const handle = await open(absPath, "r")
+  try {
+    const buf = Buffer.allocUnsafe(limit + 1)
+    let total = 0
+    while (total < limit + 1) {
+      const { bytesRead } = await handle.read(buf, total, limit + 1 - total, total)
+      if (bytesRead <= 0) break
+      total += bytesRead
+    }
+    const sample = buf.subarray(0, Math.min(total, limit))
+    if (sample.includes(0)) return { text: "", truncated: false, binary: true }
+    const truncated = total > limit
+    return { text: sample.toString("utf8"), truncated, binary: false }
+  } finally {
+    await handle.close()
+  }
+}
+
+/** Unified patch between turn snapshots (or base..live worktree when `live === true`), capped at 64 KB. */
+async function snapshotPatchOnce(changes: TurnChanges, path: string, workspace = WORKSPACE_ROOT, live = false) {
   const file = changes.files.find((entry) => entry.path === path)
   if (!file) throw Object.assign(new Error("file not changed in this turn"), { code: "not_found" })
   // Same rule as git.diff: a dot file's name may be listed, its content is not sent.
-  resolveSafe(resolve(spelledUnder(changes.root, workspace), path), workspace)
+  const abs = await resolveSafeAsync(resolve(await spelledUnder(changes.root, workspace), path), workspace)
   if (changes.source === "tools") {
     const diffs = changes.diffs?.[path] ?? []
     const bytes = diffs.reduce((sum, diff) => sum + Buffer.byteLength(diff.patch ?? "") + Buffer.byteLength(diff.newText ?? "") + Buffer.byteLength(diff.oldText ?? ""), 0)
-    const snapshot = [...diffs].reverse().find((diff) => typeof diff.newText === "string")?.newText
+    let snapshot: string | undefined
+    for (let i = diffs.length - 1; i >= 0; i--) {
+      if (typeof diffs[i]?.newText === "string") {
+        snapshot = diffs[i]!.newText
+        break
+      }
+    }
     return { turnId: changes.turnId, path, diffs, patch: undefined, truncated: diffs.some((diff) => diff.truncated === true), binary: false, bytes: file.bytes || bytes, ...(snapshot !== undefined ? { snapshot } : {}) }
   }
+  if (!(await snapshotAvailable(changes))) throw Object.assign(new Error("turn snapshot bytes are unavailable"), { code: "snapshot_unavailable" })
   if (file.binary) return { turnId: changes.turnId, path, diffs: [], truncated: false, binary: true, bytes: file.bytes }
+  if (live) {
+    const info = await stat(abs).catch(() => null)
+    const liveData = info?.isFile() ? await readLiveText(abs, TURN_LIVE_SNAPSHOT_LIMIT).catch(() => undefined) : undefined
+    const liveHash = info?.isFile()
+      ? await git(["-C", changes.root, "hash-object", abs], {}, [0, 128]).then((r) => r.stdout.trim() || undefined, () => undefined)
+      : undefined
+    if (liveData?.binary) {
+      return {
+        turnId: changes.turnId,
+        path,
+        diffs: [],
+        truncated: false,
+        binary: true,
+        bytes: info?.size ?? 0,
+        live: true,
+        ...(liveHash ? { currentHash: liveHash } : {}),
+      }
+    }
+    const { stdout, truncated: patchTruncated } = await git(
+      ["-C", changes.root, "diff", "--relative", "--no-renames", changes.archive?.base ?? changes.base ?? "", "--", path],
+      { limit: TURN_PATCH_LIMIT, env: archiveEnvironment(changes.archive) },
+    )
+    let patch = stdout
+    let synthTruncated = false
+    const capPatchLines = (full: string): string => {
+      if (Buffer.byteLength(full, "utf8") <= TURN_PATCH_LIMIT) return full
+      synthTruncated = true
+      let used = 0
+      const kept: string[] = []
+      for (const line of full.split("\n")) {
+        const lineBytes = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0)
+        if (used + lineBytes > TURN_PATCH_LIMIT) break
+        kept.push(line)
+        used += lineBytes
+      }
+      return kept.join("\n")
+    }
+    // Untracked newly-added files aren't in the user's git index; synthesize a uniform addition patch from base absence.
+    if (!patch && !file.before && liveData?.text) {
+      const lines = liveData.text.split("\n")
+      if (lines.at(-1) === "") lines.pop()
+      patch = capPatchLines(`--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((line) => `+${line}`).join("\n")}`)
+    } else if (!patch && file.before && !info?.isFile()) {
+      const prev = await headBlob(changes.root, file.before, changes.archive)
+      if (prev !== undefined) {
+        const lines = prev.split("\n")
+        if (lines.at(-1) === "") lines.pop()
+        patch = capPatchLines(`--- a/${path}\n+++ /dev/null\n@@ -1,${lines.length} +0,0 @@\n${lines.map((line) => `-${line}`).join("\n")}`)
+      }
+    }
+    const truncated = patchTruncated || synthTruncated || liveData?.truncated === true
+    const snapshot = liveData?.text ?? ""
+    return {
+      turnId: changes.turnId,
+      path,
+      diffs: [{ path, patch, ...(truncated ? { truncated: true } : {}) }],
+      patch,
+      truncated,
+      binary: false,
+      bytes: info?.isFile() ? info.size : 0,
+      live: true,
+      snapshot,
+      ...(liveHash ? { currentHash: liveHash } : {}),
+    }
+  }
   const { stdout, truncated } = await git(
-    ["-C", changes.root, "diff", "--relative", "--no-renames", changes.base ?? "", changes.head ?? "", "--", path],
-    { limit: TURN_PATCH_LIMIT },
+    ["-C", changes.root, "diff", "--relative", "--no-renames", changes.archive?.base ?? changes.base ?? "", changes.archive?.head ?? changes.head ?? "", "--", path],
+    { limit: TURN_PATCH_LIMIT, env: archiveEnvironment(changes.archive) },
   )
-  const snapshot = await headBlob(changes.root, file.after)
+  const snapshot = await headBlob(changes.root, file.after, changes.archive)
   return {
     turnId: changes.turnId, path, diffs: [{ path, patch: stdout, ...(truncated ? { truncated: true } : {}) }],
     patch: stdout, truncated, binary: false, bytes: file.bytes, ...(snapshot !== undefined ? { snapshot } : {}),
@@ -543,10 +1148,13 @@ export const snapshotPatch = asGitOperation(snapshotPatchOnce)
  * Whether each file still looks the way the turn left it: `same`, `changed` (edited since, with the time), or
  * `reverted` (back to how it was before the turn). Only for git turns; tool-diff turns have no blob ids.
  */
-async function currentStatesOnce(changes: TurnChanges): Promise<Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number }>> {
-  const states = new Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number }>()
+async function currentStatesOnce(
+  changes: TurnChanges,
+  offset = 0,
+): Promise<Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string }>> {
+  const states = new Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string }>()
   if (changes.source !== "git") return states
-  const files = changes.files.slice(0, TURN_FILE_LIMIT)
+  const files = changes.files.slice(offset, offset + TURN_FILE_LIMIT)
   const present: { file: TurnFile; abs: string; mtime: number }[] = []
   for (const file of files) {
     const abs = resolve(changes.root, file.path)
@@ -567,9 +1175,9 @@ async function currentStatesOnce(changes: TurnChanges): Promise<Map<string, { cu
   present.forEach((entry, index) => {
     const id = ids[index]?.trim()
     if (!id) return
-    if (id === entry.file.after) states.set(entry.file.path, { current: "same" })
-    else if (id === entry.file.before) states.set(entry.file.path, { current: "reverted", changedAt: Math.round(entry.mtime) })
-    else states.set(entry.file.path, { current: "changed", changedAt: Math.round(entry.mtime) })
+    if (id === entry.file.after) states.set(entry.file.path, { current: "same", currentHash: id })
+    else if (id === entry.file.before) states.set(entry.file.path, { current: "reverted", changedAt: Math.round(entry.mtime), currentHash: id })
+    else states.set(entry.file.path, { current: "changed", changedAt: Math.round(entry.mtime), currentHash: id })
   })
   return states
 }
@@ -590,34 +1198,45 @@ export function previewSides(file: TurnFile): { before?: true; after?: true } | 
  * One side of a binary image as the turn left it: the blob from the start / end snapshot, ≤ 2 MB and PNG / JPEG / GIF /
  * WebP by magic. Null when the turn, file or side is not there (the phone then shows 「没存下」).
  */
-export async function snapshotImage(changes: TurnChanges, path: string, side: "before" | "after", workspace = WORKSPACE_ROOT): Promise<{ data: Uint8Array; mediaType: string } | null> {
+export async function snapshotImage(changes: TurnChanges, path: string, side: "before" | "after", workspace = WORKSPACE_ROOT, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string } | null> {
   const file = changes.files.find((entry) => entry.path === path)
-  if (!file || changes.source !== "git" || !previewSides(file)?.[side]) return null
+  if (!file || changes.source !== "git" || changes.snapshotUnavailable || !previewSides(file)?.[side]) return null
   // Same rule as turn.diff: a dot file's content is not sent.
-  resolveSafe(resolve(spelledUnder(changes.root, workspace), path), workspace)
+  await resolveSafeAsync(resolve(await spelledUnder(changes.root, workspace), path), workspace)
   const id = side === "before" ? file.before : file.after
   if (!id) return null
-  const proc = Bun.spawn(await hardenedGit(["-C", changes.root, "cat-file", "blob", id]), { stdout: "pipe", stderr: "ignore", stdin: "ignore" })
-  // Read one byte past the cap at most: a multi-gigabyte blob is refused without being held in memory.
-  const chunks: Uint8Array[] = []
-  let size = 0
-  for await (const chunk of proc.stdout) {
-    chunks.push(chunk)
-    size += chunk.byteLength
-    if (size > TURN_PREVIEW_LIMIT) {
-      proc.kill()
-      await proc.exited
-      return null
-    }
-  }
-  const data = new Uint8Array(Buffer.concat(chunks))
-  if ((await proc.exited) !== 0) return null
-  const sniffed = sniffImage(data)
-  return sniffed ? { data, mediaType: sniffed.mediaType } : null
+  const argv = await hardenedGit(["-C", changes.root, "cat-file", "blob", id])
+  signal?.throwIfAborted()
+  const alternative = archiveEnvironment(changes.archive)
+  return sharedGitQueue().run(
+    async (queueSignal) => {
+      const mergedSignal = signal ? AbortSignal.any([signal, queueSignal]) : queueSignal
+      mergedSignal.throwIfAborted()
+      const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "ignore", stdin: "ignore", signal: mergedSignal,
+        env: alternative ? { ...process.env, ...alternative } : undefined })
+      // Read one byte past the cap at most: a multi-gigabyte blob is refused without being held in memory.
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for await (const chunk of proc.stdout) {
+        chunks.push(chunk)
+        size += chunk.byteLength
+        if (size > TURN_PREVIEW_LIMIT) {
+          proc.kill()
+          await proc.exited
+          return null
+        }
+      }
+      const data = new Uint8Array(Buffer.concat(chunks))
+      if ((await proc.exited) !== 0) return null
+      const sniffed = sniffImage(data)
+      return sniffed ? { data, mediaType: sniffed.mediaType } : null
+    },
+    { signal },
+  )
 }
 
 /** What the phone gets for `turn.changes`; blob ids and the snapshot trees stay on the computer. */
-export function changesPublic(changes: TurnChanges, states?: Map<string, { current: string; changedAt?: number }>) {
+export function changesPublic(changes: TurnChanges, states?: Map<string, { current: string; changedAt?: number }>, offset = 0) {
   return {
     turnId: changes.turnId,
     sessionId: changes.sessionId,
@@ -626,12 +1245,13 @@ export function changesPublic(changes: TurnChanges, states?: Map<string, { curre
     startedAt: changes.startedAt,
     endedAt: changes.endedAt,
     approx: changes.approx,
+    ...(changes.snapshotUnavailable ? { snapshotUnavailable: true } : {}),
     edits: changes.edits ?? 0,
     totals: changesTotals(changes.files),
-    files: changes.files.slice(0, TURN_FILE_LIMIT).map(({ before, after, ...file }) => {
-      const preview = previewSides({ ...file, before, after })
+    files: changes.files.slice(offset, offset + TURN_FILE_LIMIT).map(({ before, after, ...file }) => {
+      const preview = changes.snapshotUnavailable ? undefined : previewSides({ ...file, before, after })
       return { ...file, ...(preview ? { preview } : {}), ...(states?.get(file.path) ?? {}) }
     }),
-    filesTruncated: changes.files.length > TURN_FILE_LIMIT,
+    filesTruncated: changes.files.length > offset + TURN_FILE_LIMIT,
   }
 }

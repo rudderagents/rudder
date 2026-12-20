@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pairBanner } from "./qr"
@@ -11,6 +11,7 @@ import {
   freshCache,
   isHomebrewInstall,
   latestVersion,
+  readAvailableUpdate,
   readUpdateCache,
   newerVersion,
   shouldCheckForUpdates,
@@ -151,17 +152,46 @@ describe("the lines", () => {
   test("terminal line in both locales, log line plain English", () => {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: strips the ANSI colours under test
     const strip = (line: string) => line.replaceAll(/\x1b\[[0-9;]*m/g, "")
-    expect(strip(updateNotice("1.1.0", "1.0.0", "zh"))).toBe("⬆ 有新版本：rudder 1.1.0（现在 1.0.0）· 运行 brew upgrade rudder")
+    expect(strip(updateNotice("1.1.0", "1.0.0", "zh"))).toBe("⬆ 有新版本：rudder 1.1.0（当前为 1.0.0）· 运行 brew upgrade rudder")
     expect(strip(updateNotice("1.1.0", "1.0.0", "en"))).toBe("⬆ rudder 1.1.0 is available (you have 1.0.0) · run brew upgrade rudder")
     expect(updateLogLine("1.1.0", "1.0.0")).toBe("rudderd: rudder 1.1.0 is available (running 1.0.0); run brew upgrade rudder")
     expect(updateLogLine("1.1.0", "1.0.0")).not.toContain("\x1b")
   })
 
-  test("the banner puts the notice after the code and keeps the link last", () => {
+  test("critical terminal notice carries 重要 / Important; important stays unchanged", () => {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: strips the ANSI colours under test
+    const strip = (line: string) => line.replaceAll(/\x1b\[[0-9;]*m/g, "")
+    const cmd = "brew upgrade rudder"
+    expect(strip(updateNotice("1.1.0", "1.0.0", "zh", cmd, "critical"))).toBe("⬆ 重要：有新版本：rudder 1.1.0（当前为 1.0.0）· 运行 brew upgrade rudder")
+    expect(strip(updateNotice("1.1.0", "1.0.0", "zh-Hant", cmd, "critical"))).toContain("重要")
+    expect(strip(updateNotice("1.1.0", "1.0.0", "en", cmd, "critical"))).toBe("⬆ Important: rudder 1.1.0 is available (you have 1.0.0) · run brew upgrade rudder")
+    expect(updateNotice("1.1.0", "1.0.0", "en", cmd, "important")).toBe(updateNotice("1.1.0", "1.0.0", "en", cmd))
+    expect(updateNotice("1.1.0", "1.0.0", "en", cmd, "important")).toContain("\x1b[38;2;245;196;107m")
+  })
+
+  test("the banner puts the notice last, after the link and the account hint", () => {
     const link = { url: `https://192.168.1.2:7749/pair?token=abcd&fp=${"a".repeat(64)}`, expiresAt: 0 }
-    const lines = pairBanner(link, "mac-studio", "en", "NOTICE")
-    expect(lines.at(-1)).toContain(link.url)
-    expect(lines.at(-2)).toBe("NOTICE")
+    const lines = pairBanner(link, "mac-studio", "en", { notice: "NOTICE" })
+    expect(lines.at(-1)).toBe("NOTICE")
+    expect(lines.findIndex((line) => line.includes(link.url))).toBeLessThan(lines.length - 1)
     expect(pairBanner(link, "mac-studio", "en")).not.toContain("NOTICE")
+  })
+})
+
+describe("readAvailableUpdate", () => {
+  test("reads the saved version and tolerates a missing or corrupt file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-avail-"))
+    try {
+      expect(readAvailableUpdate(dir)).toBeNull()
+      mkdirSync(join(dir, "update"))
+      writeFileSync(join(dir, "update", "state.json"), JSON.stringify({ available: { version: "1.3.0", level: "important" } }))
+      expect(readAvailableUpdate(dir)).toEqual({ version: "1.3.0", level: "important" })
+      writeFileSync(join(dir, "update", "state.json"), JSON.stringify({ available: { version: "1.3.0", level: "x" } }))
+      expect(readAvailableUpdate(dir)).toBeNull()
+      writeFileSync(join(dir, "update", "state.json"), "{broken")
+      expect(readAvailableUpdate(dir)).toBeNull()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

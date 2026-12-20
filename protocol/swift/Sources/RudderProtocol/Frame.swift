@@ -1,5 +1,8 @@
+import CoreFoundation
 import Foundation
 
+/// This app speaks frames `rudderProtocolMin...rudderProtocolVersion`; `rudderProtocolVersion` is the maximum.
+public let rudderProtocolMin = 1
 public let rudderProtocolVersion = 1
 
 public enum RudderFrameType: String, Codable, Sendable {
@@ -21,23 +24,26 @@ public enum RudderFrameType: String, Codable, Sendable {
 public struct RudderErrorBody: Codable, Sendable, Equatable {
     public var code: String
     public var message: String
+    public var winnerAgent: String?
     /// `message` as rudderd's copy, for the app to word in its own language. Absent on older daemons.
     public var copy: RudderCopy?
 
-    public init(code: String, message: String, copy: RudderCopy? = nil) {
+    public init(code: String, message: String, copy: RudderCopy? = nil, winnerAgent: String? = nil) {
         self.code = code
         self.message = message
         self.copy = copy
+        self.winnerAgent = winnerAgent
     }
 
-    private enum CodingKeys: String, CodingKey { case code, message, copy }
+    private enum CodingKeys: String, CodingKey { case code, message, copy, winnerAgent }
 
     public init(from decoder: Decoder) throws {
         if let container = try? decoder.container(keyedBy: CodingKeys.self) {
             let code = (try? container.decodeIfPresent(String.self, forKey: .code)) ?? nil
             let message = (try? container.decodeIfPresent(String.self, forKey: .message)) ?? nil
             let copy = RudderCopy(json: (try? container.decodeIfPresent(RudderJSON.self, forKey: .copy)) ?? nil)
-            self.init(code: code ?? "failed", message: message ?? code ?? "request failed", copy: copy)
+            self.init(code: code ?? "failed", message: message ?? code ?? "request failed", copy: copy,
+                      winnerAgent: try? container.decode(String.self, forKey: .winnerAgent))
         } else {
             let text = try? decoder.singleValueContainer().decode(String.self)
             self.init(code: "failed", message: text ?? "request failed")
@@ -48,11 +54,46 @@ public struct RudderErrorBody: Codable, Sendable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(code, forKey: .code)
         try container.encode(message, forKey: .message)
+        try container.encodeIfPresent(winnerAgent, forKey: .winnerAgent)
         try container.encodeIfPresent(copy?.json, forKey: .copy)
+    }
+
+    init(foundationValue raw: Any) {
+        if let dict = raw as? NSDictionary {
+            let code = dict["code"] as? String
+            let message = dict["message"] as? String
+            let copy: RudderCopy? = if let rawCopy = dict["copy"], !(rawCopy is NSNull),
+                                       let json = try? RudderJSON.fromFoundation(rawCopy) {
+                RudderCopy(json: json)
+            } else {
+                nil
+            }
+            self.init(code: code ?? "failed", message: message ?? code ?? "request failed", copy: copy,
+                      winnerAgent: dict["winnerAgent"] as? String)
+        } else {
+            let text = raw as? String
+            self.init(code: "failed", message: text ?? "request failed")
+        }
     }
 }
 
 public struct RudderFrame: Codable, Sendable, Equatable {
+    /// Serialized byte cost at the receive boundary. It is local to this package and has no wire meaning.
+    package var receivedByteCount: Int?
+    /// Raw trailing payload bytes from a `\0RB1` binary frame; never serialized inside JSON.
+    public var binaryPayload: Data? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case v, id, type, method, params, result, error, name, payload, eventId, prev, tip
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.v == rhs.v && lhs.id == rhs.id && lhs.type == rhs.type && lhs.method == rhs.method &&
+            lhs.params == rhs.params && lhs.result == rhs.result && lhs.error == rhs.error &&
+            lhs.name == rhs.name && lhs.payload == rhs.payload && lhs.eventId == rhs.eventId &&
+            lhs.prev == rhs.prev && lhs.tip == rhs.tip && lhs.binaryPayload == rhs.binaryPayload
+    }
+
     public var v: Int
     public var id: String
     public var type: RudderFrameType
@@ -82,10 +123,12 @@ public struct RudderFrame: Codable, Sendable, Equatable {
         payload: RudderJSON? = nil,
         eventId: Int? = nil,
         prev: Int? = nil,
-        tip: Int? = nil
+        tip: Int? = nil,
+        binaryPayload: Data? = nil
     ) {
         self.prev = prev
         self.tip = tip
+        self.binaryPayload = binaryPayload
         self.v = v
         self.id = id
         self.type = type
@@ -98,12 +141,152 @@ public struct RudderFrame: Codable, Sendable, Equatable {
         self.eventId = eventId
     }
 
+    private static let maxIntNumber = NSNumber(value: Int.max)
+    private static let minIntNumber = NSNumber(value: Int.min)
+
     public static func invoke(id: String, method: String, params: [String: RudderJSON] = [:]) -> RudderFrame {
         RudderFrame(id: id, type: .invoke, method: method, params: params)
     }
 }
 
-public enum RudderJSON: Codable, Sendable, Equatable {
+public extension RudderFrame {
+    /// Decodes a wire frame via `JSONSerialization` to avoid per-scalar `DecodingError` throws.
+    static func decodeData(_ data: Data) throws -> RudderFrame {
+        let raw = try JSONSerialization.jsonObject(with: data, options: [])
+        guard let object = raw as? NSDictionary else {
+            throw DecodingError.typeMismatch([String: Any].self, .init(codingPath: [], debugDescription: "frame must be a JSON object"))
+        }
+        guard let v = strictInt(object["v"]) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing or invalid frame version"))
+        }
+        guard let id = object["id"] as? String else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing or invalid frame id"))
+        }
+        guard let typeRaw = object["type"] as? String else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing or invalid frame type"))
+        }
+        let type = RudderFrameType(rawValue: typeRaw) ?? .unknown
+
+        let method = try optionalString(object["method"], key: "method")
+        let params: [String: RudderJSON]? = if let rawParams = object["params"], !(rawParams is NSNull) {
+            if let dict = rawParams as? NSDictionary {
+                try RudderJSON.fromFoundationObject(dict)
+            } else {
+                throw DecodingError.typeMismatch([String: RudderJSON].self, .init(codingPath: [], debugDescription: "invalid params"))
+            }
+        } else {
+            nil
+        }
+        let result: RudderJSON? = if let rawResult = object["result"], !(rawResult is NSNull) {
+            try RudderJSON.fromFoundation(rawResult)
+        } else {
+            nil
+        }
+        let error: RudderErrorBody? = if let rawError = object["error"], !(rawError is NSNull) {
+            RudderErrorBody(foundationValue: rawError)
+        } else {
+            nil
+        }
+        let name = try optionalString(object["name"], key: "name")
+        let payload: RudderJSON? = if let rawPayload = object["payload"], !(rawPayload is NSNull) {
+            try RudderJSON.fromFoundation(rawPayload)
+        } else {
+            nil
+        }
+        let eventId = try optionalInt(object["eventId"], key: "eventId")
+        let prev = try optionalInt(object["prev"], key: "prev")
+        let tip = try optionalInt(object["tip"], key: "tip")
+
+        return RudderFrame(
+            v: v, id: id, type: type, method: method, params: params, result: result,
+            error: error, name: name, payload: payload, eventId: eventId, prev: prev, tip: tip
+        )
+    }
+
+    private static func optionalString(_ raw: Any?, key: String) throws -> String? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        guard let string = raw as? String else {
+            throw DecodingError.typeMismatch(String.self, .init(codingPath: [], debugDescription: "invalid \(key)"))
+        }
+        return string
+    }
+
+    private static func optionalInt(_ raw: Any?, key: String) throws -> Int? {
+        guard let raw, !(raw is NSNull) else { return nil }
+        guard let value = strictInt(raw) else {
+            throw DecodingError.typeMismatch(Int.self, .init(codingPath: [], debugDescription: "invalid \(key)"))
+        }
+        return value
+    }
+
+    private static func strictInt(_ raw: Any?) -> Int? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        if CFNumberIsFloatType(number) {
+            let value = number.doubleValue
+            guard value.isFinite else { return nil }
+            return Int(exactly: value)
+        }
+        if number.compare(maxIntNumber) == .orderedDescending
+            || number.compare(minIntNumber) == .orderedAscending {
+            return nil
+        }
+        return number.intValue
+    }
+}
+
+public enum RudderBinaryFrameError: Error, Sendable, Equatable {
+    case invalidHeaderLength(Int)
+    case invalidMagic
+}
+
+/// Binary attachment framing (`\0RB1` + 4B BE header length + UTF-8 JSON frame + raw payload bytes).
+public enum RudderBinaryFrame {
+    public static let magic: [UInt8] = [0x00, 0x52, 0x42, 0x31]
+    public static let maxHeaderBytes = 64 * 1024
+
+    public static func isBinary(_ data: Data) -> Bool {
+        data.count >= 4 && data.prefix(4).elementsEqual(magic)
+    }
+
+    public static func headerSlice(_ data: Data) -> Data? {
+        guard data.count >= 8, isBinary(data) else { return nil }
+        let s = data.startIndex
+        let headerLen = Int(
+            (UInt32(data[s + 4]) << 24) |
+            (UInt32(data[s + 5]) << 16) |
+            (UInt32(data[s + 6]) << 8) |
+            UInt32(data[s + 7])
+        )
+        guard headerLen > 0, headerLen <= maxHeaderBytes, 8 + headerLen <= data.count else { return nil }
+        return Data(data[(s + 8)..<(s + 8 + headerLen)])
+    }
+
+    public static func encode(headerJSON: Data, payload: Data) throws -> Data {
+        guard !headerJSON.isEmpty, headerJSON.count <= maxHeaderBytes else {
+            throw RudderBinaryFrameError.invalidHeaderLength(headerJSON.count)
+        }
+        var out = Data(capacity: 8 + headerJSON.count + payload.count)
+        out.append(contentsOf: magic)
+        var lenBE = UInt32(headerJSON.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
+        out.append(headerJSON)
+        out.append(payload)
+        return out
+    }
+
+    public static func decode(_ data: Data) throws -> RudderFrame {
+        guard isBinary(data) else { throw RudderBinaryFrameError.invalidMagic }
+        guard let headerData = headerSlice(data) else {
+            throw RudderBinaryFrameError.invalidHeaderLength(data.count)
+        }
+        var frame = try RudderFrame.decodeData(headerData)
+        let payloadStart = data.startIndex + 8 + headerData.count
+        frame.binaryPayload = payloadStart >= data.endIndex ? Data() : Data(data[payloadStart...])
+        return frame
+    }
+}
+
+public enum RudderJSON: Codable, Sendable, Equatable, Hashable {
     case string(String)
     case number(Double)
     case bool(Bool)
@@ -136,6 +319,37 @@ public enum RudderJSON: Codable, Sendable, Equatable {
         }
     }
 
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .string(let value):
+            hasher.combine(0 as UInt8)
+            hasher.combine(value)
+        case .number(let value):
+            hasher.combine(1 as UInt8)
+            hasher.combine(value)
+        case .bool(let value):
+            hasher.combine(2 as UInt8)
+            hasher.combine(value)
+        case .object(let value):
+            hasher.combine(3 as UInt8)
+            hasher.combine(value.count)
+            // Order-independent dictionary hashing so semantically equal JSON objects match.
+            var combined = 0
+            for (key, element) in value {
+                var entry = Hasher()
+                entry.combine(key)
+                entry.combine(element)
+                combined ^= entry.finalize()
+            }
+            hasher.combine(combined)
+        case .array(let value):
+            hasher.combine(4 as UInt8)
+            hasher.combine(value)
+        case .null:
+            hasher.combine(5 as UInt8)
+        }
+    }
+
     public var string: String? {
         if case .string(let value) = self { return value }
         return nil
@@ -156,6 +370,11 @@ public enum RudderJSON: Codable, Sendable, Equatable {
         return nil
     }
 
+    public var object: [String: RudderJSON]? {
+        if case .object(let value) = self { return value }
+        return nil
+    }
+
     public var number: Double? {
         if case .number(let value) = self { return value }
         return nil
@@ -165,6 +384,59 @@ public enum RudderJSON: Codable, Sendable, Equatable {
     public var int: Int? {
         guard case .number(let value) = self else { return nil }
         return Int(exactly: value.rounded(.towardZero))
+    }
+
+    /// Exact integer value, or nil when not a finite whole number fitting in `Int`.
+    public var exactInt: Int? {
+        guard case .number(let value) = self, value.isFinite else { return nil }
+        return Int(exactly: value)
+    }
+}
+
+public extension RudderJSON {
+    static func decodeData(_ data: Data) throws -> RudderJSON {
+        let raw = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        return try fromFoundation(raw)
+    }
+
+    internal static func fromFoundation(_ raw: Any) throws -> RudderJSON {
+        if raw is NSNull { return .null }
+        if let string = raw as? String { return .string(string) }
+        if let number = raw as? NSNumber {
+            // Discriminate CFBoolean before reading doubleValue so true/false never become 1/0 numbers.
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return .bool(number.boolValue)
+            }
+            let value = number.doubleValue
+            guard value.isFinite else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "non-finite JSON number"))
+            }
+            return .number(value)
+        }
+        if let dict = raw as? NSDictionary {
+            return .object(try fromFoundationObject(dict))
+        }
+        if let array = raw as? NSArray {
+            var out: [RudderJSON] = []
+            out.reserveCapacity(array.count)
+            for element in array {
+                out.append(try fromFoundation(element))
+            }
+            return .array(out)
+        }
+        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "unsupported JSON value"))
+    }
+
+    internal static func fromFoundationObject(_ dict: NSDictionary) throws -> [String: RudderJSON] {
+        var out: [String: RudderJSON] = [:]
+        out.reserveCapacity(dict.count)
+        for (key, value) in dict {
+            guard let stringKey = key as? String else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "non-string JSON object key"))
+            }
+            out[stringKey] = try fromFoundation(value)
+        }
+        return out
     }
 }
 
@@ -232,6 +504,9 @@ public struct RudderPermission: Equatable, Hashable, Sendable {
     public var toolId: String?
     // withdrawn (the agent retracted it) | interrupted (the turn was stopped or ended); with status cancelled.
     public var cancelReason: String?
+    /// rudderd's risk tier ("normal" | "modifies" | "irreversible"). A string so a newer tier still decodes; nil from an
+    /// older daemon.
+    public var risk: String?
 
     public init(
         id: String,
@@ -244,7 +519,8 @@ public struct RudderPermission: Equatable, Hashable, Sendable {
         diffs: [RudderToolDiff] = [],
         decision: String? = nil,
         toolId: String? = nil,
-        cancelReason: String? = nil
+        cancelReason: String? = nil,
+        risk: String? = nil
     ) {
         self.id = id
         self.tool = tool
@@ -257,6 +533,7 @@ public struct RudderPermission: Equatable, Hashable, Sendable {
         self.decision = decision
         self.toolId = toolId
         self.cancelReason = cancelReason
+        self.risk = risk
     }
 
     public init?(json: RudderJSON) {
@@ -277,7 +554,8 @@ public struct RudderPermission: Equatable, Hashable, Sendable {
             diffs: json["diffs"]?.array?.compactMap(RudderToolDiff.init(json:)) ?? [],
             decision: json["decision"]?.string,
             toolId: json["toolId"]?.string,
-            cancelReason: json["cancelReason"]?.string
+            cancelReason: json["cancelReason"]?.string,
+            risk: json["risk"]?.string
         )
     }
 
@@ -289,11 +567,27 @@ public struct RudderPermission: Equatable, Hashable, Sendable {
 public struct RudderQuestionChoice: Equatable, Hashable, Sendable, Identifiable {
     public var label: String
     public var description: String?
-    public var id: String { label }
+    public var wireID: String?
+    public var id: String { wireID ?? label }
 
-    public init(label: String, description: String? = nil) {
+    public init(label: String, description: String? = nil, wireID: String? = nil) {
         self.label = label
         self.description = description
+        self.wireID = wireID
+    }
+
+    init?(json: RudderJSON, requireID: Bool = false) {
+        guard let label = json["label"]?.string else { return nil }
+        let wireID = json["id"]?.string
+        if requireID, wireID?.isEmpty != false { return nil }
+        self.init(label: label, description: json["description"]?.string, wireID: wireID)
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = ["label": .string(label)]
+        if let wireID { fields["id"] = .string(wireID) }
+        if let description { fields["description"] = .string(description) }
+        return .object(fields)
     }
 }
 
@@ -304,34 +598,605 @@ public struct RudderQuestionItem: Equatable, Hashable, Sendable, Identifiable {
     public var multiSelect: Bool
     /// false: only the option labels are accepted. Missing on the wire (older daemons) reads as true.
     public var allowsOther: Bool
-    public var id: String { question }
+    public var wireID: String?
+    public var id: String { wireID ?? question }
 
     public init(
         question: String,
         header: String? = nil,
         options: [RudderQuestionChoice],
         multiSelect: Bool = false,
-        allowsOther: Bool = true
+        allowsOther: Bool = true,
+        wireID: String? = nil
     ) {
         self.question = question
         self.header = header
         self.options = options
         self.multiSelect = multiSelect
         self.allowsOther = allowsOther
+        self.wireID = wireID
     }
 
     public init?(json: RudderJSON) {
         guard let question = json["question"]?.string else { return nil }
-        let options = json["options"]?.array?.compactMap { option in
-            option["label"]?.string.map { RudderQuestionChoice(label: $0, description: option["description"]?.string) }
-        } ?? []
+        let options = json["options"]?.array?.compactMap { RudderQuestionChoice(json: $0) } ?? []
         self.init(
             question: question,
             header: json["header"]?.string,
             options: options,
             multiSelect: json["multiSelect"]?.bool ?? false,
-            allowsOther: json["allowsOther"]?.bool ?? true
+            allowsOther: json["allowsOther"]?.bool ?? true,
+            wireID: json["id"]?.string
         )
+    }
+}
+
+public struct RudderQuestionInteraction: Equatable, Hashable, Sendable {
+    public enum Mode: String, Sendable { case blocking, reply }
+    public var mode: Mode
+    public var items: [RudderQuestionItem]
+
+    public init(mode: Mode, items: [RudderQuestionItem]) {
+        self.mode = mode
+        self.items = items
+    }
+
+    public init?(json: RudderJSON) {
+        guard let value = json["mode"]?.string, let mode = Mode(rawValue: value),
+              let raw = json["items"]?.array, !raw.isEmpty else { return nil }
+        let items = raw.compactMap(RudderQuestionItem.init(json:))
+        guard items.count == raw.count, Set(items.map(\.id)).count == items.count,
+              items.allSatisfy({ item in
+                  item.wireID?.isEmpty == false && Set(item.options.map(\.id)).count == item.options.count &&
+                      item.options.allSatisfy { $0.wireID?.isEmpty == false }
+              }) else { return nil }
+        self.mode = mode
+        self.items = items
+    }
+}
+
+public struct RudderQuestionAnswerItem: Equatable, Hashable, Sendable, Identifiable {
+    public enum Input: String, Sendable, Equatable, Hashable {
+        case choice
+        case text
+        case number
+        case integer
+    }
+
+    public var id: String
+    public var header: String?
+    public var question: String
+    public var options: [RudderQuestionChoice]
+    public var multiSelect: Bool
+    public var allowsOther: Bool
+    public var input: Input
+    public var canOmit: Bool
+    public var hasDefault: Bool
+    public var minSelections: Int?
+    public var maxSelections: Int?
+    public var allowsCombinedAnswer: Bool
+    public var otherFieldId: String?
+
+    public init(
+        id: String,
+        header: String? = nil,
+        question: String,
+        options: [RudderQuestionChoice] = [],
+        multiSelect: Bool = false,
+        allowsOther: Bool = false,
+        input: Input = .choice,
+        canOmit: Bool = false,
+        hasDefault: Bool = false,
+        minSelections: Int? = nil,
+        maxSelections: Int? = nil,
+        allowsCombinedAnswer: Bool = false,
+        otherFieldId: String? = nil
+    ) {
+        self.id = id
+        self.header = header
+        self.question = question
+        self.options = options
+        self.multiSelect = multiSelect
+        self.allowsOther = allowsOther
+        self.input = input
+        self.canOmit = canOmit
+        self.hasDefault = hasDefault
+        self.minSelections = minSelections
+        self.maxSelections = maxSelections
+        self.allowsCombinedAnswer = allowsCombinedAnswer
+        self.otherFieldId = otherFieldId
+    }
+
+    public init?(json: RudderJSON) {
+        guard let id = json["id"]?.string, !id.isEmpty,
+              let question = json["question"]?.string,
+              let inputRaw = json["input"]?.string,
+              let input = Input(rawValue: inputRaw) else { return nil }
+        let options: [RudderQuestionChoice]
+        if let rawOptions = json["options"], rawOptions != .null {
+            guard let array = rawOptions.array else { return nil }
+            let parsed = array.compactMap { RudderQuestionChoice(json: $0, requireID: true) }
+            guard parsed.count == array.count, Set(parsed.map(\.id)).count == parsed.count else { return nil }
+            options = parsed
+        } else {
+            options = []
+        }
+        guard let minSelections = Self.optionalCount(json["minSelections"]),
+              let maxSelections = Self.optionalCount(json["maxSelections"]) else { return nil }
+        if let minSelections, let maxSelections, minSelections > maxSelections { return nil }
+        self.init(
+            id: id,
+            header: json["header"]?.string,
+            question: question,
+            options: options,
+            multiSelect: json["multiSelect"]?.bool ?? false,
+            allowsOther: json["allowsOther"]?.bool ?? false,
+            input: input,
+            canOmit: json["canOmit"]?.bool ?? false,
+            hasDefault: json["hasDefault"]?.bool ?? false,
+            minSelections: minSelections,
+            maxSelections: maxSelections,
+            allowsCombinedAnswer: json["allowsCombinedAnswer"]?.bool ?? false,
+            otherFieldId: json["otherFieldId"]?.string
+        )
+    }
+
+    private static func optionalCount(_ raw: RudderJSON?) -> Int?? {
+        guard let raw, raw != .null else { return .some(nil) }
+        guard let value = raw.exactInt, value >= 0 else { return nil }
+        return .some(value)
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = [
+            "id": .string(id),
+            "question": .string(question),
+            "options": .array(options.map(\.json)),
+            "multiSelect": .bool(multiSelect),
+            "allowsOther": .bool(allowsOther),
+            "input": .string(input.rawValue),
+            "canOmit": .bool(canOmit),
+            "hasDefault": .bool(hasDefault),
+        ]
+        if let header { fields["header"] = .string(header) }
+        if let minSelections { fields["minSelections"] = .number(Double(minSelections)) }
+        if let maxSelections { fields["maxSelections"] = .number(Double(maxSelections)) }
+        if allowsCombinedAnswer { fields["allowsCombinedAnswer"] = .bool(true) }
+        if let otherFieldId { fields["otherFieldId"] = .string(otherFieldId) }
+        return .object(fields)
+    }
+}
+
+public struct RudderQuestionAnswerSpec: Equatable, Hashable, Sendable {
+    public enum Kind: String, Sendable, Equatable, Hashable {
+        case questions
+        case form
+    }
+
+    public var version: Int
+    public var kind: Kind
+    public var intro: String?
+    public var items: [RudderQuestionAnswerItem]
+
+    public init(version: Int = 1, kind: Kind, intro: String? = nil, items: [RudderQuestionAnswerItem]) {
+        self.version = version
+        self.kind = kind
+        self.intro = intro
+        self.items = items
+    }
+
+    public func otherField(for item: RudderQuestionAnswerItem) -> RudderQuestionAnswerItem? {
+        guard kind == .form, item.input == .choice, let id = item.otherFieldId,
+              items.count(where: { $0.input == .choice && $0.otherFieldId == id }) == 1 else { return nil }
+        return items.first { $0.id == id && $0.input == .text && $0.canOmit && !$0.hasDefault }
+    }
+
+    public var displayItems: [RudderQuestionAnswerItem] {
+        let companions = Set(items.compactMap { otherField(for: $0)?.id })
+        return items.filter { !companions.contains($0.id) }.map { item in
+            var display = item
+            display.otherFieldId = otherField(for: item)?.id
+            if display.otherFieldId != nil { display.allowsOther = true }
+            return display
+        }
+    }
+
+    public init?(json: RudderJSON) {
+        guard let version = json["version"]?.exactInt, version == 1,
+              let kindRaw = json["kind"]?.string, let kind = Kind(rawValue: kindRaw),
+              let rawItems = json["items"]?.array, !rawItems.isEmpty else { return nil }
+        let items = rawItems.compactMap(RudderQuestionAnswerItem.init(json:))
+        guard items.count == rawItems.count, Set(items.map(\.id)).count == items.count else { return nil }
+        self.init(version: version, kind: kind, intro: json["intro"]?.string, items: items)
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = [
+            "version": .number(Double(version)),
+            "kind": .string(kind.rawValue),
+            "items": .array(items.map(\.json)),
+        ]
+        if let intro { fields["intro"] = .string(intro) }
+        return .object(fields)
+    }
+}
+
+public struct RudderQuestionSpecSelection: Equatable, Hashable, Sendable {
+    public enum Action: String, Sendable, Equatable, Hashable {
+        case omit
+        case `default`
+    }
+
+    public var optionIds: [String]?
+    public var text: String?
+    public var action: Action?
+
+    public init(optionIds: [String]? = nil, text: String? = nil, action: Action? = nil) {
+        self.optionIds = optionIds
+        self.text = text
+        self.action = action
+    }
+
+    public init?(json: RudderJSON) {
+        guard case .object(let object) = json else { return nil }
+        let optionIds: [String]?
+        if let rawIDs = object["optionIds"], rawIDs != .null {
+            guard let array = rawIDs.array else { return nil }
+            let strings = array.compactMap(\.string)
+            guard strings.count == array.count else { return nil }
+            optionIds = strings
+        } else {
+            optionIds = nil
+        }
+        let text: String?
+        if let rawText = object["text"], rawText != .null {
+            guard let string = rawText.string else { return nil }
+            text = string
+        } else {
+            text = nil
+        }
+        let action: Action?
+        if let rawAction = object["action"], rawAction != .null {
+            guard let string = rawAction.string, let parsed = Action(rawValue: string) else { return nil }
+            action = parsed
+        } else {
+            action = nil
+        }
+        guard optionIds != nil || text != nil || action != nil else { return nil }
+        self.init(optionIds: optionIds, text: text, action: action)
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = [:]
+        if let optionIds { fields["optionIds"] = .array(optionIds.map(RudderJSON.string)) }
+        if let text { fields["text"] = .string(text) }
+        if let action { fields["action"] = .string(action.rawValue) }
+        return .object(fields)
+    }
+}
+
+// MARK: - Unified Reply Card (v210 / Stage 2)
+
+public enum RudderReplyCardOrigin: String, Codable, Hashable, Sendable {
+    case `protocol`
+    case inferred
+}
+
+public enum RudderReplyCardKind: String, Codable, Hashable, Sendable {
+    case question
+    case choice
+    case confirm
+}
+
+public enum RudderReplyCardStatus: String, Codable, Hashable, Sendable {
+    case pending
+    case answered
+    case expired
+}
+
+public struct RudderReplyCardOption: Equatable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var label: String
+    public var detail: String?
+    public var marker: String?
+    public var recommended: Bool
+    public var sendText: String?
+
+    public init(
+        id: String,
+        label: String,
+        detail: String? = nil,
+        marker: String? = nil,
+        recommended: Bool = false,
+        sendText: String? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.detail = detail
+        self.marker = marker
+        self.recommended = recommended
+        self.sendText = sendText
+    }
+
+    public init?(json: RudderJSON) {
+        guard let id = json["id"]?.string, !id.isEmpty,
+              let label = json["label"]?.string, !label.isEmpty else { return nil }
+        self.init(
+            id: id,
+            label: label,
+            detail: json["detail"]?.string,
+            marker: json["marker"]?.string,
+            recommended: json["recommended"]?.bool == true,
+            sendText: json["sendText"]?.string
+        )
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = ["id": .string(id), "label": .string(label)]
+        if let detail { fields["detail"] = .string(detail) }
+        if let marker { fields["marker"] = .string(marker) }
+        if recommended { fields["recommended"] = .bool(true) }
+        if let sendText { fields["sendText"] = .string(sendText) }
+        return .object(fields)
+    }
+}
+
+public struct RudderReplyCardItem: Equatable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var question: String?
+    public var header: String?
+    public var multiSelect: Bool
+    public var allowsOther: Bool
+    public var options: [RudderReplyCardOption]
+
+    public init(
+        id: String,
+        question: String? = nil,
+        header: String? = nil,
+        multiSelect: Bool = false,
+        allowsOther: Bool = false,
+        options: [RudderReplyCardOption]
+    ) {
+        self.id = id
+        self.question = question
+        self.header = header
+        self.multiSelect = multiSelect
+        self.allowsOther = allowsOther
+        self.options = options
+    }
+
+    public init?(json: RudderJSON) {
+        guard let id = json["id"]?.string, !id.isEmpty,
+              let rawOptions = json["options"]?.array else { return nil }
+        let options = rawOptions.compactMap(RudderReplyCardOption.init(json:))
+        guard options.count == rawOptions.count else { return nil }
+        self.init(
+            id: id,
+            question: json["question"]?.string,
+            header: json["header"]?.string,
+            multiSelect: json["multiSelect"]?.bool == true,
+            allowsOther: json["allowsOther"]?.bool == true,
+            options: options
+        )
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = [
+            "id": .string(id),
+            "options": .array(options.map(\.json)),
+        ]
+        if let question { fields["question"] = .string(question) }
+        if let header { fields["header"] = .string(header) }
+        if multiSelect { fields["multiSelect"] = .bool(true) }
+        if allowsOther { fields["allowsOther"] = .bool(true) }
+        return .object(fields)
+    }
+}
+
+public struct RudderReplyCardActor: Equatable, Hashable, Sendable {
+    public var deviceId: String
+    public var kind: String
+    public var via: String?
+
+    public init(deviceId: String, kind: String, via: String? = nil) {
+        self.deviceId = deviceId
+        self.kind = kind
+        self.via = via
+    }
+
+    public init?(json: RudderJSON) {
+        guard let deviceId = json["deviceId"]?.string, !deviceId.isEmpty,
+              let kind = json["kind"]?.string, !kind.isEmpty else { return nil }
+        self.init(deviceId: deviceId, kind: kind, via: json["via"]?.string.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = ["deviceId": .string(deviceId), "kind": .string(kind)]
+        if let via { fields["via"] = .string(via) }
+        return .object(fields)
+    }
+}
+
+public enum RudderReplyCardAnswer: Hashable, Sendable, Codable {
+    case option(cardID: String, itemID: String, optionID: String)
+    case text(cardID: String, itemID: String, text: String)
+
+    public var cardID: String {
+        switch self {
+        case .option(let cardID, _, _), .text(let cardID, _, _): cardID
+        }
+    }
+
+    public var itemID: String {
+        switch self {
+        case .option(_, let itemID, _), .text(_, let itemID, _): itemID
+        }
+    }
+
+    public var json: RudderJSON {
+        switch self {
+        case .option(let cardID, let itemID, let optionID):
+            .object(["cardId": .string(cardID), "itemId": .string(itemID), "optionId": .string(optionID)])
+        case .text(let cardID, let itemID, let text):
+            .object(["cardId": .string(cardID), "itemId": .string(itemID), "text": .string(text)])
+        }
+    }
+}
+
+public struct RudderReplyCard: Equatable, Hashable, Sendable, Identifiable {
+    public var version: Int
+    public var id: String
+    public var origin: RudderReplyCardOrigin
+    public var kind: RudderReplyCardKind
+    public var status: RudderReplyCardStatus
+    public var deliveryPending: Bool
+    public var items: [RudderReplyCardItem]
+    public var selectedOptionIds: [String: [String]]
+    public var answerTexts: [String: String]
+    public var answeredBy: RudderReplyCardActor?
+
+    public init(
+        version: Int = 1,
+        id: String,
+        origin: RudderReplyCardOrigin,
+        kind: RudderReplyCardKind,
+        status: RudderReplyCardStatus,
+        deliveryPending: Bool = false,
+        items: [RudderReplyCardItem],
+        selectedOptionIds: [String: [String]] = [:],
+        answerTexts: [String: String] = [:],
+        answeredBy: RudderReplyCardActor? = nil
+    ) {
+        self.version = version
+        self.id = id
+        self.origin = origin
+        self.kind = kind
+        self.status = status
+        self.deliveryPending = deliveryPending
+        self.items = items
+        self.selectedOptionIds = selectedOptionIds
+        self.answerTexts = answerTexts
+        self.answeredBy = answeredBy
+    }
+
+    public init?(json: RudderJSON) {
+        guard let version = json["version"]?.exactInt, version == 1,
+              let id = json["id"]?.string, !id.isEmpty,
+              let originRaw = json["origin"]?.string, let origin = RudderReplyCardOrigin(rawValue: originRaw),
+              let kindRaw = json["kind"]?.string, let kind = RudderReplyCardKind(rawValue: kindRaw),
+              let statusRaw = json["status"]?.string, let status = RudderReplyCardStatus(rawValue: statusRaw),
+              let rawItems = json["items"]?.array, !rawItems.isEmpty else { return nil }
+        let items = rawItems.compactMap(RudderReplyCardItem.init(json:))
+        guard items.count == rawItems.count else { return nil }
+        let selected: [String: [String]]
+        if case .object(let raw) = json["selectedOptionIds"] {
+            var map: [String: [String]] = [:]
+            for (k, v) in raw {
+                guard let arr = v.array, arr.allSatisfy({ $0.string != nil }) else { return nil }
+                map[k] = arr.compactMap(\.string)
+            }
+            selected = map
+        } else {
+            selected = [:]
+        }
+        let texts: [String: String]
+        if case .object(let raw) = json["answerTexts"] {
+            var map: [String: String] = [:]
+            for (k, v) in raw {
+                guard let str = v.string else { return nil }
+                map[k] = str
+            }
+            texts = map
+        } else {
+            texts = [:]
+        }
+        self.init(
+            version: version,
+            id: id,
+            origin: origin,
+            kind: kind,
+            status: status,
+            deliveryPending: json["deliveryPending"]?.bool == true,
+            items: items,
+            selectedOptionIds: selected,
+            answerTexts: texts,
+            answeredBy: json["answeredBy"].flatMap(RudderReplyCardActor.init(json:))
+        )
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = [
+            "version": .number(Double(version)),
+            "id": .string(id),
+            "origin": .string(origin.rawValue),
+            "kind": .string(kind.rawValue),
+            "status": .string(status.rawValue),
+            "items": .array(items.map(\.json)),
+        ]
+        if deliveryPending { fields["deliveryPending"] = .bool(true) }
+        if !selectedOptionIds.isEmpty {
+            fields["selectedOptionIds"] = .object(selectedOptionIds.mapValues { .array($0.map(RudderJSON.string)) })
+        }
+        if !answerTexts.isEmpty {
+            fields["answerTexts"] = .object(answerTexts.mapValues(RudderJSON.string))
+        }
+        if let answeredBy { fields["answeredBy"] = answeredBy.json }
+        return .object(fields)
+    }
+
+    /// Projects a protocol question `RudderReplyCard` into `RudderQuestion` for multi-item `question.respond` rendering.
+    public func asRudderQuestion() -> RudderQuestion? {
+        guard origin == .protocol, kind == .question, !items.isEmpty else { return nil }
+        let qItems = items.map { item in
+            RudderQuestionItem(
+                question: item.question ?? "",
+                header: item.header,
+                options: item.options.map { RudderQuestionChoice(label: $0.label, description: $0.detail, wireID: $0.id) },
+                multiSelect: item.multiSelect,
+                allowsOther: item.allowsOther,
+                wireID: item.id
+            )
+        }
+        let interaction = RudderQuestionInteraction(mode: .reply, items: qItems)
+        var qAnswers: [String: [String]] = [:]
+        var answerSummaryParts: [String] = []
+        for item in qItems {
+            var chosen: [String] = []
+            if let optionIDs = selectedOptionIds[item.id] {
+                chosen.append(contentsOf: optionIDs.compactMap { oid in
+                    item.options.first(where: { $0.id == oid })?.label
+                })
+            }
+            if let text = answerTexts[item.id], !text.isEmpty {
+                chosen.append(text)
+            }
+            if !chosen.isEmpty {
+                qAnswers[item.question] = chosen
+                answerSummaryParts.append(chosen.joined(separator: ", "))
+            }
+        }
+        let firstItem = qItems[0]
+        return RudderQuestion(
+            id: id,
+            prompt: firstItem.question,
+            options: firstItem.options.map(\.label),
+            status: status.rawValue,
+            answer: answerSummaryParts.isEmpty ? nil : answerSummaryParts.joined(separator: " · "),
+            questions: qItems,
+            answers: qAnswers,
+            interaction: interaction,
+            deliveryPending: deliveryPending,
+            selectedOptionIds: selectedOptionIds
+        )
+    }
+}
+
+// Most transcript rows have no question. Keep optional protocol metadata out of their inline footprint.
+private indirect enum QuestionStorage<Value: Hashable & Sendable>: Hashable, Sendable {
+    case stored(Value)
+
+    var value: Value {
+        switch self { case .stored(let value): value }
     }
 }
 
@@ -348,6 +1213,35 @@ public struct RudderQuestion: Equatable, Hashable, Sendable {
     public var answers: [String: [String]]
     // withdrawn | interrupted; with status cancelled.
     public var cancelReason: String?
+    private struct Metadata: Hashable, Sendable {
+        var interaction: RudderQuestionInteraction?
+        var deliveryPending = false
+        var selectedOptionIds: [String: [String]] = [:]
+        var answerSpec: RudderQuestionAnswerSpec?
+        var specSelections: [String: RudderQuestionSpecSelection] = [:]
+    }
+
+    private var metadata: QuestionStorage<Metadata>?
+
+    public var interaction: RudderQuestionInteraction? { metadata?.value.interaction }
+    public var deliveryPending: Bool { metadata?.value.deliveryPending ?? false }
+    public var selectedOptionIds: [String: [String]] {
+        get { metadata?.value.selectedOptionIds ?? [:] }
+        set {
+            var value = metadata?.value ?? Metadata()
+            value.selectedOptionIds = newValue
+            metadata = value == Metadata() ? nil : .stored(value)
+        }
+    }
+    public var answerSpec: RudderQuestionAnswerSpec? { metadata?.value.answerSpec }
+    public var specSelections: [String: RudderQuestionSpecSelection] {
+        get { metadata?.value.specSelections ?? [:] }
+        set {
+            var value = metadata?.value ?? Metadata()
+            value.specSelections = newValue
+            metadata = value == Metadata() ? nil : .stored(value)
+        }
+    }
 
     public init(
         id: String,
@@ -357,18 +1251,31 @@ public struct RudderQuestion: Equatable, Hashable, Sendable {
         answer: String? = nil,
         questions: [RudderQuestionItem] = [],
         answers: [String: [String]] = [:],
-        cancelReason: String? = nil
+        cancelReason: String? = nil,
+        interaction: RudderQuestionInteraction? = nil,
+        deliveryPending: Bool = false,
+        selectedOptionIds: [String: [String]] = [:],
+        answerSpec: RudderQuestionAnswerSpec? = nil,
+        specSelections: [String: RudderQuestionSpecSelection] = [:]
     ) {
         self.id = id
         self.prompt = prompt
         self.options = options
         self.status = status
         self.answer = answer
-        self.questions = questions.isEmpty
+        self.questions = interaction?.items ?? (questions.isEmpty
             ? [RudderQuestionItem(question: prompt, options: options.map { RudderQuestionChoice(label: $0) })]
-            : questions
+            : questions)
         self.answers = answers
         self.cancelReason = cancelReason
+        let value = Metadata(
+            interaction: interaction,
+            deliveryPending: deliveryPending,
+            selectedOptionIds: selectedOptionIds,
+            answerSpec: answerSpec,
+            specSelections: specSelections
+        )
+        metadata = value == Metadata() ? nil : .stored(value)
     }
 
     public init?(json: RudderJSON) {
@@ -380,6 +1287,24 @@ public struct RudderQuestion: Equatable, Hashable, Sendable {
                 else if let many = value.array?.compactMap(\.string) { answers[key] = many }
             }
         }
+        let selected: [String: [String]]
+        if case .object(let raw) = json["selectedOptionIds"] {
+            selected = raw.mapValues { $0.array?.compactMap(\.string) ?? [] }
+        } else {
+            selected = [:]
+        }
+        let specSelections: [String: RudderQuestionSpecSelection]
+        if case .object(let raw) = json["specSelections"] {
+            var decoded: [String: RudderQuestionSpecSelection] = [:]
+            for (key, value) in raw {
+                if let selection = RudderQuestionSpecSelection(json: value) {
+                    decoded[key] = selection
+                }
+            }
+            specSelections = decoded
+        } else {
+            specSelections = [:]
+        }
         self.init(
             id: id,
             prompt: prompt,
@@ -388,21 +1313,28 @@ public struct RudderQuestion: Equatable, Hashable, Sendable {
             answer: json["answer"]?.string,
             questions: json["questions"]?.array?.compactMap(RudderQuestionItem.init(json:)) ?? [],
             answers: answers,
-            cancelReason: json["cancelReason"]?.string
+            cancelReason: json["cancelReason"]?.string,
+            interaction: json["interaction"].flatMap(RudderQuestionInteraction.init(json:)),
+            deliveryPending: json["deliveryPending"]?.bool ?? false,
+            selectedOptionIds: selected,
+            answerSpec: json["answerSpec"].flatMap(RudderQuestionAnswerSpec.init(json:)),
+            specSelections: specSelections
         )
     }
 
     public var isPending: Bool { status == "pending" }
 
-    public enum Outcome: Equatable, Sendable { case pending, answered, onComputer, expired }
+    public enum Outcome: Equatable, Sendable { case pending, answered, onComputer, superseded, expired }
 
     /// answered → .answered; cancelled + withdrawn (handled on the computer) → .onComputer;
+    /// cancelled + superseded (the user sent a new message instead; the turn goes on) → .superseded;
     /// cancelled for any other reason, or expired → .expired.
     public var outcome: Outcome {
         switch status {
         case "pending": .pending
         case "answered": .answered
         case "cancelled" where cancelReason == "withdrawn": .onComputer
+        case "cancelled" where cancelReason == "superseded": .superseded
         default: .expired
         }
     }
@@ -477,16 +1409,21 @@ public struct RudderReasoning: Equatable, Hashable, Sendable {
     }
 
     public init?(json: RudderJSON) {
-        guard let startedAt = json["startedAt"]?.number else { return nil }
-        self.init(startedAt: startedAt, endedAt: json["endedAt"]?.number)
+        guard let startedAt = json["startedAt"]?.number, startedAt.isFinite else { return nil }
+        let endedAt = json["endedAt"]?.number.flatMap { $0.isFinite ? $0 : nil }
+        self.init(startedAt: startedAt, endedAt: endedAt)
     }
 
     public var isThinking: Bool { endedAt == nil }
-    public var seconds: Double? { endedAt.map { max(0, $0 - startedAt) / 1000 } }
+    public var seconds: Double? {
+        guard startedAt.isFinite, let endedAt, endedAt.isFinite else { return nil }
+        let value = max(0, endedAt - startedAt) / 1000
+        return value.isFinite ? value : nil
+    }
     /// Rounded seconds the card shows; nil below one second or for rows without timestamps (older daemons).
     public var displaySeconds: Int? {
-        guard let seconds, seconds >= 1 else { return nil }
-        return Int(seconds.rounded())
+        guard let seconds, seconds.isFinite, seconds >= 1 else { return nil }
+        return Int(exactly: seconds.rounded()) ?? Int.max
     }
 }
 
@@ -524,6 +1461,7 @@ public struct RudderUsage: Equatable, Hashable, Sendable {
     public var cacheWriteTokens: Int?
     public var reasoningTokens: Int?
     public var costUsd: Double?
+    public var contextObservedAt: Int?
     public var contextUsed: Int?
     public var contextSize: Int?
 
@@ -534,6 +1472,7 @@ public struct RudderUsage: Equatable, Hashable, Sendable {
         cacheWriteTokens: Int? = nil,
         reasoningTokens: Int? = nil,
         costUsd: Double? = nil,
+        contextObservedAt: Int? = nil,
         contextUsed: Int? = nil,
         contextSize: Int? = nil
     ) {
@@ -543,6 +1482,7 @@ public struct RudderUsage: Equatable, Hashable, Sendable {
         self.cacheWriteTokens = cacheWriteTokens
         self.reasoningTokens = reasoningTokens
         self.costUsd = costUsd
+        self.contextObservedAt = contextObservedAt
         self.contextUsed = contextUsed
         self.contextSize = contextSize
     }
@@ -556,6 +1496,7 @@ public struct RudderUsage: Equatable, Hashable, Sendable {
             cacheWriteTokens: int("cacheWriteTokens"),
             reasoningTokens: int("reasoningTokens"),
             costUsd: json?["costUsd"]?.number,
+            contextObservedAt: int("contextObservedAt"),
             contextUsed: int("contextUsed"),
             contextSize: int("contextSize")
         )
@@ -572,16 +1513,22 @@ public struct RudderAgentCapabilities: Equatable, Hashable, Sendable {
     public var question: Bool
     // tokens | context | both | none
     public var usage: String
+    public var reportsUsageCapability: Bool
+    public var excludesContext: Bool { reportsUsageCapability && ["tokens", "none"].contains(usage) }
     // static | dynamic
     public var models: String
     public var efforts: Bool
     public var permissionModes: [String]
     /// The agent's permission-mode list; from older daemons, `permissionModes` with no copy.
     public var modes: [RudderPermissionModeInfo]
-    // Grok: approves tools itself; the phone cannot ask it to stop.
+    /// The agent approves tools itself and cannot be told to ask over its protocol.
     public var autoApproval: Bool
     /// The agent says it takes images in a prompt (Copilot). Claude, Codex and Grok are in `ImageCapability` already.
     public var images: Bool
+    /// True when the agent names/groups its own modes (ACP agents other than Grok/Copilot).
+    public var modesNamedByAgent: Bool?
+    /// How handoff loads an external session's history ("whole" or "paged").
+    public var historyPaging: String?
 
     public init(json: RudderJSON?) {
         reasoning = json?["reasoning"]?.bool ?? false
@@ -589,6 +1536,7 @@ public struct RudderAgentCapabilities: Equatable, Hashable, Sendable {
         interrupt = json?["interrupt"]?.bool ?? false
         plan = json?["plan"]?.bool ?? false
         question = json?["question"]?.bool ?? false
+        reportsUsageCapability = json?["usage"]?.string != nil
         usage = json?["usage"]?.string ?? "none"
         models = json?["models"]?.string ?? "static"
         efforts = json?["efforts"]?.bool ?? false
@@ -597,6 +1545,8 @@ public struct RudderAgentCapabilities: Equatable, Hashable, Sendable {
         self.modes = modes.isEmpty ? permissionModes.map { RudderPermissionModeInfo(id: $0, label: $0) } : modes
         autoApproval = json?["autoApproval"]?.bool ?? false
         images = json?["images"]?.bool ?? false
+        modesNamedByAgent = json?["modesNamedByAgent"]?.bool
+        historyPaging = json?["historyPaging"]?.string
     }
 }
 
@@ -609,6 +1559,12 @@ public enum RudderPermissionRisk: String, Sendable {
 /// `ask`, `acceptEdits` and `plan` mean the same for every agent that has them; other ids belong to one agent.
 /// `native` is the agent's own name for the mode; `fromAgent` marks a label and description the agent sent itself.
 public struct RudderPermissionModeInfo: Equatable, Hashable, Sendable, Identifiable {
+    /// v225 2852: the modes the draft paints red (the CLI default, which may skip approvals, allow-all and every
+    /// danger mode). They keep the red tone, the shield glyph and the spoken 「有风险」 suffix. Confirmation
+    /// gating still follows `risk`.
+    public var isRisky: Bool { risk == .danger || id == "native" || id == "bypassPermissions" }
+    /// The tone rows and pop-ups paint: red for risky modes, plain for the rest.
+    public var styleRisk: RudderPermissionRisk { isRisky ? .danger : .normal }
     public var id: String
     public var label: String
     public var description: String?
@@ -617,9 +1573,12 @@ public struct RudderPermissionModeInfo: Equatable, Hashable, Sendable, Identifia
     public var restart: Bool
     public var native: String?
     public var fromAgent: Bool
+    public var localizedLabels: [String: String]
+    public var localizedDescriptions: [String: String]
 
     public init(id: String, label: String, description: String? = nil, risk: RudderPermissionRisk = .normal,
-                restart: Bool = false, native: String? = nil, fromAgent: Bool = false) {
+                restart: Bool = false, native: String? = nil, fromAgent: Bool = false,
+                localizedLabels: [String: String] = [:], localizedDescriptions: [String: String] = [:]) {
         self.id = id
         self.label = label
         self.description = description
@@ -627,6 +1586,19 @@ public struct RudderPermissionModeInfo: Equatable, Hashable, Sendable, Identifia
         self.restart = restart
         self.native = native
         self.fromAgent = fromAgent
+        self.localizedLabels = localizedLabels
+        self.localizedDescriptions = localizedDescriptions
+    }
+
+    private static func localizedMap(_ value: RudderJSON?) -> [String: String] {
+        guard let object = value?.object else { return [:] }
+        var map: [String: String] = [:]
+        for (locale, entry) in object {
+            if let text = entry.string, !text.isEmpty {
+                map[locale] = text
+            }
+        }
+        return map
     }
 
     public init?(json: RudderJSON) {
@@ -638,7 +1610,9 @@ public struct RudderPermissionModeInfo: Equatable, Hashable, Sendable, Identifia
             risk: json["risk"]?.string.flatMap(RudderPermissionRisk.init(rawValue:)) ?? .normal,
             restart: json["restart"]?.bool ?? false,
             native: json["native"]?.string,
-            fromAgent: json["fromAgent"]?.bool ?? false
+            fromAgent: json["fromAgent"]?.bool ?? false,
+            localizedLabels: Self.localizedMap(json["labels"]),
+            localizedDescriptions: Self.localizedMap(json["descriptions"])
         )
     }
 }
@@ -665,6 +1639,10 @@ public struct RudderAgent: Equatable, Hashable, Sendable, Identifiable {
     public var minimumVersion: String?
     /// v83: the command that upgrades the CLI. Only when outdated and the daemon knows how it was installed.
     public var upgradeCommand: String?
+    /// Short glyph mark sent by daemon for unknown/custom agents.
+    public var monogram: String?
+    /// Curated brand hue hint sent by daemon for unknown/custom agents.
+    public var brandColorHint: String?
 
     /// v83: installed but older than `minimumVersion`; one command fixes it.
     public var isOutdated: Bool { unavailableCode == "outdated" }
@@ -684,6 +1662,10 @@ public struct RudderAgent: Equatable, Hashable, Sendable, Identifiable {
         self.permissionLock = RudderPermissionLock(json: json["permissionLock"])
         self.minimumVersion = json["minimumVersion"]?.string
         self.upgradeCommand = json["upgradeCommand"]?.string
+        let rawMonogram = json["monogram"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.monogram = rawMonogram?.isEmpty == false ? rawMonogram : nil
+        let rawHint = json["brandColorHint"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.brandColorHint = rawHint?.isEmpty == false ? rawHint : nil
     }
 }
 
@@ -756,7 +1738,7 @@ public struct RudderCommand: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
-public struct RudderModelChoice: Equatable, Hashable, Sendable, Identifiable {
+public struct RudderModelChoice: Equatable, Hashable, Sendable, Identifiable, Codable {
     public var id: String
     public var label: String
     public var description: String?
@@ -773,7 +1755,7 @@ public struct RudderModelChoice: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
-public struct RudderModel: Equatable, Hashable, Sendable, Identifiable {
+public struct RudderModel: Equatable, Hashable, Sendable, Identifiable, Codable {
     public var id: String
     public var label: String
     public var efforts: [String]
@@ -831,6 +1813,65 @@ public struct RudderModel: Equatable, Hashable, Sendable, Identifiable {
             vendor: json["vendor"]?.string,
             family: json["family"]?.string,
             version: json["version"]?.string
+        )
+    }
+}
+
+/// What a session really runs with (session `resolved`), or what a new one in that folder would (`models.list` →
+/// `effective`). rudderd's single resolver (`session/effective-settings.ts`) fills it; older daemons omit both, and
+/// the app then falls back to the model list's `isDefault` / `defaultEffort`. `session.model` / `effort` still hold the
+/// user's choice, '' meaning follow the agent.
+public struct RudderResolvedSettings: Equatable, Hashable, Sendable, Codable {
+    /// Where a value came from, strongest first: the agent's own report, the user's choice, the agent's config, the
+    /// model list's guess. `source` is the weakest among the fields present; a name a newer daemon adds reads as `catalog`.
+    public enum Source: String, Equatable, Hashable, Sendable, Codable {
+        case agent, session, config, catalog
+
+        /// A name this build does not know (a newer daemon, or a cache file written by a newer app) reads as
+        /// `catalog`, so one value never drops a whole cache file.
+        public init(from decoder: any Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Source(rawValue: raw) ?? .catalog
+        }
+    }
+
+    public struct Model: Equatable, Hashable, Sendable, Codable {
+        public var id: String
+        public var label: String
+
+        public init(id: String, label: String) {
+            self.id = id
+            self.label = label
+        }
+    }
+
+    public var model: Model?
+    public var effort: String?
+    public var source: Source
+    /// Daemon milliseconds when the agent reported it (or the row's update time). nil on `models.list` → `effective`.
+    public var at: Double?
+
+    public init(model: Model? = nil, effort: String? = nil, source: Source, at: Double? = nil) {
+        self.model = model
+        self.effort = effort
+        self.source = source
+        self.at = at
+    }
+
+    /// nil when absent (older daemons) or when it names neither a model nor an effort.
+    public init?(json: RudderJSON?) {
+        guard let json, case .object = json else { return nil }
+        let model = json["model"].flatMap { entry -> Model? in
+            guard let id = entry["id"]?.string, !id.isEmpty else { return nil }
+            return Model(id: id, label: entry["label"]?.string ?? id)
+        }
+        let effort = json["effort"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        guard model != nil || effort != nil else { return nil }
+        self.init(
+            model: model,
+            effort: effort,
+            source: json["source"]?.string.flatMap(Source.init(rawValue:)) ?? .catalog,
+            at: json["at"]?.number
         )
     }
 }
@@ -908,6 +1949,10 @@ public struct RudderGitFile: Equatable, Hashable, Sendable, Identifiable {
     public var path: String
     public var origPath: String?
     public var status: String
+    public var index: String?
+    public var worktree: String?
+    public var staged: Bool
+    public var unstaged: Bool
     public var added: Int?
     public var removed: Int?
     public var binary: Bool
@@ -915,10 +1960,15 @@ public struct RudderGitFile: Equatable, Hashable, Sendable, Identifiable {
     public var id: String { path }
     public var untracked: Bool { status == "?" }
 
-    public init(path: String, origPath: String? = nil, status: String, added: Int? = nil, removed: Int? = nil, binary: Bool = false) {
+    public init(path: String, origPath: String? = nil, status: String, index: String? = nil, worktree: String? = nil,
+                staged: Bool = false, unstaged: Bool = false, added: Int? = nil, removed: Int? = nil, binary: Bool = false) {
         self.path = path
         self.origPath = origPath
         self.status = status
+        self.index = index
+        self.worktree = worktree
+        self.staged = staged
+        self.unstaged = unstaged
         self.added = added
         self.removed = removed
         self.binary = binary
@@ -926,10 +1976,18 @@ public struct RudderGitFile: Equatable, Hashable, Sendable, Identifiable {
 
     public init?(json: RudderJSON) {
         guard let path = json["path"]?.string, let status = json["status"]?.string else { return nil }
+        let idx = json["index"]?.string
+        let wt = json["worktree"]?.string
+        let derivedStaged = idx.map { $0 != "." && $0 != "?" && $0 != "!" } ?? false
+        let derivedUnstaged = wt.map { $0 != "." } ?? false
         self.init(
             path: path,
             origPath: json["origPath"]?.string,
             status: status,
+            index: idx,
+            worktree: wt,
+            staged: json["staged"]?.bool ?? derivedStaged,
+            unstaged: json["unstaged"]?.bool ?? derivedUnstaged,
             added: json["added"]?.int,
             removed: json["removed"]?.int,
             binary: json["binary"]?.bool ?? false
@@ -950,9 +2008,17 @@ public struct RudderGitStatus: Equatable, Sendable {
     public var files: [RudderGitFile]
     public var filesTruncated: Bool
     public var structured: Bool
+    public var stagedCount: Int
+    public var unstagedCount: Int
+    public var untrackedCount: Int
+    public var conflictedCount: Int
+    public var defaultBranch: String?
+    public var isDefaultBranch: Bool
 
     public init(root: String, branch: String?, oid: String? = nil, upstream: String? = nil, ahead: Int = 0, behind: Int = 0,
-                files: [RudderGitFile], filesTruncated: Bool = false, structured: Bool = true) {
+                files: [RudderGitFile], filesTruncated: Bool = false, structured: Bool = true,
+                stagedCount: Int? = nil, unstagedCount: Int? = nil, untrackedCount: Int? = nil, conflictedCount: Int? = nil,
+                defaultBranch: String? = nil, isDefaultBranch: Bool? = nil) {
         self.root = root
         self.branch = branch
         self.oid = oid
@@ -962,6 +2028,12 @@ public struct RudderGitStatus: Equatable, Sendable {
         self.files = files
         self.filesTruncated = filesTruncated
         self.structured = structured
+        self.stagedCount = stagedCount ?? files.filter(\.staged).count
+        self.unstagedCount = unstagedCount ?? files.filter { !$0.untracked && $0.unstaged }.count
+        self.untrackedCount = untrackedCount ?? files.filter(\.untracked).count
+        self.conflictedCount = conflictedCount ?? files.filter { $0.status == "U" }.count
+        self.defaultBranch = defaultBranch
+        self.isDefaultBranch = isDefaultBranch ?? (branch.map { $0 == defaultBranch || $0 == "main" || $0 == "master" } ?? false)
     }
 
     public init(json: RudderJSON) {
@@ -974,7 +2046,13 @@ public struct RudderGitStatus: Equatable, Sendable {
             behind: json["behind"]?.int ?? 0,
             files: json["files"]?.array?.compactMap(RudderGitFile.init(json:)) ?? [],
             filesTruncated: json["filesTruncated"]?.bool ?? false,
-            structured: json["files"] != nil
+            structured: json["files"] != nil,
+            stagedCount: json["stagedCount"]?.int,
+            unstagedCount: json["unstagedCount"]?.int,
+            untrackedCount: json["untrackedCount"]?.int,
+            conflictedCount: json["conflictedCount"]?.int,
+            defaultBranch: json["defaultBranch"]?.string,
+            isDefaultBranch: json["isDefaultBranch"]?.bool
         )
     }
 
@@ -1015,7 +2093,17 @@ public struct RudderScheduled: Equatable, Hashable, Sendable, Identifiable {
     public var sessionId: String
     public var text: String
     public var fireAt: Double
+    public var createdAt: Double?
     public var status: String
+
+    public init(id: String, sessionId: String, text: String, fireAt: Double, createdAt: Double? = nil, status: String = "pending") {
+        self.id = id
+        self.sessionId = sessionId
+        self.text = text
+        self.fireAt = fireAt
+        self.createdAt = createdAt
+        self.status = status
+    }
 
     public init?(json: RudderJSON) {
         guard let id = json["id"]?.string,
@@ -1025,6 +2113,7 @@ public struct RudderScheduled: Equatable, Hashable, Sendable, Identifiable {
         self.id = id
         self.sessionId = sessionId
         self.text = text
+        self.createdAt = json["createdAt"]?.number
         self.fireAt = json["fireAt"]?.number ?? 0
         self.status = json["status"]?.string ?? "pending"
     }
@@ -1058,9 +2147,11 @@ public struct RudderMachine: Equatable, Hashable, Sendable {
     /// daemons that predate the settings (the phone then shows neither the switches nor the error card's line).
     public var autoResumeLimits: Bool?
     public var continueAfterRestart: Bool?
+    /// v262: whether paired phones may preview loopback ports over the encrypted tunnel.
+    public var localPreviewEnabled: Bool?
 
     public init(name: String, cwd: String, home: String? = nil, platform: String? = nil, model: String? = nil, osVersion: String? = nil,
-                autoResumeLimits: Bool? = nil, continueAfterRestart: Bool? = nil) {
+                autoResumeLimits: Bool? = nil, continueAfterRestart: Bool? = nil, localPreviewEnabled: Bool? = nil) {
         self.name = name
         self.cwd = cwd
         self.home = home
@@ -1069,6 +2160,7 @@ public struct RudderMachine: Equatable, Hashable, Sendable {
         self.osVersion = osVersion
         self.autoResumeLimits = autoResumeLimits
         self.continueAfterRestart = continueAfterRestart
+        self.localPreviewEnabled = localPreviewEnabled
     }
 
     public init?(json: RudderJSON) {
@@ -1076,7 +2168,8 @@ public struct RudderMachine: Equatable, Hashable, Sendable {
         self.init(
             name: name, cwd: json["cwd"]?.string ?? "", home: json["home"]?.string,
             platform: json["platform"]?.string, model: json["model"]?.string, osVersion: json["osVersion"]?.string,
-            autoResumeLimits: json["autoResumeLimits"]?.bool, continueAfterRestart: json["continueAfterRestart"]?.bool
+            autoResumeLimits: json["autoResumeLimits"]?.bool, continueAfterRestart: json["continueAfterRestart"]?.bool,
+            localPreviewEnabled: json["localPreviewEnabled"]?.bool
         )
     }
 }
@@ -1095,9 +2188,17 @@ public struct RudderAgentImage: Equatable, Sendable, Identifiable {
     /// The file's path in the session folder, as rudderd attached it: a reply that names the same file shows it here,
     /// not again as a file card (r75). Nil for a generated image and on older daemons.
     public var sourcePath: String?
+    /// The ways the turn named this file (a bare name, a path as written), as rudderd resolved them: the reply that used
+    /// those words shows no file card for them. Empty for a generated image and on older daemons.
+    public var mentions: [RudderImageMention]
+    /// v169: a JPEG at most 32 px on its longest side, shown blurred until the picture arrives. Nil on older daemons,
+    /// off macOS, and for anything over `previewMaxBytes`.
+    public var preview: Data?
+
+    public static let previewMaxBytes = 2048
 
     public init(id: String, name: String, bytes: Int, mediaType: String, width: Int, height: Int, fileName: String? = nil,
-                sourcePath: String? = nil) {
+                sourcePath: String? = nil, mentions: [RudderImageMention] = [], preview: Data? = nil) {
         self.id = id
         self.name = name
         self.bytes = bytes
@@ -1106,6 +2207,8 @@ public struct RudderAgentImage: Equatable, Sendable, Identifiable {
         self.height = height
         self.fileName = fileName
         self.sourcePath = sourcePath
+        self.mentions = mentions
+        self.preview = preview
     }
 
     public init?(json: RudderJSON) {
@@ -1117,12 +2220,37 @@ public struct RudderAgentImage: Equatable, Sendable, Identifiable {
         else { return nil }
         let fileName = json["fileName"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         self.init(id: id, name: name, bytes: json["bytes"]?.int ?? 0, mediaType: mediaType, width: width, height: height,
-                  fileName: fileName, sourcePath: json["sourcePath"]?.string.flatMap { $0.isEmpty ? nil : $0 })
+                  fileName: fileName, sourcePath: json["sourcePath"]?.string.flatMap { $0.isEmpty ? nil : $0 },
+                  mentions: json["mentions"]?.array?.compactMap(RudderImageMention.init(json:)) ?? [],
+                  preview: json["preview"]?.string.flatMap { Data(base64Encoded: $0) }.flatMap { $0.count <= Self.previewMaxBytes ? $0 : nil })
+    }
+}
+
+/// One way a turn named an attached picture: the words, and the daemon message that used them (nil: a path a tool
+/// wrote, which names the file for the whole turn).
+public struct RudderImageMention: Equatable, Hashable, Sendable {
+    public var path: String
+    public var messageId: String?
+
+    public init(path: String, messageId: String? = nil) {
+        self.path = path
+        self.messageId = messageId
+    }
+
+    public init?(json: RudderJSON) {
+        guard let path = json["path"]?.string, !path.isEmpty else { return nil }
+        self.init(path: path, messageId: json["messageId"]?.string.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = ["path": .string(path)]
+        if let messageId { fields["messageId"] = .string(messageId) }
+        return .object(fields)
     }
 }
 
 /// A file the user sent with a message (`attachments` on a user text row). The bytes stay on the computer.
-public struct RudderMessageAttachment: Equatable, Sendable, Identifiable {
+public struct RudderMessageAttachment: Equatable, Sendable, Identifiable, Codable {
     public var id: String
     public var name: String
     public var bytes: Int
@@ -1150,7 +2278,28 @@ public struct RudderMessageAttachment: Equatable, Sendable, Identifiable {
     public var isPaste: Bool { Self.isPasteName(name) }
 
     public static func isPasteName(_ name: String) -> Bool {
-        name.range(of: #"^paste-\d{4}(-\d+)?\.txt$"#, options: .regularExpression) != nil
+        let utf8 = name.utf8
+        // Minimum: "paste-" (6) + 4 digits + ".txt" (4) = 14 bytes.
+        guard utf8.count >= 14,
+              utf8.starts(with: "paste-".utf8),
+              utf8.suffix(4).elementsEqual(".txt".utf8) else { return false }
+        let bodyEnd = utf8.index(utf8.endIndex, offsetBy: -4)
+        var index = utf8.index(utf8.startIndex, offsetBy: 6)
+        for _ in 0..<4 {
+            let b = utf8[index]
+            guard b >= 48 && b <= 57 else { return false }
+            utf8.formIndex(after: &index)
+        }
+        if index == bodyEnd { return true }
+        guard utf8[index] == UInt8(ascii: "-") else { return false }
+        utf8.formIndex(after: &index)
+        guard index < bodyEnd else { return false }
+        while index < bodyEnd {
+            let b = utf8[index]
+            guard b >= 48 && b <= 57 else { return false }
+            utf8.formIndex(after: &index)
+        }
+        return true
     }
 }
 
@@ -1184,6 +2333,37 @@ public struct RudderCompaction: Equatable, Sendable {
 }
 
 /// r48: why a turn failed, on an `error` row. Absent on a plain error and on older daemons.
+public struct RudderTurnLimitRecovery: Hashable, Sendable {
+    public var turnId: String
+    public var action: String
+    public var reservation: String
+    public var resetsAt: Double?
+
+    public init(turnId: String, action: String = "continue", reservation: String = "none", resetsAt: Double? = nil) {
+        self.turnId = turnId
+        self.action = action
+        self.reservation = reservation
+        self.resetsAt = resetsAt
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = ["turnId": .string(turnId), "action": .string(action), "reservation": .string(reservation)]
+        if let resetsAt { fields["resetsAt"] = .number(resetsAt) }
+        return .object(fields)
+    }
+
+    public init?(json: RudderJSON?) {
+        guard let turnId = json?["turnId"]?.string, !turnId.isEmpty,
+              let action = json?["action"]?.string, ["continue", "resend"].contains(action),
+              let reservation = json?["reservation"]?.string,
+              ["none", "armed", "cancelled", "dispatched"].contains(reservation) else { return nil }
+        self.turnId = turnId
+        self.action = action
+        self.reservation = reservation
+        self.resetsAt = json?["resetsAt"]?.number
+    }
+}
+
 public enum RudderAgentError: Equatable, Sendable {
     /// Milliseconds since 1970 on the daemon clock, when the agent said.
     case usageLimit(resetsAt: Double?)
@@ -1220,7 +2400,7 @@ public enum RudderAgentError: Equatable, Sendable {
 }
 
 /// Text rudderd wrote for the phone (an error row, a notice, an agent's unavailable reason) as a stable code with its
-/// arguments (`daemon/src/phone-copy.ts`). The app words a code it knows in its own language; `text` is rudderd's
+/// arguments (`rudderd/src/phone-copy.ts`). The app words a code it knows in its own language; `text` is rudderd's
 /// Simplified Chinese, shown for a code it does not know. Absent on older daemons.
 public struct RudderCopy: Equatable, Hashable, Sendable {
     private static let wording = WordingSlot()
@@ -1339,6 +2519,14 @@ public enum RudderResumeOrigin: String, Sendable, CaseIterable {
     case fallback = "fallback_resume"
     /// v94: the agent spoke after its turn (a background task or subagent finished); rudderd opened this turn for it.
     case agentContinue = "agent_continue"
+    /// v235: 停止并继续 on a reply that had stopped moving (「已从中断处继续」). On the wire it is `fallback_resume` with
+    /// `resumeReason: "stalled"`, so an app from before it draws nothing.
+    case stalled = "stall_resume"
+
+    static func origin(json: RudderJSON) -> String? {
+        let origin = json["origin"]?.string
+        return origin == fallback.rawValue && json["resumeReason"]?.string == "stalled" ? stalled.rawValue : origin
+    }
 }
 
 public extension RudderChatMessage {
@@ -1358,10 +2546,24 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     public var text: String
     /// Structured choices attached to a Codex asynchronous reply. Empty on older messages.
     public var replyChoices: [String]
+    private var replyQuestionStorage: QuestionStorage<RudderQuestion>?
+    public var replyQuestion: RudderQuestion? {
+        get { replyQuestionStorage?.value }
+        set { replyQuestionStorage = newValue.map(QuestionStorage.stored) }
+    }
+    private var replyCardStorage: QuestionStorage<RudderReplyCard>?
+    public var replyCard: RudderReplyCard? {
+        get { replyCardStorage?.value }
+        set { replyCardStorage = newValue.map(QuestionStorage.stored) }
+    }
+    /// A verified native reply identity, scoped to the agent session.
+    public var replyGroupId: String?
     public var clientMessageId: String?
     public var clientDeviceId: String?
     public var turnId: String?
     public var turnEnd: RudderMessageTurnEnd?
+    /// The turn an agent row was written in (newer rudderd); nil on prompts and from older rudderd.
+    public var inTurn: String?
     public var permission: RudderPermission?
     public var question: RudderQuestion?
     public var tool: RudderToolCall?
@@ -1380,7 +2582,8 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     public var steer: String?
     /// Daemon clock, milliseconds, when `steer` became `read`.
     public var steerReadAt: Double
-    /// The steered line was the user's reply to an agent that had finished speaking and waited on background work.
+    /// The steered line was the user's reply to an agent that had finished speaking and waited on background work,
+    /// or the answer to the turn's async question (Codex `request_user_input_async`).
     /// It reads as an ordinary message; it still is not a turn's first prompt (no 从这里重来).
     public var steerWaiting: Bool
     /// Files sent with a user message, in send order. Empty on every other row.
@@ -1392,6 +2595,7 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     /// r72: on `session.switchAgent`'s notice row, the agent and model the session left and took.
     public var agentSwitch: RudderAgentSwitch?
     /// r48: set on a `kind == "error"` row whose cause the daemon named.
+    public var limitRecovery: RudderTurnLimitRecovery?
     public var agentError: RudderAgentError?
     /// `text` as a code the app words in its own language (an error row, a notice rudderd wrote). Nil on most rows.
     public var copy: RudderCopy?
@@ -1408,6 +2612,8 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     /// v66 B2: this reply is several of the turn's text messages drawn as one bubble. Filled in by the timeline, not on
     /// the wire.
     public var run: RudderReplyRun? = nil
+    /// True while a live `agent_continue` turn is still summarizing before its first reply bubble. Not on the wire.
+    public var agentContinueSummarizing: Bool = false
 
     public init(
         id: String,
@@ -1420,6 +2626,7 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         clientDeviceId: String? = nil,
         turnId: String? = nil,
         turnEnd: RudderMessageTurnEnd? = nil,
+        inTurn: String? = nil,
         permission: RudderPermission? = nil,
         question: RudderQuestion? = nil,
         tool: RudderToolCall? = nil,
@@ -1435,6 +2642,7 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         steerWaiting: Bool = false,
         attachments: [RudderMessageAttachment] = [],
         origin: String? = nil,
+        limitRecovery: RudderTurnLimitRecovery? = nil,
         agentError: RudderAgentError? = nil,
         imported: Bool = false,
         handoff: String? = nil,
@@ -1443,7 +2651,10 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         rev: Int = 0,
         agentSwitch: RudderAgentSwitch? = nil,
         copy: RudderCopy? = nil,
-        replyChoices: [String] = []
+        replyChoices: [String] = [],
+        replyQuestion: RudderQuestion? = nil,
+        replyCard: RudderReplyCard? = nil,
+        replyGroupId: String? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -1452,10 +2663,14 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         self.role = role
         self.text = text
         self.replyChoices = replyChoices
+        replyQuestionStorage = replyQuestion.map(QuestionStorage.stored)
+        replyCardStorage = replyCard.map(QuestionStorage.stored)
+        self.replyGroupId = replyGroupId
         self.clientMessageId = clientMessageId
         self.clientDeviceId = clientDeviceId
         self.turnId = turnId
         self.turnEnd = turnEnd
+        self.inTurn = inTurn
         self.permission = permission
         self.question = question
         self.tool = tool
@@ -1471,6 +2686,7 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         self.steerWaiting = steerWaiting
         self.attachments = attachments
         self.origin = origin
+        self.limitRecovery = limitRecovery
         self.agentError = agentError
         self.imported = imported
         self.handoff = handoff
@@ -1501,6 +2717,7 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
             clientDeviceId: json["clientDeviceId"]?.string,
             turnId: json["turnId"]?.string,
             turnEnd: json["turnEnd"].flatMap(RudderMessageTurnEnd.init(json:)),
+            inTurn: json["inTurn"]?.string,
             permission: json["permission"].flatMap(RudderPermission.init(json:)),
             question: json["question"].flatMap(RudderQuestion.init(json:)),
             tool: json["tool"].flatMap(RudderToolCall.init(json:)),
@@ -1514,8 +2731,9 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
             steerReadAt: steerJSON?["readAt"]?.number ?? 0,
             steerWaiting: steerJSON?["waiting"]?.bool ?? false,
             attachments: json["attachments"]?.array?.compactMap(RudderMessageAttachment.init(json:)) ?? [],
-            origin: json["origin"]?.string,
-            agentError: RudderAgentError(json: json["error"]),
+            origin: RudderResumeOrigin.origin(json: json),
+            limitRecovery: RudderTurnLimitRecovery(json: json["limitRecovery"]),
+            agentError: RudderAgentError(json: json["error"]) ?? RudderTurnLimitRecovery(json: json["limitRecovery"]).map { .usageLimit(resetsAt: $0.resetsAt) },
             imported: json["imported"]?.bool ?? false,
             handoff: json["handoff"]?.string,
             handoffEarlier: json["earlier"]?.int ?? 0,
@@ -1523,7 +2741,10 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
             rev: json["rev"]?.int ?? 0,
             agentSwitch: json["agentSwitch"].flatMap(RudderAgentSwitch.init(json:)),
             copy: RudderCopy(json: json["copy"]),
-            replyChoices: json["replyChoices"]?.array?.compactMap(\.string) ?? []
+            replyChoices: json["replyChoices"]?.array?.compactMap(\.string) ?? [],
+            replyQuestion: json["replyQuestion"].flatMap(RudderQuestion.init(json:)),
+            replyCard: json["replyCard"].flatMap(RudderReplyCard.init(json:)),
+            replyGroupId: json["replyGroupId"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 
@@ -1533,10 +2754,14 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     public mutating func absorb(_ incoming: RudderChatMessage) {
         text = incoming.text
         replyChoices = incoming.replyChoices
+        replyQuestion = incoming.replyQuestion ?? replyQuestion
+        replyCard = incoming.replyCard ?? replyCard
+        replyGroupId = incoming.replyGroupId ?? replyGroupId
         clientMessageId = incoming.clientMessageId ?? clientMessageId
         clientDeviceId = incoming.clientDeviceId ?? clientDeviceId
         turnId = incoming.turnId ?? turnId
         turnEnd = incoming.turnEnd ?? turnEnd
+        inTurn = incoming.inTurn ?? inTurn
         kind = incoming.kind
         permission = incoming.permission
         question = incoming.question
@@ -1551,6 +2776,7 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         steerWaiting = incoming.steerWaiting
         attachments = incoming.attachments
         origin = incoming.origin ?? origin
+        limitRecovery = incoming.limitRecovery
         agentError = incoming.agentError
         imported = incoming.imported
         handoff = incoming.handoff
@@ -1577,6 +2803,39 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
             if messages[mid].seq <= incoming.seq { low = mid + 1 } else { high = mid }
         }
         messages.insert(incoming, at: low)
+    }
+
+    /// `upsert(_:into:)` for each row of `batch` in order, in linear time. `messages` must be sorted by `seq`.
+    public static func upsert(contentsOf batch: some Sequence<RudderChatMessage>, into messages: inout [RudderChatMessage]) {
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(messages.count)
+        for (index, message) in messages.enumerated() { indexByID[message.id] = index }
+        var fresh: [RudderChatMessage] = []
+        var freshByID: [String: Int] = [:]
+        for row in batch {
+            if let index = indexByID[row.id] {
+                messages[index].absorb(row)
+            } else if let index = freshByID[row.id] {
+                fresh[index].absorb(row)
+            } else {
+                freshByID[row.id] = fresh.count
+                fresh.append(row)
+            }
+        }
+        guard !fresh.isEmpty else { return }
+        let ordered = fresh.enumerated().sorted { ($0.element.seq, $0.offset) < ($1.element.seq, $1.offset) }.map(\.element)
+        var merged: [RudderChatMessage] = []
+        merged.reserveCapacity(messages.count + ordered.count)
+        var next = 0
+        for existing in messages {
+            while next < ordered.count, ordered[next].seq < existing.seq {
+                merged.append(ordered[next])
+                next += 1
+            }
+            merged.append(existing)
+        }
+        merged.append(contentsOf: ordered[next...])
+        messages = merged
     }
 }
 
@@ -1628,21 +2887,16 @@ public struct RudderTurnTermination: Equatable, Hashable, Sendable {
     public let cause: String
     public let requestedAt: Double
     public let json: RudderJSON
-    private let fingerprint: Data
 
     public init?(json: RudderJSON) {
         guard let cause = json["cause"]?.string, let requestedAt = json["requestedAt"]?.number else { return nil }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let fingerprint = try? encoder.encode(json) else { return nil }
         self.cause = cause
         self.requestedAt = requestedAt
         self.json = json
-        self.fingerprint = fingerprint
     }
 
-    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.fingerprint == rhs.fingerprint }
-    public func hash(into hasher: inout Hasher) { hasher.combine(fingerprint) }
+    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.json == rhs.json }
+    public func hash(into hasher: inout Hasher) { hasher.combine(json) }
 }
 
 public struct RudderMessageTurnEnd: Equatable, Hashable, Sendable {
@@ -1676,10 +2930,14 @@ public struct RudderLastTurn: Equatable, Hashable, Sendable {
         public var files: Int
         public var added: Int
         public var removed: Int
-        public init(files: Int, added: Int, removed: Int) {
+        /// The first changed files' base names (newer rudderd, on a prompt's `turnEnd`): the 本轮改动 card's second line.
+        /// Nil from an older rudderd; the phone then asks `turn.changes` for them.
+        public var names: [String]?
+        public init(files: Int, added: Int, removed: Int, names: [String]? = nil) {
             self.files = files
             self.added = added
             self.removed = removed
+            self.names = names
         }
     }
 
@@ -1713,7 +2971,8 @@ public struct RudderLastTurn: Equatable, Hashable, Sendable {
         guard let raw = json["phase"]?.string, let phase = Phase(rawValue: raw) else { return nil }
         var changes: Changes?
         if let files = json["changes"]?["files"]?.int, files > 0 {
-            changes = Changes(files: files, added: json["changes"]?["added"]?.int ?? 0, removed: json["changes"]?["removed"]?.int ?? 0)
+            changes = Changes(files: files, added: json["changes"]?["added"]?.int ?? 0, removed: json["changes"]?["removed"]?.int ?? 0,
+                              names: json["changes"]?["names"]?.array?.compactMap(\.string))
         }
         let endedAt: Double
         if case .number(let value) = json["endedAt"] { endedAt = value } else { endedAt = 0 }
@@ -1738,12 +2997,65 @@ public extension RudderLastTurn {
         if let reason { fields["reason"] = .string(reason) }
         if let exitCode { fields["exitCode"] = .number(Double(exitCode)) }
         if let toolId { fields["toolId"] = .string(toolId) }
-        if let changes { fields["changes"] = .object(["files": .number(Double(changes.files)), "added": .number(Double(changes.added)), "removed": .number(Double(changes.removed))]) }
+        if let changes {
+            var totals: [String: RudderJSON] = ["files": .number(Double(changes.files)), "added": .number(Double(changes.added)),
+                                                "removed": .number(Double(changes.removed))]
+            if let names = changes.names { totals["names"] = .array(names.map(RudderJSON.string)) }
+            fields["changes"] = .object(totals)
+        }
         if let reasonCopy { fields["reasonCopy"] = reasonCopy.json }
         if let termination { fields["termination"] = termination.json }
         if let replyDisposition { fields["replyDisposition"] = .string(replyDisposition) }
         if let finalMessageIds { fields["finalMessageIds"] = .array(finalMessageIds.map(RudderJSON.string)) }
         return .object(fields)
+    }
+}
+
+/// v235: what a running turn is doing that its phase does not say. The computer judges it; absent means as usual.
+public enum RudderTurnActivity: Hashable, Sendable {
+    /// The agent is trying again after an error.
+    case retrying(attempt: Int)
+    /// Nothing new has come since `since`, on this device's own clock.
+    case stalled(since: ContinuousClock.Instant)
+
+    public init?(json: RudderJSON?) {
+        switch json?["state"]?.string {
+        case "retrying": self = .retrying(attempt: max(1, json?["attempt"]?.int ?? 1))
+        case "stalled":
+            let quiet = max(0, json?["quietMs"]?.number ?? 0)
+            let stored = (json?[Self.storedAtKey]?.number).map { max(0, Date().timeIntervalSince1970 * 1000 - $0) } ?? 0
+            self = .stalled(since: ContinuousClock.now - .milliseconds(quiet + stored))
+        default: return nil
+        }
+    }
+
+    private static let storedAtKey = "storedAt"
+
+    /// A session row as it goes to disk: `quietMs` is true only at the moment it came, so that moment is kept beside it.
+    public static func stampingStall(inSession row: RudderJSON, at now: Date = Date()) -> RudderJSON {
+        guard case .object(var fields) = row, case .object(var turn)? = fields["turn"], case .object(var activity)? = turn["activity"],
+              activity["state"]?.string == "stalled", activity[storedAtKey] == nil else { return row }
+        activity[storedAtKey] = .number(now.timeIntervalSince1970 * 1000)
+        turn["activity"] = .object(activity)
+        fields["turn"] = .object(turn)
+        return .object(fields)
+    }
+
+    public var isStalled: Bool { if case .stalled = self { true } else { false } }
+
+    /// The same stall read twice starts at two instants that differ by how long each frame travelled.
+    private static let jitter = Duration.seconds(30)
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.retrying(let a), .retrying(let b)): a == b
+        case (.stalled(let a), .stalled(let b)): (a < b ? a.duration(to: b) : b.duration(to: a)) < jitter
+        default: false
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        if case .retrying(let attempt) = self { hasher.combine(attempt) }
     }
 }
 
@@ -1760,9 +3072,11 @@ public struct RudderTurnState: Equatable, Hashable, Sendable {
     public var sequence: Int
     public var revision: Int
     public var phase: Phase
+    /// Comes and goes within one `revision`.
+    public var activity: RudderTurnActivity?
 
     public init(id: String, sessionId: String, userMessageId: String, clientMessageId: String? = nil,
-                sequence: Int, revision: Int, phase: Phase) {
+                sequence: Int, revision: Int, phase: Phase, activity: RudderTurnActivity? = nil) {
         self.id = id
         self.sessionId = sessionId
         self.userMessageId = userMessageId
@@ -1770,6 +3084,7 @@ public struct RudderTurnState: Equatable, Hashable, Sendable {
         self.sequence = sequence
         self.revision = revision
         self.phase = phase
+        self.activity = activity
     }
 
     public init?(json: RudderJSON) {
@@ -1778,7 +3093,12 @@ public struct RudderTurnState: Equatable, Hashable, Sendable {
               let revision = json["revision"]?.int, revision > 0,
               let raw = json["phase"]?.string, let phase = Phase(rawValue: raw) else { return nil }
         self.init(id: id, sessionId: session, userMessageId: message, clientMessageId: json["clientMessageId"]?.string,
-                  sequence: sequence, revision: revision, phase: phase)
+                  sequence: sequence, revision: revision, phase: phase, activity: RudderTurnActivity(json: json["activity"]))
+    }
+
+    /// The same step of the same turn, as another frame may tell it.
+    public func restates(_ current: RudderTurnState) -> Bool {
+        sessionId == current.sessionId && id == current.id && sequence == current.sequence && revision == current.revision
     }
 
     public func follows(_ current: RudderTurnState) -> Bool {
@@ -1802,9 +3122,11 @@ public struct RudderBackgroundTask: Equatable, Hashable, Sendable, Identifiable 
     public var endedAt: Double?
     public var status: Status
     public var exitCode: Int?
+    /// A failure the agent went on from (it read the result and kept working). False from older daemons.
+    public var handled: Bool
 
     public init(id: String, kind: Kind, title: String, toolId: String? = nil, startedAt: Double, endedAt: Double? = nil,
-                status: Status, exitCode: Int? = nil) {
+                status: Status, exitCode: Int? = nil, handled: Bool = false) {
         self.id = id
         self.kind = kind
         self.title = title
@@ -1813,6 +3135,7 @@ public struct RudderBackgroundTask: Equatable, Hashable, Sendable, Identifiable 
         self.endedAt = endedAt
         self.status = status
         self.exitCode = exitCode
+        self.handled = handled
     }
 
     public init?(json: RudderJSON) {
@@ -1830,11 +3153,42 @@ public struct RudderBackgroundTask: Equatable, Hashable, Sendable, Identifiable 
             endedAt: endedAt,
             // A status a later daemon adds reads as ended, so the line never spins on it forever.
             status: json["status"]?.string.flatMap(Status.init(rawValue:)) ?? .cancelled,
-            exitCode: json["exitCode"]?.int
+            exitCode: json["exitCode"]?.int,
+            handled: json["handled"]?.bool ?? false
         )
     }
 
     public var isRunning: Bool { status == .running }
+    /// A failure nothing followed: the one kind the user is told about.
+    public var isOpenFailure: Bool { status == .failed && !handled }
+}
+
+/// Subchat / fork lineage recorded by rudderd (`v259`).
+public struct RudderForkOrigin: Codable, Equatable, Hashable, Sendable {
+    public var sessionId: String
+    public var title: String?
+    public var messageId: String?
+    public var quote: String?
+    public var quotedAt: Double?
+
+    public init(sessionId: String, title: String? = nil, messageId: String? = nil, quote: String? = nil, quotedAt: Double? = nil) {
+        self.sessionId = sessionId
+        self.title = title
+        self.messageId = messageId
+        self.quote = quote
+        self.quotedAt = quotedAt
+    }
+
+    public init?(json: RudderJSON) {
+        guard let sessionId = json["sessionId"]?.string, !sessionId.isEmpty else { return nil }
+        self.init(
+            sessionId: sessionId,
+            title: json["title"]?.string,
+            messageId: json["messageId"]?.string,
+            quote: json["quote"]?.string,
+            quotedAt: json["quotedAt"]?.number
+        )
+    }
 }
 
 public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
@@ -1880,13 +3234,34 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
     /// false for a session brought over from a folder Rudder cannot write to (only to view). True from older daemons.
     public var writable: Bool
     /// Background tasks still open after the agent paused its speech. 0 when the daemon omits it (older builds, or none open).
+    public var stoppableRecoveryTurnId: String? {
+        guard let turn, turn.id == limitRecovery?.turnId,
+              [.preparing, .running, .waiting].contains(turn.phase) else { return nil }
+        return turn.id
+    }
+
+    public var recoveryTurnRunning: Bool {
+        guard let turn, turn.id == limitRecovery?.turnId else { return status == "running" || status == "waiting" }
+        return [.preparing, .running, .waiting].contains(turn.phase)
+    }
+
     public var backgroundOpen: Int
     /// this turn's background tasks, running and ended; the last list stays until the next turn starts.
     /// Empty from older daemons and when the turn left nothing in the background.
     public var backgroundTasks: [RudderBackgroundTask]
+
+    /// True while the daemon reports open background tasks or any tracked background task is still running.
+    public var hasRunningBackgroundTasks: Bool {
+        backgroundOpen > 0 || backgroundTasks.contains(where: \.isRunning)
+    }
     /// r73 A: daemon milliseconds when the computer continues this session after its usage limit resets; nil when
     /// nothing waits (and from older daemons).
+    public var limitRecovery: RudderTurnLimitRecovery?
     public var autoResumeAt: Double?
+    /// #3: what the session really runs with; nil from older daemons and while rudderd knows nothing yet.
+    public var resolved: RudderResolvedSettings?
+    /// v259: parent session/message lineage when created as a subchat or fork with origin context.
+    public var forkedFrom: RudderForkOrigin?
 
     public init(
         id: String,
@@ -1918,8 +3293,11 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
         writable: Bool = true,
         backgroundOpen: Int = 0,
         backgroundTasks: [RudderBackgroundTask] = [],
+        limitRecovery: RudderTurnLimitRecovery? = nil,
         autoResumeAt: Double? = nil,
-        activeAt: Double? = nil
+        activeAt: Double? = nil,
+        resolved: RudderResolvedSettings? = nil,
+        forkedFrom: RudderForkOrigin? = nil
     ) {
         self.id = id
         self.title = title
@@ -1950,8 +3328,11 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
         self.writable = writable
         self.backgroundOpen = backgroundOpen
         self.backgroundTasks = backgroundTasks
+        self.limitRecovery = limitRecovery
         self.autoResumeAt = autoResumeAt
         self.activeAt = activeAt
+        self.resolved = resolved
+        self.forkedFrom = forkedFrom
     }
 
     /// The home list's order key: `activeAt`, or `updatedAt` when neither rudderd nor the runtime set one.
@@ -2074,8 +3455,11 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
             writable: json["writable"]?.bool ?? true,
             backgroundOpen: json["backgroundOpen"]?.int ?? 0,
             backgroundTasks: json["backgroundTasks"]?.array?.compactMap(RudderBackgroundTask.init(json:)) ?? [],
+            limitRecovery: RudderTurnLimitRecovery(json: json["limitRecovery"]),
             autoResumeAt: json["autoResumeAt"]?.number,
-            activeAt: json["activeAt"]?.number
+            activeAt: json["activeAt"]?.number,
+            resolved: RudderResolvedSettings(json: json["resolved"]),
+            forkedFrom: json["forkedFrom"].flatMap(RudderForkOrigin.init(json:))
         )
     }
 }

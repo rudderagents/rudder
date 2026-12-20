@@ -164,6 +164,11 @@ public struct RudderPerfSample: Equatable, Sendable {
     }
 
     /// Reads a `PerfSample`. Only `at` is required; a malformed section is dropped, a malformed process row skipped.
+    public static func decode(_ json: RudderJSON) -> RudderPerfSample? {
+        RudderPerfSample(json: json)
+    }
+
+    /// Reads a `PerfSample`. Only `at` is required; a malformed section is dropped, a malformed process row skipped.
     public init?(json: RudderJSON) {
         guard let at = json["at"]?.number else { return nil }
         self.at = Date(timeIntervalSince1970: at / 1000)

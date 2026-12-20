@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
 import { AGENT_IMAGE_RETENTION, type AgentImageRetention, pickEvictions } from "./agent-image-retention"
-import { findAttachment, saveAttachment } from "./attachments"
+import { attachmentDir, findAttachment, saveAttachment } from "./attachments"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
 
@@ -123,6 +123,47 @@ describe("SessionService.pruneAgentImages", () => {
     } finally {
       lookup.mockRestore()
     }
+  })
+
+  test("simultaneous copies of the same image event publish only one attachment", async () => {
+    const { cwd, sessionId, service, store } = await setup({})
+    const event = { type: "image", id: "same-image", name: "image.png", bytes: new Uint8Array(20), mediaType: "image/png", width: 1, height: 1 } as const
+    await Promise.all([service["storeImage"](sessionId, event), service["storeImage"](sessionId, event)])
+    expect(store.listMessages(sessionId)).toHaveLength(1)
+    expect(readdirSync(attachmentDir(cwd, sessionId))).toHaveLength(1)
+    await service.shutdown()
+  })
+
+  test("failure to record an image removes only that copy", async () => {
+    const { cwd, sessionId, service, store } = await setup({})
+    const kept = await saveAttachment(cwd, sessionId, "phone.png", new Uint8Array(20))
+    const event = { type: "image", id: "image-failed", name: "failed.png", bytes: new Uint8Array(20), mediaType: "image/png", width: 1, height: 1 } as const
+    const insert = spyOn(store, "insertMessage").mockImplementationOnce(() => { throw new Error("fixture database failure") })
+    try {
+      await expect(service["storeImage"](sessionId, event)).rejects.toThrow("fixture database failure")
+      expect(readdirSync(attachmentDir(cwd, sessionId))).toHaveLength(1)
+      expect(existsSync(kept.path)).toBe(true)
+      expect(store.pendingAgentImages()).toEqual([])
+    } finally {
+      insert.mockRestore()
+      await service.shutdown()
+    }
+  })
+
+  test("recovery only removes tracked copies that have no image row", async () => {
+    const { cwd, sessionId, service, store, image } = await setup({})
+    const orphan = await saveAttachment(cwd, sessionId, "unfinished.png", new Uint8Array(20), undefined, (id) => {
+      store.stageAgentImage(id, sessionId, "interrupted", cwd)
+    })
+    const kept = await image("recorded", MINUTE, 20)
+    store.stageAgentImage(kept.id, sessionId, "recorded", cwd)
+    const upload = await saveAttachment(cwd, sessionId, "phone.png", new Uint8Array(20))
+    await service.pruneAgentImages(NOW)
+    expect(existsSync(orphan.path)).toBe(false)
+    expect(existsSync(kept.path)).toBe(true)
+    expect(existsSync(upload.path)).toBe(true)
+    expect(store.pendingAgentImages()).toEqual([])
+    await service.shutdown()
   })
 
   test("a file already gone is skipped", async () => {

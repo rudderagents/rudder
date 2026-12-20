@@ -26,9 +26,11 @@ public struct RudderSessionHolder: Equatable, Hashable, Sendable {
     public var conflict: Bool
     /// Claimed by `rudder attach` (the session started on the phone).
     public var viaAttach: Bool
+    /// The idle terminal Claude still runs this many background subagents; a takeover now would stop them (v167).
+    public var backgroundAgents: Int
 
     public init(kind: Kind, terminalBusy: Bool = false, since: Double = 0, pendingTakeover: Bool = false,
-                takeoverFailed: Bool = false, conflict: Bool = false, viaAttach: Bool = false) {
+                takeoverFailed: Bool = false, conflict: Bool = false, viaAttach: Bool = false, backgroundAgents: Int = 0) {
         self.kind = kind
         self.terminalBusy = terminalBusy
         self.since = since
@@ -36,18 +38,30 @@ public struct RudderSessionHolder: Equatable, Hashable, Sendable {
         self.takeoverFailed = takeoverFailed
         self.conflict = conflict
         self.viaAttach = viaAttach
+        self.backgroundAgents = backgroundAgents
     }
 
     public init?(json: RudderJSON) {
         guard let raw = json["kind"]?.string, let kind = Kind(rawValue: raw) else { return nil }
+        let rawSince = json["since"]?.number ?? 0
+        let rawAgents = json["backgroundAgents"]?.number ?? 0
+        let safeAgents: Int
+        if !rawAgents.isFinite || rawAgents <= 0 {
+            safeAgents = 0
+        } else if rawAgents >= Double(Int.max) {
+            safeAgents = Int.max
+        } else {
+            safeAgents = Int(rawAgents)
+        }
         self.init(
             kind: kind,
             terminalBusy: json["status"]?.string == "busy",
-            since: json["since"]?.number ?? 0,
+            since: rawSince.isFinite ? rawSince : 0,
             pendingTakeover: json["pendingTakeover"]?.bool ?? false,
             takeoverFailed: json["takeoverFailed"]?.bool ?? false,
             conflict: json["conflict"]?.bool ?? false,
-            viaAttach: json["via"]?.string == "attach"
+            viaAttach: json["via"]?.string == "attach",
+            backgroundAgents: safeAgents
         )
     }
 }
@@ -77,6 +91,8 @@ public struct RudderExternalSession: Equatable, Hashable, Sendable, Identifiable
     /// v102 (ACP: Grok, Copilot): the daemon cannot tell whether a terminal still has it open; the import sheet asks to
     /// close it on the computer first. The phone reads this field, never the agent's name.
     public var closeFirst: Bool
+    /// A busy session can be read through handoff.observe while its original client retains control.
+    public var observable: Bool
 
     public var id: String { ref }
 
@@ -90,7 +106,7 @@ public struct RudderExternalSession: Equatable, Hashable, Sendable, Identifiable
 
     public init(ref: String, agent: String = "claude", title: String, cwd: String, updatedAt: Double, preview: String? = nil,
                 live: Live? = nil, sessionId: String? = nil, importable: Bool = true, reason: String? = nil, version: String? = nil,
-                writable: Bool = true, closeFirst: Bool = false) {
+                writable: Bool = true, closeFirst: Bool = false, observable: Bool = false) {
         self.ref = ref
         self.agent = agent
         self.title = title
@@ -104,6 +120,7 @@ public struct RudderExternalSession: Equatable, Hashable, Sendable, Identifiable
         self.version = version
         self.writable = writable
         self.closeFirst = closeFirst
+        self.observable = observable
     }
 
     public init?(json: RudderJSON) {
@@ -121,13 +138,102 @@ public struct RudderExternalSession: Equatable, Hashable, Sendable, Identifiable
             reason: json["reason"]?.string,
             version: json["version"]?.string,
             writable: json["writable"]?.bool ?? true,
-            closeFirst: json["closeFirst"]?.bool ?? false
+            closeFirst: json["closeFirst"]?.bool ?? false,
+            observable: json["observable"]?.bool ?? false
         )
     }
 }
 
-/// `handoff.list` `unsupported[]`: an agent whose sessions the computer could not list (`not_installed`,
-/// `no_session_list`, `unavailable`, `later`). Kept as sent; no screen shows it yet (the v102 draft draws no such state).
+/// One read-only page of saved output. Row IDs are stable across polls; sequence numbers are local to the page.
+public struct RudderHandoffObservation: Equatable, Sendable {
+    public let rows: [RudderChatMessage]
+    public let olderCursor: String?
+    public let inUse: Bool
+    public let writable: Bool
+    public let revision: String?
+
+    // A received revision is only reusable when the runtime bound it to this newest-page request.
+    package struct Source: Equatable, Sendable {
+        package let runtime: UUID
+        package let ownerEpoch: Int
+        package let connectionEpoch: UInt64
+        package let ref: String
+
+        package init(runtime: UUID, ownerEpoch: Int, connectionEpoch: UInt64, ref: String) {
+            self.runtime = runtime
+            self.ownerEpoch = ownerEpoch
+            self.connectionEpoch = connectionEpoch
+            self.ref = ref
+        }
+    }
+    package let source: Source?
+    package let contentIdentity: UUID
+
+    public var canContinue: Bool { writable && !inUse }
+
+    public init?(json: RudderJSON) {
+        self.init(json: json, source: nil)
+    }
+
+    package init?(json: RudderJSON, source: Source?) {
+        guard let values = json["rows"]?.array,
+              let inUse = json["inUse"]?.bool,
+              let writable = json["writable"]?.bool else { return nil }
+        if let revision = json["revision"], revision.string?.isEmpty != false { return nil }
+        if let unchanged = json["unchanged"], unchanged.bool == nil { return nil }
+        let rows = values.compactMap(RudderChatMessage.init(json:))
+        guard rows.count == values.count else { return nil }
+        self.init(rows: rows, olderCursor: json["olderCursor"]?.string, inUse: inUse, writable: writable,
+                  revision: json["revision"]?.string, source: source)
+    }
+
+    package init(rows: [RudderChatMessage], olderCursor: String?, inUse: Bool, writable: Bool, revision: String?, source: Source?, contentIdentity: UUID = UUID()) {
+        self.rows = rows
+        self.olderCursor = olderCursor
+        self.inUse = inUse
+        self.writable = writable
+        self.revision = revision
+        self.source = source
+        self.contentIdentity = contentIdentity
+    }
+
+    package func matchesLegacyContent(_ previous: Self) -> Bool {
+        guard revision == nil, let source, source == previous.source, olderCursor == previous.olderCursor else { return false }
+#if DEBUG
+        Self.didCompareRows?(min(rows.count, previous.rows.count), Thread.isMainThread)
+#endif
+        return rows == previous.rows
+    }
+
+    /// True only for a proven equal newest page (including its pagination boundary), not for a caller-supplied digest.
+    public func hasSamePage(as other: Self?) -> Bool {
+        guard let other else { return false }
+        return comparePageRevision(to: other) == true
+    }
+
+    /// Nil when the pages do not share a proven revision namespace; those peers need a content comparison.
+    public func comparePageRevision(to other: Self) -> Bool? {
+        guard let source, source == other.source else { return nil }
+        if contentIdentity == other.contentIdentity { return true }
+        guard let revision, let otherRevision = other.revision else { return nil }
+        return revision == otherRevision && olderCursor == other.olderCursor
+    }
+
+#if DEBUG
+    @TaskLocal public static var didCompareRows: (@Sendable (Int, Bool) -> Void)?
+#endif
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.inUse == rhs.inUse, lhs.writable == rhs.writable, lhs.olderCursor == rhs.olderCursor else { return false }
+        if lhs.hasSamePage(as: rhs) { return true }
+#if DEBUG
+        didCompareRows?(min(lhs.rows.count, rhs.rows.count), Thread.isMainThread)
+#endif
+        return lhs.rows == rhs.rows
+    }
+}
+
+/// `handoff.list` `unsupported[]`: a missing agent, required sign-in, unsupported list, or an empty or unavailable source.
 public struct RudderHandoffUnsupported: Equatable, Hashable, Sendable {
     public var agent: String
     public var reason: String

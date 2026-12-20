@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import { createFakeAdapter } from "./adapter/fake"
-import { SessionService } from "./session-service"
+import { RESUME_PROMPT, SessionService } from "./session-service"
 import { messagePublic, NOTICE_PAYLOAD, previewText, sessionPublic, Store, type MessageRow } from "./store"
 
 function message(sessionId: string, overrides: Partial<MessageRow> = {}) {
@@ -64,8 +64,8 @@ describe("store writes", () => {
     const session = store.listSessions()[0]!
     expect(session.auto_title).toBe(1)
     const row = messagePublic(store.listMessages(session.id)[0]!) as { text: string; copy?: unknown }
-    expect(row.text).toBe("rudderd 已就绪。发一条消息试试。")
-    expect(row.copy).toEqual({ code: "welcome", text: "rudderd 已就绪。发一条消息试试。" })
+    expect(row.text).toBe("Rudder 已就绪。发送一条消息即可开始。")
+    expect(row.copy).toEqual({ code: "welcome", text: "Rudder 已就绪。发送一条消息即可开始。" })
     // Second review: the placeholder title rides as copy, so a non-Chinese phone does not open on 「示例会话」.
     expect(sessionPublic(session).titleCopy).toEqual({ code: "demo_title", text: "示例会话" })
     const renamed = store.patchSession(session.id, { title: "mine" })!
@@ -174,6 +174,53 @@ describe("store writes", () => {
     store.deleteSession(session.id)
     expect(seen.length).toBeGreaterThan(0)
     expect(seen.every(Boolean)).toBe(true)
+  })
+})
+
+describe("batched message removal", () => {
+  function fill(store: Store, sessionId: string, rows: number) {
+    store.transaction(() => {
+      for (let i = 0; i < rows; i++) store.insertMessage(message(sessionId))
+    })
+  }
+  const count = (store: Store, id: string) =>
+    (store.db.query("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?").get(id) as { n: number }).n
+
+  test("purgeMessagesYieldsBetweenBatches", async () => {
+    const store = new Store(":memory:")
+    const session = store.createSession()
+    fill(store, session.id, 20_000)
+    let yields = 0
+    const deleted = await store.purgeMessages(session.id, 0, { yieldControl: async () => { yields++ } })
+    expect(deleted).toBe(20_000)
+    expect(yields).toBeGreaterThan(1)
+    expect(count(store, session.id)).toBe(0)
+  })
+
+  test("purgeMessages with afterSeq keeps the head", async () => {
+    const store = new Store(":memory:")
+    const session = store.createSession()
+    fill(store, session.id, 500)
+    expect(await store.purgeMessages(session.id, 100)).toBe(400)
+    expect(count(store, session.id)).toBe(100)
+  })
+
+  test("anInterruptedDeleteIsFinishedAtStartup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-purge-"))
+    try {
+      const path = join(dir, "db.sqlite")
+      const first = new Store(path)
+      const session = first.createSession()
+      fill(first, session.id, 50)
+      first.db.query("DELETE FROM sessions WHERE id = ?").run(session.id)
+      first.db.close()
+      const reopened = new Store(path)
+      expect(count(reopened, session.id)).toBe(50)
+      await reopened.purgeOrphanMessages()
+      expect(count(reopened, session.id)).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -531,5 +578,498 @@ test("opening the db names a slash-command title after its first ordinary messag
     reopened.db.close()
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("opening the db renames sessions named after an attachment, never the user's own names", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-attachment-title-"))
+  try {
+    const path = join(dir, "rudder.db")
+    const first = new Store(path)
+    const session = (title: string, autoTitle: number, texts: string[]) => {
+      const row = first.createSession({ title: "x", agent: "codex" })
+      first.setAutoTitle(row.id, title, autoTitle)
+      for (const [index, text] of texts.entries()) first.insertMessage({ id: `${row.id}-${index}`, session_id: row.id, kind: "text", role: "user", text, payload: null, created_at: 1 })
+      return row.id
+    }
+    const named = session("📎 photo-1.jpg", 3, ["📎 photo-1.jpg\n滑不到最后一行"])
+    const old = session("📎 photo-1.jpg 三年级数学往后…", 0, ["📎 photo-1.jpg\n三年级数学往后再生成两章，开头不要了"])
+    const own = session("📎 票据", 0, ["📎 photo-1.jpg\n整理一下"])
+    const wordless = session("📎 photo-1.jpg", 3, ["📎 photo-1.jpg"])
+    const resumed = session("📎 photo-1.jpg", 4, ["📎 photo-1.jpg", RESUME_PROMPT, "登录页点不动"])
+    first.db.close()
+
+    const reopened = new Store(path)
+    expect(reopened.getSession(resumed)?.title).toBe("登录页点不动")
+    expect(reopened.getSession(wordless)?.auto_title).toBe(1)
+    const titles = [named, old, own, wordless].map((id) => reopened.getSession(id)?.title)
+    expect(titles).toEqual(["滑不到最后一行", "三年级数学往后再生成两章", "📎 票据", "📎 photo-1.jpg"])
+    reopened.db.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("oldDatabaseGainsTheColumn", () => {
+  const directory = mkdtempSync(join(tmpdir(), "rudder-member-column-"))
+  try {
+    const file = join(directory, "old.sqlite")
+    const old = new Database(file)
+    old.exec("CREATE TABLE devices (id TEXT PRIMARY KEY, session_key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at INTEGER NOT NULL)")
+    old.exec("CREATE TABLE introduction_tokens (token TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
+    old.close()
+    const store = new Store(file)
+    const columns = (table: string) => (store.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name)
+    expect(columns("devices")).toContain("account_member_id")
+    expect(columns("devices")).toContain("device_identity")
+    expect((store.db.query("PRAGMA index_list(devices)").all() as Array<{ name: string }>).map((row) => row.name)).toContain("devices_identity")
+    expect(columns("introduction_tokens")).toContain("member_id")
+    store.db.close()
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("a database older than push_platform gains the column, null for paired phones", () => {
+  const directory = mkdtempSync(join(tmpdir(), "rudder-platform-column-"))
+  try {
+    const file = join(directory, "old.sqlite")
+    const old = new Database(file)
+    old.exec("CREATE TABLE devices (id TEXT PRIMARY KEY, session_key TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at INTEGER NOT NULL)")
+    old.exec("INSERT INTO devices VALUES ('d', 'k', 'iPhone', 1)")
+    old.close()
+    const store = new Store(file)
+    expect(store.deviceByKey("k")?.push_platform).toBeNull()
+    // Rows from before the identity column match no identity.
+    expect(store.deviceByKey("k")?.device_identity).toBeNull()
+    expect(store.devicesWithIdentity("3F2504E0-4F89-11D3-9A0C-0305E82C3301", "phone")).toEqual([])
+    store.db.close()
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("a watch row keeps who invited it and only moves its relay counter forward", () => {
+  const store = new Store(":memory:")
+  store.putDevice({ id: "p1", session_key: "a".repeat(64), name: "iPhone", created_at: 1, push_token: null })
+  store.putDevice({ id: "w1", session_key: "b".repeat(64), name: "Watch", created_at: 2, push_token: null, kind: "watch", invited_by: "p1" })
+  expect(store.deviceById("w1")?.kind).toBe("watch")
+  expect(store.watchesInvitedBy("p1").map((row) => row.id)).toEqual(["w1"])
+  expect(store.acceptWatchCounter("w1", 5)).toBe(true)
+  expect(store.acceptWatchCounter("w1", 5)).toBe(false)
+  expect(store.acceptWatchCounter("w1", 4)).toBe(false)
+  expect(store.acceptWatchCounter("w1", 6)).toBe(true)
+  expect(store.acceptWatchCounter("p1", 99)).toBe(false)
+  expect(store.deviceById("w1")?.watch_relay_n).toBe(6)
+})
+
+test("the relay counter survives reopening the database", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-watch-counter-"))
+  try {
+    const path = join(dir, "store.db")
+    const first = new Store(path)
+    first.putDevice({ id: "w1", session_key: "b".repeat(64), name: "Watch", created_at: 2, push_token: null, kind: "watch", invited_by: "p1" })
+    expect(first.acceptWatchCounter("w1", 7)).toBe(true)
+    first.db.close()
+    const second = new Store(path)
+    expect(second.acceptWatchCounter("w1", 7)).toBe(false)
+    expect(second.acceptWatchCounter("w1", 8)).toBe(true)
+    second.db.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("turn limit ownership and stable row survive a database reopen", () => {
+  const directory = mkdtempSync(join(tmpdir(), "rudder-limit-"))
+  const path = join(directory, "state.sqlite")
+  let store = new Store(path)
+  try {
+    const id = store.createSession().id
+    const prompt = store.insertMessage(message(id, { role: "user" }))
+    const turn = store.createTurn(id, prompt.id)
+    const first = store.writeTurnLimit(id, turn.id)!
+    expect(store.writeTurnLimit(id, turn.id)).toBeNull()
+    store.writeTurnLimit(id, turn.id, { reservation: "cancelled" })
+    store.writeTurnLimit(id, turn.id, { resetsAt: 200 })
+    store.db.close()
+    store = new Store(path)
+    expect(store.currentTurnLimit(id)).toEqual({ turnId: turn.id, resetsAt: 200, action: "continue", reservation: "cancelled" })
+    expect(messagePublic(store.getMessage(first.id)!).limitRecovery).toEqual(store.currentTurnLimit(id))
+    store.createTurn(id, store.insertMessage(message(id, { role: "user" })).id)
+    expect(store.writeTurnLimit(id, turn.id, { resetsAt: 300 })).toBeNull()
+    expect(store.currentTurnLimit(id)).toBeUndefined()
+  } finally {
+    store.db.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("migration attaches an existing reservation to its original terminal row once", () => {
+  const directory = mkdtempSync(join(tmpdir(), "rudder-limit-migration-"))
+  const path = join(directory, "legacy.sqlite")
+  let store = new Store(path)
+  try {
+    const id = store.createSession().id
+    const turn = store.createTurn(id, store.insertMessage(message(id, { role: "user" })).id)
+    const plain = store.insertMessage(message(id, { text: "usage limit" }))
+    const terminal = store.insertMessage(message(id, { kind: "error", text: "Blocked", payload: JSON.stringify({ error: { code: "usage_limit" } }) }))
+    store.setLimitResume(id, turn.id, 900)
+    store.db.exec("ALTER TABLE session_turns DROP COLUMN limit_message_id")
+    store.db.close()
+    store = new Store(path)
+    expect(store.currentTurnLimit(id)).toEqual({ turnId: turn.id, resetsAt: 900, action: "continue", reservation: "armed" })
+    expect(store.getTurn(turn.id)?.limit_message_id).toBe(terminal.id)
+    expect(store.getMessage(terminal.id)?.seq).toBe(terminal.seq)
+    expect(store.getMessage(plain.id)).toMatchObject({ text: "usage limit", payload: null })
+    expect(store.listMessages(id)).toHaveLength(3)
+  } finally {
+    store.db.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test("a recovery receipt survives retention and permits a single delivery of the committed turn", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-recovery-receipt-"))
+  const path = join(dir, "store.db")
+  const identity = { sessionId: "s", deviceId: "daemon:limit", clientMessageId: "limit-recovery/source", requestHash: "claim" }
+  try {
+    const store = new Store(path)
+    store.putSend(identity, { turn: { id: "continued" }, recovery: { agent: "codex", delivery: "pending" } })
+    store.db.exec("UPDATE message_sends SET updated_at = 0")
+    store.db.close()
+    const restored = new Store(path)
+    try {
+      expect(restored.beginRecoveryDelivery("s", identity.clientMessageId, "other")).toBe(false)
+      expect(restored.beginRecoveryDelivery("s", identity.clientMessageId, "continued")).toBe(true)
+      expect(restored.beginRecoveryDelivery("s", identity.clientMessageId, "continued")).toBe(false)
+      expect(JSON.parse(restored.getSend(identity)!.result)).toMatchObject({ recovery: { agent: "codex", delivery: "started" } })
+    } finally { restored.db.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("a generation submission claim survives restart and can only advance once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-generation-claim-"))
+  try {
+    const path = join(dir, "store.db")
+    const first = new Store(path)
+    const pending = first.createTurn("session", "prompt", "device-message", true)
+    const legacy = first.createTurn("legacy", "prompt", undefined)
+    expect(first.getTurn(pending.id)?.generation_delivery).toBe("pending")
+    expect(first.getTurn(legacy.id)?.generation_delivery).toBeNull()
+    first.db.close()
+    const restored = new Store(path)
+    try {
+      expect(restored.claimGenerationSubmission(pending.id)).toBe(true)
+      expect(restored.claimGenerationSubmission(pending.id)).toBe(false)
+      expect(restored.claimGenerationSubmission(legacy.id)).toBe(false)
+      expect(restored.getTurn(pending.id)?.generation_delivery).toBe("submitted")
+    } finally { restored.db.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("the watch directory keeps old pending sessions and spends only the remaining slots on running and recent done", () => {
+  const store = new Store(":memory:")
+  try {
+    store.db.exec(`WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM rows WHERE i < 5000)
+      INSERT INTO sessions(id, title, status, agent, updated_at, archived)
+      SELECT 's'||i, 's'||i, CASE WHEN i < 3 THEN 'running' ELSE 'idle' END, 'fake', i, i = 5000 FROM rows`)
+    expect(store.watchHomeRows(["s4", "s5000"], false, 4995, 20, 3).map(row => row.id))
+      .toEqual(["s4", "s2", "s1", "s4999", "s4998", "s4997"])
+    expect(store.watchHomeRows(["s4"], false, 4995, 2, 3).map(row => row.id)).toEqual(["s4", "s2"])
+    expect(store.countOpenSessions(new Set(["s4", "s5000", "missing"]))).toBe(1)
+  } finally {
+    store.db.close()
+  }
+})
+
+test("seen_account_letters persists across reopens and prunes expired hashes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-seen-letters-"))
+  try {
+    const path = join(dir, "store.db")
+    const first = new Store(path)
+    first.markLetterSeen("hash-active", 1_000_000 + 600_000, 1_000_000)
+    first.markLetterSeen("hash-short", 1_000_000 + 1_000, 1_000_000)
+    expect(first.hasSeenLetter("hash-active", 1_000_500)).toBe(true)
+    expect(first.hasSeenLetter("hash-short", 1_000_500)).toBe(true)
+    expect(first.hasSeenLetter("hash-short", 1_001_000)).toBe(false)
+    first.db.close()
+
+    const reopened = new Store(path)
+    try {
+      expect(reopened.hasSeenLetter("hash-active", 1_001_000)).toBe(true)
+      // Marking a new letter prunes rows whose expires_at <= now.
+      reopened.markLetterSeen("hash-next", 1_001_000 + 600_000, 1_001_000)
+      expect(reopened.db.query("SELECT hash FROM seen_account_letters ORDER BY hash").all()).toEqual([
+        { hash: "hash-active" },
+        { hash: "hash-next" },
+      ])
+    } finally {
+      reopened.db.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("listScheduled orders same-time jobs by created_at then id and claimScheduled isolates targets", () => {
+  const store = new Store(":memory:")
+  try {
+    const a = store.createSession()
+    const b = store.createSession()
+    const fireAt = 1_900_000_000_000
+    // Insert out of creation order to verify deterministic tie-break on created_at then id.
+    store.insertScheduled({ id: "a3", session_id: a.id, text: "Continue refactor", fire_at: fireAt, created_at: fireAt - 10_000 })
+    store.insertScheduled({ id: "a2", session_id: a.id, text: "Continue refactor", fire_at: fireAt, created_at: fireAt - 20_000 })
+    store.insertScheduled({ id: "a1", session_id: a.id, text: "Continue refactor", fire_at: fireAt, created_at: fireAt - 30_000 })
+    store.insertScheduled({ id: "b2", session_id: b.id, text: "Fix errors", fire_at: fireAt, created_at: fireAt - 15_000 })
+    store.insertScheduled({ id: "b1", session_id: b.id, text: "Fix errors", fire_at: fireAt, created_at: fireAt - 25_000 })
+
+    expect(store.listScheduled(a.id).map((row) => row.id)).toEqual(["a1", "a2", "a3"])
+    expect(store.listScheduled(b.id).map((row) => row.id)).toEqual(["b1", "b2"])
+    expect(store.listScheduled().map((row) => row.id)).toEqual(["a1", "b1", "a2", "b2", "a3"])
+
+    const cancelled = store.claimScheduled("a2", "cancelled")
+    expect(cancelled?.status).toBe("cancelled")
+    expect(store.listScheduled(a.id).filter((row) => row.status === "pending").map((row) => row.id)).toEqual(["a1", "a3"])
+    expect(store.listScheduled(b.id).filter((row) => row.status === "pending").map((row) => row.id)).toEqual(["b1", "b2"])
+  } finally {
+    store.db.close()
+  }
+})
+
+describe("push_scope and push_endpoint deduplication", () => {
+  test("pushScope creates once and persists across reopen", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-push-scope-"))
+    try {
+      const path = join(dir, "store.db")
+      const first = new Store(path)
+      const scope = first.pushScope()
+      expect(scope.length).toBeGreaterThanOrEqual(16)
+      expect(scope).toMatch(/^[0-9a-f]{32}$/)
+      expect(first.pushScope()).toBe(scope)
+      first.db.close()
+
+      const reopened = new Store(path)
+      try {
+        expect(reopened.pushScope()).toBe(scope)
+      } finally {
+        reopened.db.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("pushScope rotates a persisted legacy base64url scope to hex and clears existing push_endpoint values", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-push-scope-migrate-"))
+    try {
+      const path = join(dir, "store.db")
+      const store = new Store(path)
+      store.putDevice({ id: "d1", session_key: "11".repeat(32), name: "iPhone", created_at: 100, push_token: "t-1" })
+      store.setDevicePushEndpoint("d1", "t-1", "ep-legacy", "claim")
+      store.db.query("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run("push_scope", "fGeHUWdW9pOfYrDydaTzXA")
+
+      const rotated = store.pushScope()
+      expect(rotated).toMatch(/^[0-9a-f]{32}$/)
+      expect(rotated).not.toBe("fGeHUWdW9pOfYrDydaTzXA")
+      expect(store.deviceById("d1")?.push_endpoint).toBeNull()
+      expect(store.deviceById("d1")?.push_token).toBe("t-1")
+      expect(store.deviceById("d1")?.session_key).toBe("11".repeat(32))
+      store.db.close()
+
+      const reopened = new Store(path)
+      try {
+        expect(reopened.pushScope()).toBe(rotated)
+      } finally {
+        reopened.db.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("setDevicePushToken clears push_endpoint only when ticket changes; clearDevicePushToken clears push_endpoint", () => {
+    const store = new Store(":memory:")
+    try {
+      store.putDevice({ id: "d1", session_key: "k1", name: "iPhone", created_at: 100, push_token: "ticket-1" })
+      store.setDevicePushEndpoint("d1", "ticket-1", "ep-1", "claim")
+      expect(store.deviceById("d1")?.push_endpoint).toBe("ep-1")
+
+      // Re-registering the identical ticket keeps push_endpoint intact.
+      store.setDevicePushToken("k1", "ticket-1")
+      expect(store.deviceById("d1")?.push_endpoint).toBe("ep-1")
+
+      // Rotating the ticket clears push_endpoint so it is re-resolved.
+      store.setDevicePushToken("k1", "ticket-2")
+      expect(store.deviceById("d1")?.push_endpoint).toBeNull()
+
+      store.setDevicePushEndpoint("d1", "ticket-2", "ep-2", "claim")
+      expect(store.clearDevicePushToken("d1", "wrong-ticket")).toBe(false)
+      expect(store.deviceById("d1")?.push_endpoint).toBe("ep-2")
+      expect(store.clearDevicePushToken("d1", "ticket-2")).toBe(true)
+      expect(store.deviceById("d1")?.push_token).toBeNull()
+      expect(store.deviceById("d1")?.push_endpoint).toBeNull()
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("setDevicePushEndpoint claim preserves superseded device row and session_key while clearing its push state, and ignores stale tickets", () => {
+    const store = new Store(":memory:")
+    try {
+      store.putDevice({ id: "old", session_key: "k-old", name: "Old", created_at: 100, push_token: "t-old", live_start: '{"token":"aa"}' })
+      store.putDevice({ id: "new", session_key: "k-new", name: "New", created_at: 200, push_token: "t-new" })
+      expect(store.setDevicePushEndpoint("old", "t-old", "ep-shared", "claim")).toEqual([])
+
+      // Stale ticket mismatch does not claim or touch existing owner.
+      expect(store.setDevicePushEndpoint("new", "t-wrong", "ep-shared", "claim")).toEqual([])
+      expect(store.deviceById("old")?.push_endpoint).toBe("ep-shared")
+
+      const superseded = store.setDevicePushEndpoint("new", "t-new", "ep-shared", "claim")
+      expect(superseded.map((d) => ({ id: d.id, push_token: d.push_token }))).toEqual([{ id: "old", push_token: "t-old" }])
+
+      const oldRow = store.deviceById("old")!
+      expect(oldRow.session_key).toBe("k-old")
+      expect(oldRow.push_token).toBeNull()
+      expect(oldRow.live_start).toBeNull()
+      expect(oldRow.push_endpoint).toBeNull()
+
+      const newRow = store.deviceById("new")!
+      expect(newRow.push_endpoint).toBe("ep-shared")
+      expect(newRow.push_token).toBe("t-new")
+    } finally {
+      store.db.close()
+    }
+  })
+
+  test("setDevicePushEndpoint backfill keeps the most recently active row regardless of backfill call order", () => {
+    for (const order of [["old", "recent"], ["recent", "old"]] as const) {
+      const store = new Store(":memory:")
+      try {
+        store.putDevice({ id: "old", session_key: "k-old", name: "Old", created_at: 100, last_seen_at: 500, push_token: "t-old" })
+        store.putDevice({ id: "recent", session_key: "k-recent", name: "Recent", created_at: 200, last_seen_at: 900, push_token: "t-recent" })
+
+        const firstId = order[0]
+        const secondId = order[1]
+        const firstToken = firstId === "old" ? "t-old" : "t-recent"
+        const secondToken = secondId === "old" ? "t-old" : "t-recent"
+
+        const sup1 = store.setDevicePushEndpoint(firstId, firstToken, "ep-same", "backfill")
+        expect(sup1).toEqual([])
+        const sup2 = store.setDevicePushEndpoint(secondId, secondToken, "ep-same", "backfill")
+        expect(sup2.map((d) => d.id)).toEqual(["old"])
+
+        expect(store.deviceById("recent")?.push_token).toBe("t-recent")
+        expect(store.deviceById("recent")?.push_endpoint).toBe("ep-same")
+        expect(store.deviceById("old")?.push_token).toBeNull()
+        expect(store.deviceById("old")?.push_endpoint).toBeNull()
+      } finally {
+        store.db.close()
+      }
+    }
+  })
+
+  test("DeviceRepository in-memory cache tracks puts, renames, touches, watch counters, deletes, and manual invalidation", () => {
+    const store = new Store(":memory:")
+    try {
+      const rev0 = store.devicesRevision
+      store.putDevice({ id: "d1", session_key: "k1", name: "Phone", created_at: 100, push_token: null, kind: "phone" })
+      store.putDevice({ id: "w1", session_key: "kw", name: "Watch", created_at: 200, push_token: null, kind: "watch", watch_relay_n: 1 })
+      expect(store.devicesRevision).toBeGreaterThan(rev0)
+      expect(store.deviceById("d1")?.name).toBe("Phone")
+      expect(store.deviceByKey("k1")?.id).toBe("d1")
+      expect(store.listDevices()).toHaveLength(2)
+
+      store.renameDevice("d1", "New Phone")
+      expect(store.deviceById("d1")?.name).toBe("New Phone")
+      expect(store.deviceByKey("k1")?.name).toBe("New Phone")
+
+      store.touchDevice("k1", 555)
+      expect(store.deviceById("d1")?.last_seen_at).toBe(555)
+
+      expect(store.acceptWatchCounter("w1", 2)).toBe(true)
+      expect(store.acceptWatchCounter("w1", 2)).toBe(false)
+      expect(store.deviceById("w1")?.watch_relay_n).toBe(2)
+
+      store.db.query("UPDATE devices SET name = 'SQL Edited' WHERE id = 'd1'").run()
+      expect(store.deviceById("d1")?.name).toBe("New Phone")
+      store.invalidateDevicesCache()
+      expect(store.deviceById("d1")?.name).toBe("SQL Edited")
+
+      store.deleteDevice("d1")
+      expect(store.deviceById("d1")).toBeNull()
+      expect(store.deviceByKey("k1")).toBeNull()
+      expect(store.listDevices().map((d) => d.id)).toEqual(["w1"])
+    } finally {
+      store.db.close()
+    }
+  })
+})
+
+test("store writes meta.schema_epoch = 0 once and keeps an existing value", () => {
+  const root = mkdtempSync(join(tmpdir(), "rudder-schema-epoch-"))
+  const path = join(root, "store.sqlite")
+  try {
+    let store = new Store(path)
+    expect(store.schemaEpoch()).toBe(0)
+    store.setMeta("schema_epoch", "3")
+    store.db.close()
+    store = new Store(path)
+    expect(store.schemaEpoch()).toBe(3)
+    store.db.close()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("switchSessionAgent clears context usage and updates context_changed_at", () => {
+  const store = new Store(":memory:")
+  try {
+    const session = store.createSession({ title: "Switch", agent: "claude", model: "sonnet" })
+    store.recordUsage(session.id, { turnId: "t1", agent: "claude", model: "sonnet" }, { inputTokens: 100, outputTokens: 20, contextObservedAt: Date.now(), contextUsed: 180_000, contextSize: 200_000 })
+    const before = store.getSession(session.id)!
+    expect(JSON.parse(before.usage!)).toMatchObject({ contextUsed: 180_000, contextSize: 200_000 })
+    const switched = store.switchSessionAgent(
+      session.id,
+      { agent: "codex", model: "o3", permissionMode: "ask" },
+      { id: crypto.randomUUID(), text: "Switched", payload: JSON.stringify({ notice: true }) },
+    )!
+    const afterUsage = JSON.parse(switched.session.usage!)
+    expect(afterUsage.contextUsed).toBeUndefined()
+    expect(afterUsage.contextSize).toBeUndefined()
+    expect(afterUsage.contextObservedAt).toBeUndefined()
+    expect(switched.session.context_changed_at).toBeGreaterThan(0)
+    // Subsequent token-only usage update must not revive the prior agent's context gauge.
+    store.recordUsage(session.id, { turnId: "t2", agent: "codex", model: "o3" }, { inputTokens: 50, outputTokens: 10 })
+    const afterUsage2 = JSON.parse(store.getSession(session.id)!.usage!)
+    expect(afterUsage2.contextUsed).toBeUndefined()
+    expect(afterUsage2.contextSize).toBeUndefined()
+  } finally {
+    store.db.close()
+  }
+})
+
+test("migrateSync rebuilds drifted sync triggers at user_version >= 1", () => {
+  const root = mkdtempSync(join(tmpdir(), "rudder-sync-trigger-drift-"))
+  const path = join(root, "store.sqlite")
+  try {
+    let store = new Store(path)
+    // Simulate a legacy sync_session_update trigger missing newly added columns.
+    store.db.exec("DROP TRIGGER sync_session_update")
+    store.db.exec(`
+      CREATE TRIGGER sync_session_update AFTER UPDATE ON sessions
+        WHEN NEW.version IS OLD.version AND (NEW.title IS NOT OLD.title) BEGIN
+          UPDATE sync_counters SET value = value + 1 WHERE name = 'session_version';
+          UPDATE sessions SET version = (SELECT value FROM sync_counters WHERE name = 'session_version') WHERE id = NEW.id;
+      END;
+    `)
+    store.db.close()
+    store = new Store(path)
+    const row = store.db.query("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'sync_session_update'").get() as { sql: string }
+    expect(row.sql).toContain("NEW.parent_session_id IS NOT OLD.parent_session_id")
+    store.db.close()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

@@ -1,0 +1,73 @@
+{
+  "initialize": {
+    "protocolVersion": 1,
+    "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.13" },
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
+      "sessionCapabilities": { "resume": {}, "close": {}, "load": {}, "list": {} }
+    },
+    "authMethods": [{ "id": "oauth-personal", "name": "Log in with Google" }]
+  },
+  "newSession": {
+    "modes": {
+      "currentModeId": "default",
+      "availableModes": [
+        { "id": "default", "name": "Default" },
+        { "id": "accept-edits", "name": "Accept edits" },
+        { "id": "auto", "name": "Auto" },
+        { "id": "plan", "name": "Plan" }
+      ]
+    },
+    "configOptions": [
+      { "id": "model", "category": "model", "type": "select", "currentValue": "test-pro", "options": [
+        { "value": "test-pro", "name": "Test Pro" }, { "value": "test-fast", "name": "Test Fast" }
+      ] },
+      { "id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "medium", "options": [
+        { "value": "medium", "name": "Medium" }, { "value": "high", "name": "High" }
+      ] }
+    ]
+  },
+  "resumeResult": {
+    "modes": {
+      "currentModeId": "default",
+      "availableModes": [
+        { "id": "default", "name": "Default" },
+        { "id": "accept-edits", "name": "Accept edits" },
+        { "id": "auto", "name": "Auto" },
+        { "id": "plan", "name": "Plan" }
+      ]
+    },
+    "configOptions": [
+      { "id": "model", "category": "model", "type": "select", "currentValue": "test-pro", "options": [
+        { "value": "test-pro", "name": "Test Pro" }, { "value": "test-fast", "name": "Test Fast" }
+      ] },
+      { "id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "medium", "options": [
+        { "value": "medium", "name": "Medium" }, { "value": "high", "name": "High" }
+      ] }
+    ]
+  },
+  "turns": {
+    "approve": [
+      { "request": { "method": "session/request_permission", "params": {
+        "toolCall": { "toolCallId": "approve", "title": "Run echo", "kind": "execute", "status": "pending" },
+        "options": [{ "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" }]
+      } } },
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "All " } } },
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done." } } },
+      { "result": { "stopReason": "end_turn" } }
+    ],
+    "deny": [
+      { "request": { "method": "session/request_permission", "params": {
+        "toolCall": { "toolCallId": "deny", "title": "Run echo", "kind": "execute", "status": "pending" },
+        "options": [{ "optionId": "reject_once", "kind": "reject_once", "name": "Deny" }]
+      } } },
+      { "result": { "stopReason": "cancelled" } }
+    ],
+    "cancel": [
+      { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Working." } } },
+      { "waitCancel": true },
+      { "result": { "stopReason": "cancelled" } }
+    ]
+  }
+}

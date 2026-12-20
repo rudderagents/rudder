@@ -60,11 +60,17 @@ export function ensureTlsMaterial(dir: string, options: CertificateOptions = {})
   } catch (error) {
     throw new Error(
       `rudderd TLS material in ${dir} is unusable (${error instanceof Error ? error.message : String(error)}). ` +
-        `Delete ${CERT_FILE} and ${KEY_FILE} to generate a new certificate; paired phones must then re-pair.`,
+        `Delete ${CERT_FILE} and ${KEY_FILE} to generate a new certificate; paired devices must then re-pair.`,
     )
   }
   const fingerprint = createHash("sha256").update(x509.raw).digest("hex")
   return { cert, key, fingerprint, certPath, keyPath, created }
+}
+
+function sanitizeSanEntry(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed || /[\r\n,=]/.test(trimmed)) return null
+  return trimmed
 }
 
 function generateCertificate(dir: string, certPath: string, keyPath: string, options: CertificateOptions) {
@@ -75,49 +81,60 @@ function generateCertificate(dir: string, certPath: string, keyPath: string, opt
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
   })
-  const keyTmp = `${keyPath}.tmp`
-  const certTmp = `${certPath}.tmp`
+  const suffix = `${process.pid}.tmp`
+  const keyTmp = `${keyPath}.${suffix}`
+  const certTmp = `${certPath}.${suffix}`
   rmSync(keyTmp, { force: true })
-  writeFileSync(keyTmp, privateKey, { mode: 0o600 })
-  const ips = ["127.0.0.1", ...(options.sanIPs ?? hostCandidates().map((c) => c.address))]
-  const names = ["localhost", ...(options.sanNames ?? [])]
-  if ((options.generator ?? (isWindows() ? "builtin" : "openssl")) === "builtin") {
-    const pem = selfSignedCertificate({
-      privateKeyPem: privateKey,
-      commonName: "rudderd",
-      dnsNames: [...new Set(names)],
-      ipAddresses: [...new Set(ips)],
-      days: VALID_DAYS,
-    })
-    writeFileSync(certTmp, pem, { mode: 0o644 })
+  rmSync(certTmp, { force: true })
+  try {
+    writeFileSync(keyTmp, privateKey, { mode: 0o600 })
+    const ips = ["127.0.0.1", ...(options.sanIPs ?? hostCandidates().map((c) => c.address))]
+      .map(sanitizeSanEntry)
+      .filter((entry): entry is string => entry !== null)
+    const names = ["localhost", ...(options.sanNames ?? [])]
+      .map(sanitizeSanEntry)
+      .filter((entry): entry is string => entry !== null)
+    if ((options.generator ?? (isWindows() ? "builtin" : "openssl")) === "builtin") {
+      const pem = selfSignedCertificate({
+        privateKeyPem: privateKey,
+        commonName: "rudderd",
+        dnsNames: [...new Set(names)],
+        ipAddresses: [...new Set(ips)],
+        days: VALID_DAYS,
+      })
+      writeFileSync(certTmp, pem, { mode: 0o644 })
+      renameSync(keyTmp, keyPath)
+      renameSync(certTmp, certPath)
+      return
+    }
+    const san = [...[...new Set(names)].map((name) => `DNS:${name}`), ...[...new Set(ips)].map((ip) => `IP:${ip}`)].join(",")
+    const result = Bun.spawnSync([
+      openssl, "req", "-new", "-x509", "-sha256",
+      "-key", keyTmp, "-out", certTmp, "-days", String(VALID_DAYS),
+      "-subj", "/CN=rudderd",
+      "-addext", `subjectAltName=${san}`,
+      // No keyUsage: without keyCertSign, desktop TLS stacks refuse the cert as its own trust anchor (curl --cacert).
+      "-addext", "basicConstraints=critical,CA:FALSE",
+    ], { stdout: "pipe", stderr: "pipe" })
+    if (result.exitCode !== 0 || !existsSync(certTmp)) {
+      throw new Error(
+        `rudderd could not create its TLS certificate with ${openssl} (exit ${result.exitCode}): ` +
+          `${result.stderr.toString().trim() || "no output"}. Install openssl or set RUDDER_TLS=0 for local-only dev.`,
+      )
+    }
     renameSync(keyTmp, keyPath)
     renameSync(certTmp, certPath)
-    return
-  }
-  const san = [...[...new Set(names)].map((name) => `DNS:${name}`), ...[...new Set(ips)].map((ip) => `IP:${ip}`)].join(",")
-  const result = Bun.spawnSync([
-    openssl, "req", "-new", "-x509", "-sha256",
-    "-key", keyTmp, "-out", certTmp, "-days", String(VALID_DAYS),
-    "-subj", "/CN=rudderd",
-    "-addext", `subjectAltName=${san}`,
-    // No keyUsage: without keyCertSign, desktop TLS stacks refuse the cert as its own trust anchor (curl --cacert).
-    "-addext", "basicConstraints=critical,CA:FALSE",
-  ], { stdout: "pipe", stderr: "pipe" })
-  if (result.exitCode !== 0 || !existsSync(certTmp)) {
+  } finally {
     rmSync(keyTmp, { force: true })
     rmSync(certTmp, { force: true })
-    throw new Error(
-      `rudderd could not create its TLS certificate with ${openssl} (exit ${result.exitCode}): ` +
-        `${result.stderr.toString().trim() || "no output"}. Install openssl or set RUDDER_TLS=0 for local-only dev.`,
-    )
   }
-  renameSync(keyTmp, keyPath)
-  renameSync(certTmp, certPath)
 }
 
 export type HostCandidate = { address: string; iface: string; kind: "lan" | "tailscale" }
 
 type InterfaceMap = ReturnType<typeof networkInterfaces>
+
+const NON_WINDOWS_VIRTUAL = /^(bridge|vmnet|vboxnet|docker|veth(?![a-z])|utun|awdl|llw|anpi|lo|virbr|br-|cni|flannel|kube|podman|feth|zt|wg|tun|tap)/i
 
 /** Non-loopback IPv4 addresses a phone could use to reach this machine, LAN (en*) first. */
 export function hostCandidates(interfaces: InterfaceMap = networkInterfaces(), platform: NodeJS.Platform = process.platform): HostCandidate[] {
@@ -125,7 +142,12 @@ export function hostCandidates(interfaces: InterfaceMap = networkInterfaces(), p
   for (const [iface, entries] of Object.entries(interfaces)) {
     for (const entry of entries ?? []) {
       if (entry.family !== "IPv4" || entry.internal || entry.address.startsWith("169.254.")) continue
-      out.push({ address: entry.address, iface, kind: isTailscale(entry.address) ? "tailscale" : "lan" })
+      if (isTailscale(entry.address)) {
+        out.push({ address: entry.address, iface, kind: "tailscale" })
+        continue
+      }
+      if (!isWindows(platform) && (NON_WINDOWS_VIRTUAL.test(iface) || isBenchmarkAddress(entry.address))) continue
+      out.push({ address: entry.address, iface, kind: "lan" })
     }
   }
   // Windows names adapters "Wi-Fi", "Ethernet", "以太网"; its Hyper-V / WSL / VM host adapters carry private
@@ -153,7 +175,25 @@ export function linkHosts(bindHost: string, advertised: string, tailnetName: str
   return isTailscale(advertised) ? [tailnetName] : [advertised, tailnetName]
 }
 
+/**
+ * The hosts hello advertises, without ports (C9): every LAN IPv4 address in `hostCandidates` order (read per hello,
+ * so a changed network shows up at once), then the MagicDNS name over TLS. Never a 100.64.0.0/10 address: iOS ATS
+ * refuses IP literals there. An explicit bind advertises only itself (its MagicDNS name when it is a tailnet IP).
+ */
+export function helloHosts(bindHost: string, candidates: HostCandidate[], tailnetName: string | null, tls: boolean): string[] {
+  const name = tls && tailnetName ? [tailnetName] : []
+  const hosts = bindHost === "0.0.0.0" || bindHost === "::"
+    ? [...candidates.filter((c) => c.kind === "lan").map((c) => c.address), ...name]
+    : isTailscale(bindHost) ? name : [bindHost]
+  return [...new Set(hosts)]
+}
+
 function isTailscale(address: string): boolean {
   const [a, b] = address.split(".").map(Number)
   return a === 100 && b >= 64 && b <= 127
+}
+
+function isBenchmarkAddress(address: string): boolean {
+  const [a, b] = address.split(".").map(Number)
+  return a === 198 && (b === 18 || b === 19)
 }

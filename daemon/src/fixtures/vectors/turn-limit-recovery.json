@@ -1,0 +1,79 @@
+[
+  {
+    "legacy": {
+      "v": 1,
+      "id": "event",
+      "type": "event",
+      "name": "message.append",
+      "payload": {
+        "id": "limit-row",
+        "sessionId": "session",
+        "seq": 2,
+        "rev": 2,
+        "kind": "text",
+        "role": "assistant",
+        "text": "Usage limit reached.",
+        "inTurn": "turn",
+        "createdAt": 1700000000000
+      }
+    },
+    "row": {
+      "id": "limit-row",
+      "session_id": "session",
+      "turn_id": "turn",
+      "seq": 2,
+      "rev": 2,
+      "role": "assistant",
+      "kind": "text",
+      "text": "Usage limit reached.",
+      "payload": "{\"notice\":true}",
+      "created_at": 1700000000000
+    },
+    "limitRecovery": {
+      "turnId": "turn",
+      "action": "continue",
+      "reservation": "none"
+    }
+  },
+  {
+    "legacy": {
+      "v": 1,
+      "id": "event",
+      "type": "event",
+      "name": "message.append",
+      "payload": {
+        "id": "limit-row",
+        "sessionId": "session",
+        "seq": 2,
+        "rev": 3,
+        "kind": "error",
+        "role": "assistant",
+        "text": "Error: usage limit",
+        "inTurn": "turn",
+        "createdAt": 1700000000000,
+        "error": {
+          "code": "usage_limit",
+          "resetsAt": 1800000000000
+        }
+      }
+    },
+    "row": {
+      "id": "limit-row",
+      "session_id": "session",
+      "turn_id": "turn",
+      "seq": 2,
+      "rev": 3,
+      "role": "assistant",
+      "kind": "error",
+      "text": "Error: usage limit",
+      "payload": "{\"error\":{\"code\":\"usage_limit\",\"resetsAt\":1800000000000}}",
+      "created_at": 1700000000000
+    },
+    "limitRecovery": {
+      "turnId": "turn",
+      "resetsAt": 1800000000000,
+      "action": "continue",
+      "reservation": "none"
+    }
+  }
+]

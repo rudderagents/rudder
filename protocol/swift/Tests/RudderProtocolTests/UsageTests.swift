@@ -9,6 +9,51 @@ private func totals(_ input: Int, _ output: Int, cacheRead: Int = 0, cacheWrite:
 }
 
 struct UsageTests {
+    @Test func contextObservationTimeIsOptional() throws {
+        let usage = RudderUsage(json: try RudderJSON.decodeData(Data(#"{"contextUsed":0,"contextObservedAt":123}"#.utf8)))
+        #expect(usage.contextObservedAt == 123)
+        #expect(usage.contextUsed == 0)
+        #expect(RudderUsage(json: nil).contextObservedAt == nil)
+    }
+
+    @Test func parsesByHourAndDropsBadHours() throws {
+        let fields = #""inputTokens":210,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0"#
+        let data = Data(#"""
+        {"totals":{\#(fields)},"byHour":[
+            {"hour":0,\#(fields)},{"hour":23,\#(fields)},{"hour":24,\#(fields)},{"hour":-1,\#(fields)},
+            {"hour":1.5,\#(fields)},{"hour":"1",\#(fields)},{"hour":true,\#(fields)},{"hour":1e30,\#(fields)},
+            {"hour":2},{\#(fields)}
+        ]}
+        """#.utf8)
+        let summary = try #require(UsageSummary(json: RudderJSON.decodeData(data)))
+        #expect(summary.byHour?.map(\.hour) == [0, 23])
+        #expect(summary.byHour?.first?.totals.inputTokens == 210)
+    }
+
+    @Test func summaryWithoutByHourKeepsNil() throws {
+        let data = Data("""
+        {"totals":{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,
+          "reasoningTokens":0,"costPartial":false,"turns":0,"sessions":0},"byDay":[],"byAgent":[],"byModel":[]}
+        """.utf8)
+        let summary = try #require(UsageSummary(json: RudderJSON.decodeData(data)))
+        #expect(summary.byHour == nil)
+        #expect(try JSONDecoder().decode(UsageSummary.self, from: data).byHour == nil)
+    }
+
+    @Test func mergeSumsByHour() {
+        let a = UsageSummary(byHour: [UsageHour(hour: 9, totals: totals(10, 0, cost: 2))])
+        let b = UsageSummary(byHour: [
+            UsageHour(hour: 9, totals: totals(5, 0, cost: nil)),
+            UsageHour(hour: 1, totals: totals(1, 0, cost: nil)),
+        ])
+        let merged = UsageSummary.merge([a, b, UsageSummary()])
+        #expect(merged.byHour?.map { [$0.hour, $0.totals.inputTokens] } == [[1, 1], [9, 15]])
+        #expect(merged.byHour?.last?.totals.costUsd == 2)
+        #expect(merged.byHour?.last?.totals.costPartial == true)
+        #expect(UsageSummary.merge([UsageSummary(), UsageSummary()]).byHour == nil)
+        #expect(UsageSummary.merge([UsageSummary(), UsageSummary(byHour: [])]).byHour == [])
+    }
+
     @Test func parsesSummaryKeepingNullCostApartFromZero() throws {
         let data = Data("""
         {"machine":{"name":"mac-studio"},"generatedAt":1792600000000,"range":{"from":1792540800000,"to":null},
@@ -167,5 +212,42 @@ struct UsageTests {
         // A cache from before v53 has no `limits` key.
         let old = try JSONDecoder().decode(UsageSummary.self, from: Data(#"{"totals":{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"costPartial":false,"turns":0,"sessions":0},"byDay":[],"byAgent":[],"byModel":[]}"#.utf8))
         #expect(old.limits == nil)
+    }
+
+    @Test func tokenAndMergeArithmeticSaturatesInsteadOfTrapping() {
+        let large = UsageTotals(
+            inputTokens: Int.max - 10,
+            outputTokens: 50,
+            cacheReadTokens: Int.max - 5,
+            cacheWriteTokens: 100,
+            reasoningTokens: Int.max - 1,
+            costUsd: nil,
+            costPartial: false,
+            turns: Int.max - 2,
+            sessions: Int.max - 3
+        )
+        #expect(large.tokens == Int.max)
+        #expect((large.hitRate ?? -1) > 0.49 && (large.hitRate ?? 2) < 0.51)
+
+        let extra = UsageTotals(
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheReadTokens: 100,
+            cacheWriteTokens: 30,
+            reasoningTokens: 50,
+            costUsd: 1.5,
+            costPartial: false,
+            turns: 10,
+            sessions: 10
+        )
+        let merged = large.merged(with: extra)
+        #expect(merged.inputTokens == Int.max)
+        #expect(merged.outputTokens == 70)
+        #expect(merged.cacheReadTokens == Int.max)
+        #expect(merged.cacheWriteTokens == 130)
+        #expect(merged.reasoningTokens == Int.max)
+        #expect(merged.turns == Int.max)
+        #expect(merged.sessions == Int.max)
+        #expect(merged.tokens == Int.max)
     }
 }

@@ -4,11 +4,12 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { connect } from "node:tls"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createFakeAdapter } from "./adapter/fake"
 import { invokeFrame } from "./protocol"
 import { startServer } from "./server"
 import { Store } from "./store"
 import { X509Certificate } from "node:crypto"
-import { CERT_FILE, KEY_FILE, advertisedHost, certificateFingerprint, ensureTlsMaterial, hostCandidates, linkHosts } from "./tls"
+import { CERT_FILE, KEY_FILE, advertisedHost, certificateFingerprint, ensureTlsMaterial, helloHosts, hostCandidates, linkHosts } from "./tls"
 
 // The link names the platform it was printed on (win32 / darwin only).
 const OS = process.platform === "win32" || process.platform === "darwin" ? `&os=${process.platform}` : ""
@@ -188,7 +189,7 @@ describe("advertised host", () => {
   const interfaces = {
     lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
     utun4: [{ address: "100.101.7.9", family: "IPv4", internal: false }],
-    bridge0: [{ address: "192.168.64.1", family: "IPv4", internal: false }],
+    eth0: [{ address: "192.168.64.1", family: "IPv4", internal: false }],
     en0: [
       { address: "fe80::1", family: "IPv6", internal: false },
       { address: "192.168.1.23", family: "IPv4", internal: false },
@@ -197,9 +198,26 @@ describe("advertised host", () => {
   } as unknown as Parameters<typeof hostCandidates>[0]
 
   test("lists LAN first and flags Tailscale", () => {
-    expect(hostCandidates(interfaces)).toEqual([
+    expect(hostCandidates(interfaces, "darwin")).toEqual([
       { address: "192.168.1.23", iface: "en0", kind: "lan" },
-      { address: "192.168.64.1", iface: "bridge0", kind: "lan" },
+      { address: "192.168.64.1", iface: "eth0", kind: "lan" },
+      { address: "100.101.7.9", iface: "utun4", kind: "tailscale" },
+    ])
+  })
+
+  test("excludes non-Windows virtual, bridge, Docker, TUN and benchmark interfaces while keeping Tailscale", () => {
+    const virtuals = {
+      en0: [{ address: "192.168.1.23", family: "IPv4", internal: false }],
+      bridge0: [{ address: "192.168.64.1", family: "IPv4", internal: false }],
+      docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+      vmnet8: [{ address: "172.16.0.1", family: "IPv4", internal: false }],
+      anpi0: [{ address: "169.254.1.2", family: "IPv4", internal: false }],
+      feth0: [{ address: "10.0.0.2", family: "IPv4", internal: false }],
+      utun5: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+      utun4: [{ address: "100.101.7.9", family: "IPv4", internal: false }],
+    } as unknown as Parameters<typeof hostCandidates>[0]
+    expect(hostCandidates(virtuals, "darwin")).toEqual([
+      { address: "192.168.1.23", iface: "en0", kind: "lan" },
       { address: "100.101.7.9", iface: "utun4", kind: "tailscale" },
     ])
   })
@@ -225,5 +243,84 @@ describe("advertised host", () => {
     expect(linkHosts("100.101.7.9", "100.101.7.9", name, true)).toEqual([name])
     expect(linkHosts("0.0.0.0", "100.101.7.9", name, true)).toEqual([name])
     expect(linkHosts("0.0.0.0", name, name, true)).toEqual([name])
+  })
+})
+
+describe("hello hosts (C9)", () => {
+  const lan1 = { address: "192.168.1.5", iface: "en0", kind: "lan" as const }
+  const lan2 = { address: "10.0.0.7", iface: "en1", kind: "lan" as const }
+  const ts = { address: "100.101.102.103", iface: "utun4", kind: "tailscale" as const }
+  const name = "mac.tail1234.ts.net"
+
+  test("helloHostsListEveryLanAddressThenMagicDns", () => {
+    expect(helloHosts("0.0.0.0", [lan1, lan2, ts], name, true)).toEqual(["192.168.1.5", "10.0.0.7", name])
+    expect(helloHosts("::", [lan1, lan2, ts], name, true)).toEqual(["192.168.1.5", "10.0.0.7", name])
+  })
+
+  test("helloHostsNeverCarryATailscaleIp", () => {
+    expect(helloHosts("0.0.0.0", [ts], null, true)).toEqual([])
+    expect(helloHosts("100.101.102.103", [ts], name, true)).toEqual([name])
+    expect(helloHosts("100.101.102.103", [ts], name, false)).toEqual([])
+    expect(helloHosts("0.0.0.0", [lan1, ts], name, false)).toEqual(["192.168.1.5"])
+  })
+
+  test("helloHostsKeepAnExplicitLanBind", () => {
+    expect(helloHosts("127.0.0.1", [lan1], null, true)).toEqual(["127.0.0.1"])
+    expect(helloHosts("192.168.1.5", [lan1, lan2], name, true)).toEqual(["192.168.1.5"])
+  })
+
+  test("helloHostsFollowTheCurrentNetwork and a wire hello carries them", async () => {
+    const dir = scratch()
+    const store = new Store(":memory:")
+    store.seedIfEmpty()
+    const tls = ensureTlsMaterial(dir, { sanIPs: [] })
+    const started = startServer({ store, host: "0.0.0.0", port: 0, tls, tailnetName: () => name, adapter: createFakeAdapter() })
+    try {
+      const port = started.server.port!
+      const origin = `https://127.0.0.1:${port}`
+      const paired = await (await fetch(`${origin}/v1/pair`, {
+        tls: { ca: tls.cert },
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: started.pairLink().token, name: "hello-hosts" }),
+      })).json() as { sessionKey: string }
+      const ws = new WebSocket(`wss://127.0.0.1:${port}/v1/ws`, {
+        headers: { authorization: `Bearer ${paired.sessionKey}` },
+        tls: { ca: tls.cert },
+      } as unknown as string[])
+      const hello = await new Promise<{ result: { hosts: string[] } }>((resolve, reject) => {
+        ws.addEventListener("error", () => reject(new Error("wss error")))
+        ws.addEventListener("message", (event) => {
+          const frame = JSON.parse(String(event.data)) as { id?: string }
+          if (frame.id === "h1") resolve(frame as { result: { hosts: string[] } })
+        })
+        ws.addEventListener("open", () => ws.send(JSON.stringify(invokeFrame("h1", "hello", {}))))
+      })
+      ws.close()
+      expect(hello.result.hosts).toContain(`${name}:${port}`)
+      for (const entry of hello.result.hosts) {
+        expect(entry).toMatch(/^[^:]+:\d+$/)
+        expect(entry).not.toMatch(/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./)
+      }
+    } finally {
+      started.server.stop(true)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("magicDnsHostMayProbeThePairWindow", async () => {
+    const dir = scratch()
+    const store = new Store(":memory:")
+    store.seedIfEmpty()
+    const tls = ensureTlsMaterial(dir, { sanIPs: [] })
+    const started = startServer({ store, host: "0.0.0.0", port: 0, tls, tailnetName: () => name })
+    try {
+      const port = started.server.port!
+      const response = await fetch(`https://127.0.0.1:${port}/v1/pair/window`, { tls: { ca: tls.cert }, headers: { host: `${name}:${port}` } })
+      expect(response.status).toBe(200)
+    } finally {
+      started.server.stop(true)
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

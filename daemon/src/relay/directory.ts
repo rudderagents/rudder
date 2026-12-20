@@ -40,6 +40,7 @@ function validBases(values: unknown[]): string[] {
 
 export function readRelayListCache(dataDir: string): RelayListCache | null {
   try {
+    // hotpath-lint: allow(no-sync-fs-hotpath) cold-path startup read of RUDDER_HOME/relays.json cache
     const value = JSON.parse(readFileSync(join(dataDir, RELAY_LIST_FILE), "utf8")) as Partial<RelayListCache>
     if (typeof value.fetchedAt !== "number" || typeof value.ttl !== "number" || !Array.isArray(value.bases)) return null
     const bases = validBases(value.bases)
@@ -52,7 +53,9 @@ export function readRelayListCache(dataDir: string): RelayListCache | null {
 export function writeRelayListCache(dataDir: string, cache: RelayListCache): void {
   const path = join(dataDir, RELAY_LIST_FILE)
   const temp = `${path}.${process.pid}.tmp`
+  // hotpath-lint: allow(no-sync-fs-hotpath) infrequent TTL refresh (1h-7d) atomic cache write
   writeFileSync(temp, JSON.stringify(cache), { mode: 0o600 })
+  // hotpath-lint: allow(no-sync-fs-hotpath) infrequent TTL refresh (1h-7d) atomic cache rename
   renameSync(temp, path)
 }
 
@@ -65,6 +68,8 @@ export type RelayDirectoryOptions = {
   now?: () => number
   log?: (line: string) => void
   timeoutMs?: number
+  /** Initial retry delay after a failed fetch before doubling (defaults to 5 s, capped at `retryMs` or 60 min). */
+  initialRetryMs?: number
   /** After a failed fetch, the next try; the cached list stays in use meanwhile. */
   retryMs?: number
 }
@@ -75,6 +80,8 @@ export class RelayDirectory {
   private cache: RelayListCache | null
   private timer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
+  private retryAttempt = 0
+  private refreshing = false
   private readonly now: () => number
   private readonly fetcher: (url: string, init: RequestInit) => Promise<Response>
 
@@ -107,6 +114,7 @@ export class RelayDirectory {
   async refresh(): Promise<boolean> {
     const url = this.options.url ?? DEFAULT_RELAY_LIST
     let list: ReturnType<typeof parseRelayList>
+    this.refreshing = true
     try {
       const response = await this.fetcher(url, {
         headers: { accept: "application/json" },
@@ -117,10 +125,16 @@ export class RelayDirectory {
       if (!list) throw new Error("no valid wss:// relay in the answer")
     } catch (error) {
       this.options.log?.(`relay list ${url}: ${error instanceof Error ? error.message : String(error)}; keeping ${this.current.join(", ")}`)
-      this.schedule(this.options.retryMs ?? 60 * 60 * 1000)
+      const maxRetryMs = this.options.retryMs ?? 60 * 60 * 1000
+      const delay = this.options.retryMs ?? Math.min(maxRetryMs, (this.options.initialRetryMs ?? 5_000) * 2 ** this.retryAttempt)
+      this.retryAttempt += 1
+      this.schedule(delay)
       return false
+    } finally {
+      this.refreshing = false
     }
     if (this.stopped) return true
+    this.retryAttempt = 0
     this.cache = { fetchedAt: this.now(), ttl: list.ttl, bases: list.bases }
     try {
       writeRelayListCache(this.options.dataDir, this.cache)
@@ -132,6 +146,18 @@ export class RelayDirectory {
     if (changed) this.options.onChange(this.bases)
     this.schedule(list.ttl * 1000)
     return true
+  }
+
+  /** Retries now if a previous fetch failed or the cached directory is missing/expired. */
+  nudge(): void {
+    if (this.stopped || this.refreshing) return
+    if (this.retryAttempt > 0 || !this.cache || this.cache.fetchedAt + this.cache.ttl * 1000 <= this.now()) {
+      if (this.timer) {
+        clearTimeout(this.timer)
+        this.timer = null
+      }
+      void this.refresh()
+    }
   }
 
   private schedule(ms: number): void {

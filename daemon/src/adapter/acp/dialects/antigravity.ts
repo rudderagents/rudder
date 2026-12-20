@@ -1,0 +1,1165 @@
+import { Database } from "bun:sqlite"
+import { readdir, readFile, stat } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { firstCommandLine } from "../../../session-title"
+import { antigravitySchemaGrouper } from "../../elicitation"
+import { arr, isObject, num, obj, str, type Json } from "../../json"
+import { BackgroundListSkipped, type AdapterContext, type AgentQuota, type QuotaWindow } from "../../types"
+import { adoptCarried, carryOpen, dropCarried, pauseTurn } from "../background-hold"
+import type { AcpDialect, AcpDialectHost } from "../dialect"
+import { cachedQuota, clampPercent, classifyQuotaError, killSubprocessWithEscalation, mapQuotaPeriod, parseResetTimestamp, QUOTA_TIMEOUT_MS, QuotaReadError, resolveExecutableAsync } from "../quota"
+import { breakBlocks, type Connection, isOpen, resumeSpeech, toolOutput, type LiveSession, type Turn } from "../types"
+
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+
+/**
+ * Parse `agy usage --json` output into quota windows, preserving peer model groups (`limit`).
+ */
+export function antigravityQuota(raw: unknown, now = Date.now()): AgentQuota | undefined {
+  if (!isObject(raw)) return undefined
+  const status = str(raw.status)
+  if (status && status !== "SUCCESS") return undefined
+  const groups = arr(obj(obj(raw.command).data).groups).filter(isObject)
+  if (!groups.length) return undefined
+
+  const multiGroup = groups.length > 1
+  const windows: QuotaWindow[] = []
+  for (const group of groups) {
+    const groupName = str(group.name).trim()
+    const limit = groupName && (multiGroup || groupName.toLowerCase() !== "default") ? groupName : undefined
+    for (const bucket of arr(group.buckets)) {
+      if (!isObject(bucket)) continue
+      const remaining = num(bucket.remaining_fraction)
+      if (remaining === undefined) continue
+      const period = mapQuotaPeriod(str(bucket.window))
+      const resetsAt = parseResetTimestamp(bucket.reset_time)
+      windows.push({
+        ...(limit ? { limit } : {}),
+        ...period,
+        usedPercent: clampPercent((1 - remaining) * 100),
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+      })
+    }
+  }
+  return windows.length ? { windows, updatedAt: now } : undefined
+}
+
+const MAX_QUOTA_OUTPUT_BYTES = 1024 * 1024
+
+async function readStreamCappedText(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new QuotaReadError("transient", `antigravity usage output exceeded ${maxBytes} bytes`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = Buffer.concat(chunks.map((c) => Buffer.from(c)))
+  return merged.toString("utf8")
+}
+
+async function readAntigravityQuota(command: readonly string[]): Promise<AgentQuota | undefined> {
+  const bin = await resolveExecutableAsync(command)
+  if (!bin) return undefined
+  const proc = Bun.spawn([bin, "usage", "--json"], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+  let timedOut = false
+  let exited = false
+  void proc.exited.finally(() => {
+    exited = true
+  })
+  let killTimer: ReturnType<typeof setTimeout> | undefined
+  const timer = setTimeout(() => {
+    timedOut = true
+    try {
+      proc.kill("SIGTERM")
+    } catch {}
+    killTimer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL")
+      } catch {}
+    }, 500)
+    killTimer.unref?.()
+  }, QUOTA_TIMEOUT_MS)
+  timer.unref?.()
+  try {
+    const [text, errText, code] = await Promise.all([
+      readStreamCappedText(proc.stdout, MAX_QUOTA_OUTPUT_BYTES),
+      readStreamCappedText(proc.stderr, MAX_QUOTA_OUTPUT_BYTES),
+      proc.exited,
+    ])
+    if (timedOut) throw new QuotaReadError("transient", `antigravity usage timed out after ${QUOTA_TIMEOUT_MS} ms`)
+    if (code !== 0) {
+      const detail = `${errText}\n${text}`.trim()
+      throw new QuotaReadError(
+        classifyQuotaError(detail),
+        `antigravity usage exited with code ${code}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+      )
+    }
+    const jsonStart = text.indexOf("{")
+    if (jsonStart < 0) {
+      const detail = `${errText}\n${text}`.trim()
+      throw new QuotaReadError(classifyQuotaError(detail), "antigravity usage returned no JSON payload")
+    }
+    const parsed = JSON.parse(text.slice(jsonStart)) as unknown
+    if (isObject(parsed)) {
+      const status = str(parsed.status)
+      if (status && status !== "SUCCESS") {
+        const msg = str(parsed.message) || str(parsed.error) || status
+        throw new QuotaReadError(classifyQuotaError(msg), `antigravity usage failed (${status}): ${msg}`)
+      }
+    }
+    return antigravityQuota(parsed)
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(killTimer)
+    if (!exited) await killSubprocessWithEscalation(proc)
+  }
+}
+
+// Antigravity 1.5.24 keeps session/prompt open while its subagents run, and says nothing on ACP when one starts or ends.
+// Its own folder for the conversation does: `subagents/<id>.json` for each one, and `messages/<id>.json` for each report,
+// written as the subagent stops. Read only while one is open.
+const POLL_BACKOFF_MS = [1_000, 2_000, 5_000]
+const WATCH_BACKOFF_MS = [1_000, 2_000, 3_000]
+const AGY_CACHE_TTL_MS = 900
+const AGY_FILE_CACHE_MAX = 512
+const AGY_DB_CACHE_MAX = 64
+// Each model call ends with a usage_update, and the tool calls it wrote follow at once: usage and then nothing
+// for this long mean the agent waits.
+const SPOKEN_MS = 2_000
+// A launch that left no file behind.
+const LAUNCH_MS = 10_000
+
+// Antigravity 1.5.28 can answer and then leave session/prompt open for good (2026-12-10: a turn its subagent's report
+// had woken). Whether agy still owes work is in its own records, not in the last step: every model call ends on a
+// finished planner response, also one that waits for a report. On 2026-12-13 a command agy had sent async ended while
+// its model spoke; the report sat unread in its mailbox and its agent loop ran on, but the turn was ended on the log.
+// agy is done when its latest agent loop has stopped and no report since the turn began waits unread. Read only once
+// the agent has gone quiet after a usage_update with the prompt still open.
+// Each stopped loop leaves an executor_metadata row; its protobuf field 3 is the loop's last step (agy 1.5.30).
+const LOOP_LAST_STEP_FIELD = 3
+// A log without loop records (agy before 1.5.30) falls back to its last step being a finished planner response.
+const PLANNER_RESPONSE_STEP = 15
+const STEP_DONE = 3
+// The notice a stop leaves for the model; agy never reads it unless it runs again, and it asks for no work.
+const STOP_NOTICE_PRIORITY = "MESSAGE_PRIORITY_LOW"
+// A quiet answer whose agent still owes work is checked again this much later, each time.
+const LOG_RECHECK_MS = [60_000, 120_000, 300_000, 600_000]
+const NATIVE_ID = /^[\w-]+$/
+// The system's letter to the parent about one subagent that stopped without a report of its own.
+const STOPPED_SUBAGENT = /^(?:Subagent |The subagent [^"]* with id ")([\w-]+)"? (?:has gone idle|encountered an error)/
+// The letter that every subagent was stopped, by a cancel or with the process.
+const ALL_STOPPED = "[Notice] All your subagents"
+// A subagent that wrote nothing this long is no longer counted as running.
+const SUBAGENT_SILENT_MS = 2 * 60 * 60_000
+/** With no turn open, agy gets this long after its last subagent stopped to read the report and begin its answer. */
+const REPORT_ANSWER_MS = 10 * 60_000
+
+const logPath = (sessionId: string) => join(process.env.HOME || homedir(), ".gemini/antigravity-cli/conversations", `${sessionId}.db`)
+
+/**
+ * The conversation log, read-only; undefined when it is missing, of another shape, or unreadable. agy keeps it in WAL
+ * mode and closes it between writes, leaving no -wal / -shm beside it: a read-only open cannot start then
+ * (SQLITE_CANTOPEN), and the closed file is whole, so it is read as immutable.
+ */
+async function readLogAsync<T>(sessionId: string, read: (db: Database) => T): Promise<T | undefined> {
+  if (!NATIVE_ID.test(sessionId)) return undefined
+  const path = logPath(sessionId)
+  for (const target of [path, `file:${path}?immutable=1`]) {
+    let db: Database | undefined
+    try {
+      db = new Database(target, { readonly: true })
+      if (!db.query("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'").get()) return undefined
+      return read(db)
+    } catch {
+      const walExists = await stat(`${path}-wal`).then(() => true, () => false)
+      if (target !== path || walExists) return undefined
+    } finally {
+      db?.close()
+    }
+  }
+  return undefined
+}
+
+type LogStatusSnapshot = {
+  at: number
+  mtimeKey: string
+  lastStep: number
+  loopLast: number
+  loopStopped: boolean | undefined
+  unreadable?: boolean
+  lastPlannerDoneAfter: Map<number, boolean>
+}
+const logStatusCache = new Map<string, LogStatusSnapshot>()
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  if (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
+async function logMtimeKeyAsync(path: string): Promise<string> {
+  const part = async (target: string) => {
+    try {
+      const info = await stat(target)
+      return `${info.mtimeMs}:${info.size}`
+    } catch {
+      return ""
+    }
+  }
+  const [a, b] = await Promise.all([part(path), part(`${path}-wal`)])
+  return `${a}|${b}`
+}
+
+async function queryLogLoopStateAsync(sessionId: string, start: number | undefined, mtimeKey: string): Promise<boolean | undefined> {
+  const now = Date.now()
+  const cached = logStatusCache.get(sessionId)
+  if (cached && cached.mtimeKey === mtimeKey && now - cached.at < AGY_CACHE_TTL_MS) {
+    if (cached.unreadable) return undefined
+    if (start === undefined) return cached.loopStopped !== undefined
+    if (cached.loopStopped !== undefined) return cached.loopLast > start && cached.loopStopped
+    const knownAnswer = cached.lastPlannerDoneAfter.get(start)
+    if (knownAnswer !== undefined) return knownAnswer
+  }
+  const loaded = await readLogAsync(sessionId, (db) => {
+    const loop = loopRecord(db)
+    const answer = start !== undefined && loop.stopped === undefined ? answeredAfter(start)(db) : undefined
+    return { loop, answer }
+  })
+  if (!loaded) {
+    lruSet(
+      logStatusCache,
+      sessionId,
+      {
+        at: now,
+        mtimeKey,
+        lastStep: -1,
+        loopLast: -1,
+        loopStopped: undefined,
+        unreadable: true,
+        lastPlannerDoneAfter: new Map(),
+      },
+      AGY_DB_CACHE_MAX,
+    )
+    return undefined
+  }
+  const prev = cached && cached.mtimeKey === mtimeKey ? cached : undefined
+  const answers = prev?.lastPlannerDoneAfter ?? new Map<number, boolean>()
+  if (start !== undefined && loaded.answer !== undefined) answers.set(start, loaded.answer)
+  lruSet(
+    logStatusCache,
+    sessionId,
+    {
+      at: now,
+      mtimeKey,
+      lastStep: loaded.loop.last,
+      loopLast: loaded.loop.last,
+      loopStopped: loaded.loop.stopped,
+      lastPlannerDoneAfter: answers,
+    },
+    AGY_DB_CACHE_MAX,
+  )
+  if (start === undefined) return loaded.loop.stopped !== undefined
+  return loaded.loop.stopped === undefined ? loaded.answer : loaded.loop.last > start && loaded.loop.stopped
+}
+
+/**
+ * What the newest steps hold, as one string that changes when agy adds to them. Not the files' times: reading the
+ * database, as rudderd does on its own timers, writes its -wal and -shm, and a frozen agy then looks at work.
+ */
+const recordMark = (db: Database) =>
+  JSON.stringify(db.query("SELECT idx, status, length(step_payload), length(metadata) FROM steps ORDER BY idx DESC LIMIT 3").values())
+const MARKS_MAX = 64
+
+const lastStepIndex = (db: Database) => num(obj(db.query("SELECT max(idx) AS idx FROM steps").get() as Json).idx) ?? -1
+
+/** A top-level varint field of a protobuf message; undefined when absent or the bytes do not parse. */
+function protoVarint(bytes: Uint8Array, field: number): number | undefined {
+  let at = 0
+  const varint = () => {
+    let value = 0
+    for (let shift = 0; shift < 49; shift += 7) {
+      if (at >= bytes.length) return undefined
+      const byte = bytes[at++]!
+      value += (byte & 0x7f) * 2 ** shift
+      if (byte < 0x80) return value
+    }
+    return undefined
+  }
+  while (at < bytes.length) {
+    const key = varint()
+    if (key === undefined) return undefined
+    const wire = key % 8
+    if (wire === 0) {
+      const value = varint()
+      if (value === undefined) return undefined
+      if (Math.floor(key / 8) === field) return value
+    } else if (wire === 2) {
+      const length = varint()
+      if (length === undefined) return undefined
+      at += length
+    } else if (wire === 1) at += 8
+    else if (wire === 5) at += 4
+    else return undefined
+  }
+  return undefined
+}
+
+/**
+ * agy's loop record: the log's last step, and whether its latest agent loop has stopped there (undefined when this log
+ * keeps no loop records). A row without field 3 ended on step 0: proto3 leaves zero out.
+ */
+const loopRecord = (db: Database): { last: number; stopped: boolean | undefined } => {
+  const last = lastStepIndex(db)
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'executor_metadata'").get()) return { last, stopped: undefined }
+  const row = obj(db.query("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1").get() as Json)
+  if (!(row.data instanceof Uint8Array)) return { last, stopped: false }
+  const covered = protoVarint(row.data, LOOP_LAST_STEP_FIELD) ?? 0
+  return { last, stopped: covered >= last }
+}
+
+/** Without loop records, the prompt's last step being a finished planner response (the 12-10 rule). */
+const answeredAfter = (start: number) => (db: Database) => {
+  const step = obj(db.query("SELECT step_type AS type, status FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1").get(start) as Json)
+  return step.type === PLANNER_RESPONSE_STEP && step.status === STEP_DONE
+}
+
+// `start`: the log's last step before the prompt; `since`: when it began, so older unread reports (left by a stop) do not count.
+type LogCheck = { start: number; since: number; attempt: number; timer?: ReturnType<typeof setTimeout> }
+
+type Letter = { sender: string; at: number; stopped?: string }
+
+type SubagentState = {
+  // When this process took the conversation up: subagents started before it ended with the last process.
+  since: number
+  // Letters already read, by path: agy never rewrites one.
+  letters: Map<string, Letter>
+  // Its files could not be read at the last look (said once).
+  unreadable?: boolean
+  // With no turn open: when a subagent was last seen running, until agy has answered its report.
+  owedAt?: number
+  // Subagents past the silence limit at the last poll: a second look rules out a report written between two reads.
+  overdue: Set<string>
+  // Files already taken in.
+  subagents: Set<string>
+  messages: Set<string>
+  launches: { role: string; toolId?: string; at: number }[]
+  // Every subagent of the conversation, by id: a later turn can wake one again.
+  roles: Map<string, string>
+  // Backgrounded commands / standalone schedules tracked for this conversation.
+  bgTools: Set<string>
+  // Asynchronously hydrated directory snapshots and cached open-work verdict.
+  hydrating?: Promise<void>
+  openWork?: boolean
+  openWorkRefresh?: Promise<void>
+  lastStep?: number
+  prePromptStep?: number
+  unreadMailSince?: { since: number; at: number; count: number }
+  logRefreshing?: Promise<void>
+  // `finished` once the latest model call's usage_update arrived, at `heardAt`.
+  finished: boolean
+  heardAt: number
+  // When the latest prompt began: reports since then are the ones agy still owes an answer to.
+  promptAt: number
+}
+
+function toolStillOpen(raw: Json): boolean {
+  return isOpen(raw) && raw.status !== "cancelled"
+}
+
+function agyToolName(raw: Json, update?: Json): string {
+  const explicit = str(update?.name) || str(raw.antigravityTool)
+  if (explicit) return explicit
+  const title = str(raw.title)
+  if (title === "Run schedule") return "schedule"
+  if (title === "Run invoke_subagent") return "invoke_subagent"
+  if (title === "Run send_message") return "send_message"
+  return ""
+}
+
+function isScheduleTool(raw: Json, update?: Json): boolean {
+  return agyToolName(raw, update) === "schedule"
+}
+
+function isWatchdogTimer(raw: Json, update?: Json): boolean {
+  if (!isScheduleTool(raw, update)) return false
+  const input = obj(raw.rawInput)
+  if (str(input.CronExpression)) return false
+  const cond = str(input.TimerCondition)
+  return Boolean(cond && cond !== "never")
+}
+
+function isBackgroundableCommand(raw: Json): boolean {
+  const name = agyToolName(raw)
+  return name === "run_command" || name === "run_workflow" || raw.kind === "execute"
+}
+
+function firstNonEmptyLine(text: string): string {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed) return trimmed
+  }
+  return ""
+}
+
+function scheduleTitle(input: Json): string {
+  const prompt = firstNonEmptyLine(str(input.Prompt))
+  if (prompt) return prompt
+  const cron = str(input.CronExpression).trim()
+  if (cron) return `cron ${cron}`
+  const secs = num(input.DurationSeconds)
+  return secs !== undefined ? `${secs}s timer` : "Timer"
+}
+
+export function bgCommandTitle(raw: Json): string {
+  const input = obj(raw.rawInput)
+  return firstCommandLine(str(input.CommandLine)) || firstCommandLine(str(raw.title)) || firstNonEmptyLine(str(input.toolSummary)) || "Background command"
+}
+
+function commandExitCode(text: string): number | undefined {
+  const match = /^Command exited with code (-?\d+)\.?$/i.exec(text.trimEnd().split("\n").at(-1)?.trim() ?? "")
+  return match ? Number(match[1]) : undefined
+}
+
+function folderOf(conversationId: string, name: "subagents" | "messages") {
+  return join(process.env.HOME || homedir(), ".gemini/antigravity-cli/brain", conversationId, ".system_generated", name)
+}
+
+const folder = (session: LiveSession, name: "subagents" | "messages") => folderOf(session.id, name)
+
+async function namesAsync(path: string): Promise<string[]> {
+  try {
+    return await readdir(path)
+  } catch {
+    return []
+  }
+}
+
+/** The folder's files not in `seen`, whole ones only: a file still being written is read at the next poll. */
+async function unseen(path: string, seen: Set<string>): Promise<Json[]> {
+  const found: Json[] = []
+  for (const name of await readdir(path).catch(() => [])) {
+    if (seen.has(name) || !name.endsWith(".json")) continue
+    try {
+      found.push(obj(JSON.parse(await readFile(join(path, name), "utf8"))))
+      seen.add(name)
+    } catch {
+      // Not whole yet.
+    }
+  }
+  return found
+}
+
+const readJsonCache = new Map<string, { mtimeMs: number; size: number; data: Json }>()
+const mailMetaCache = new Map<string, { mtimeMs: number; size: number; id: string; priority: string; at: number }>()
+const killedSubagentCache = new Map<string, { mtimeMs: number; size: number; killed: boolean }>()
+
+async function readReceiptAsync(path: string): Promise<Json> {
+  const file = join(path, "read.json")
+  try {
+    const info = await stat(file)
+    const cached = readJsonCache.get(file)
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.data
+    const data = obj(JSON.parse(await readFile(file, "utf8")))
+    lruSet(readJsonCache, file, { mtimeMs: info.mtimeMs, size: info.size, data }, AGY_DB_CACHE_MAX)
+    return data
+  } catch {
+    return {}
+  }
+}
+
+function parseMailSent(message: Json, mtimeMs: number): { id: string; priority: string; at: number } {
+  const sent = Date.parse(str(message.timestamp))
+  return {
+    id: str(message.id),
+    priority: str(message.priority),
+    at: Number.isNaN(sent) ? mtimeMs : sent,
+  }
+}
+
+/**
+ * Reports in agy's mailbox, sent at or after `since`, that its model has not taken in yet. Each report is `<id>.json`;
+ * read.json lists the ids the model has taken in. Older unread ones (a stop's notice nobody reads) do not count.
+ */
+
+async function unreadMailAsync(session: LiveSession, since: number): Promise<number> {
+  const path = folder(session, "messages")
+  let list: string[]
+  try {
+    list = await readdir(path)
+  } catch {
+    return 0
+  }
+  const read = await readReceiptAsync(path)
+  let unread = 0
+  for (const name of list) {
+    if (name === "read.json" || !name.endsWith(".json") || read[name.slice(0, -5)] === true) continue
+    const file = join(path, name)
+    try {
+      const info = await stat(file)
+      let meta = mailMetaCache.get(file)
+      if (!meta || meta.mtimeMs !== info.mtimeMs || meta.size !== info.size) {
+        const parsed = parseMailSent(obj(JSON.parse(await readFile(file, "utf8"))), info.mtimeMs)
+        meta = { mtimeMs: info.mtimeMs, size: info.size, ...parsed }
+        lruSet(mailMetaCache, file, meta, AGY_FILE_CACHE_MAX)
+      }
+      if (read[meta.id] === true || meta.priority === STOP_NOTICE_PRIORITY) continue
+      if (meta.at >= since) unread += 1
+    } catch {
+      unread += 1
+    }
+  }
+  return unread
+}
+
+/** What a letter to the parent says has stopped: one subagent's id, or "*" for all of them. */
+function stoppedBy(message: Json): string | undefined {
+  if (str(message.sender) !== "system") return str(message.sender)
+  const content = str(message.content)
+  return content.startsWith(ALL_STOPPED) ? "*" : STOPPED_SUBAGENT.exec(content)?.[1]
+}
+
+/** The letters of a conversation's mailbox sent since this process took it up. Throws when the mailbox cannot be read. */
+async function lettersOfAsync(conversationId: string, state: SubagentState): Promise<Letter[]> {
+  const path = folderOf(conversationId, "messages")
+  let list: string[]
+  try {
+    list = await readdir(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return []
+    throw error
+  }
+  const found: Letter[] = []
+  for (const name of list) {
+    if (name === "read.json" || !name.endsWith(".json")) continue
+    const file = join(path, name)
+    let letter = state.letters.get(file)
+    if (!letter) {
+      const written = (await stat(file)).mtimeMs
+      if (written < state.since) letter = { sender: "", at: written }
+      else {
+        try {
+          const message = obj(JSON.parse(await readFile(file, "utf8")))
+          const sent = Date.parse(str(message.timestamp))
+          letter = { sender: str(message.sender), at: Number.isNaN(sent) ? written : sent, stopped: stoppedBy(message) }
+        } catch {
+          continue
+        }
+      }
+      state.letters.set(file, letter)
+    }
+    if (letter.at >= state.since) found.push(letter)
+  }
+  return found
+}
+
+type SubagentsCacheEntry = { key: string; at: number; ids: string[] }
+const runningSubagentsCache = new WeakMap<LiveSession, SubagentsCacheEntry>()
+
+async function isKilledSubagentAsync(file: string, sent: number): Promise<boolean> {
+  const info = await stat(file)
+  if (info.mtimeMs < sent) return false
+  const cached = killedSubagentCache.get(file)
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.killed
+  const killed = (await readFile(file, "utf8")).includes('"SUBAGENT_STATE_KILLED"')
+  lruSet(killedSubagentCache, file, { mtimeMs: info.mtimeMs, size: info.size, killed }, AGY_FILE_CACHE_MAX)
+  return killed
+}
+
+/**
+ * The subagents agy's own files say are running: the parent's last letter to one (what starts it, and what wakes it) is
+ * newer than its last report or stop. This holds whatever Rudder saw or forgot: a wake after a restart, or one no ACP
+ * frame told of. Throws when the files cannot be read.
+ */
+async function runningSubagentsAsync(session: LiveSession, state: SubagentState): Promise<string[]> {
+  const path = folder(session, "subagents")
+  let subInfo: Awaited<ReturnType<typeof stat>>
+  try {
+    subInfo = await stat(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return []
+    throw error
+  }
+  const msgPath = folder(session, "messages")
+  let msgMtime = 0
+  try {
+    msgMtime = (await stat(msgPath)).mtimeMs
+  } catch {}
+  const key = `${subInfo.mtimeMs}:${msgMtime}:${state.since}`
+  const now = Date.now()
+  const cached = runningSubagentsCache.get(session)
+  if (cached && cached.key === key && now - cached.at < AGY_CACHE_TTL_MS) return cached.ids
+  const [inbox, list] = await Promise.all([lettersOfAsync(session.id, state), readdir(path)])
+  const ids: string[] = []
+  for (const name of list) {
+    const id = name.endsWith(".json") ? name.slice(0, -5) : ""
+    if (!NATIVE_ID.test(id)) continue
+    const sent = Math.max(0, ...(await lettersOfAsync(id, state)).filter((letter) => letter.sender === session.id).map((letter) => letter.at))
+    if (sent === 0 || inbox.some((letter) => letter.at >= sent && (letter.stopped === id || letter.stopped === "*"))) continue
+    const file = join(path, name)
+    if (await isKilledSubagentAsync(file, sent)) continue
+    const log = logPath(id)
+    let logMtime = 0
+    try {
+      logMtime = (await stat(log)).mtimeMs
+    } catch {}
+    const heard = Math.max(sent, logMtime)
+    if (now - heard < SUBAGENT_SILENT_MS) ids.push(id)
+  }
+  runningSubagentsCache.set(session, { key, at: now, ids })
+  return ids
+}
+
+/**
+ * agy's own record says it is done: its loop stopped after `start`, and no report since `since` waits unread. A log
+ * without loop records keeps the 12-10 rule; one that cannot be read is never done.
+ */
+async function agyDoneAsync(session: LiveSession, start: number, since: number): Promise<boolean> {
+  if (!NATIVE_ID.test(session.id)) return false
+  const [record, unread] = await Promise.all([
+    queryLogLoopStateAsync(session.id, start, await logMtimeKeyAsync(logPath(session.id))),
+    unreadMailAsync(session, since),
+  ])
+  return record === true && unread === 0
+}
+
+function createAntigravitySubagents(host: AcpDialectHost) {
+  const states = new WeakMap<LiveSession, SubagentState>()
+  const marks = new Map<string, { mark: string; at: number | undefined }>()
+  const logChecks = new WeakMap<Turn, LogCheck>()
+  const watches = new WeakMap<Turn, { timer?: ReturnType<typeof setTimeout>; attempt: number }>()
+  // A continuation turn: since when reports count (its session's latest prompt), the poll that ends it, and what agy's
+  // record showed at the last deadline, so the deadline waits only while that record moves.
+  const wakes = new WeakMap<Turn, { since: number; step: number; heardAt: number; attempt: number; timer?: ReturnType<typeof setTimeout> }>()
+  // Sessions whose next continuation ends on agy's record: decided once, when the quiet timer is chosen.
+  const ledgerWakes = new WeakSet<LiveSession>()
+  const turnSessions = new WeakMap<Turn, LiveSession>()
+  const hydrateState = (session: LiveSession, state: SubagentState): Promise<void> => {
+    if (!state.hydrating) {
+      state.hydrating = (async () => {
+        const [subs, msgs] = await Promise.all([
+          namesAsync(folder(session, "subagents")),
+          namesAsync(folder(session, "messages")),
+        ])
+        for (const name of subs) state.subagents.add(name)
+        for (const name of msgs) state.messages.add(name)
+      })()
+    }
+    return state.hydrating
+  }
+  const stateOf = (session: LiveSession) => {
+    let state = states.get(session)
+    if (!state) {
+      // What an earlier process left there is over; hydrate asynchronously so no sync readdir hits the event loop.
+      state = {
+        since: Date.now(), letters: new Map(),
+        subagents: new Set(), messages: new Set(),
+        launches: [], overdue: new Set(), roles: new Map(), bgTools: new Set(), finished: false, heardAt: 0, promptAt: Date.now(),
+      }
+      states.set(session, state)
+      void hydrateState(session, state)
+    }
+    return state
+  }
+  const refreshOpenWork = (session: LiveSession, state: SubagentState): Promise<void> => {
+    if (state.openWorkRefresh) return state.openWorkRefresh
+    const run = (async () => {
+      const alive = await runningAsync(session, state)
+      if (alive === "unknown") {
+        state.openWork = true
+        return
+      }
+      // With no turn to poll for them, carried subagents that have reported since are let go here.
+      for (const id of state.roles.keys()) if (!alive.includes(id)) dropCarried(session, id)
+      if (session.turn) {
+        state.openWork = alive.length > 0
+        return
+      }
+      if (alive.length > 0) state.owedAt = Date.now()
+      else if (state.owedAt !== undefined && (Date.now() - state.owedAt >= REPORT_ANSWER_MS || (await agyDoneAsync(session, -1, state.promptAt)))) {
+        state.owedAt = undefined
+      }
+      state.openWork = state.owedAt !== undefined
+    })().finally(() => {
+      if (state.openWorkRefresh === run) state.openWorkRefresh = undefined
+    })
+    state.openWorkRefresh = run
+    return run
+  }
+
+  function promoteBackgroundTools(session: LiveSession, state: SubagentState) {
+    const turn = session.turn
+    if (!turn) return
+    for (const [callId, entry] of turn.tools) {
+      if (state.bgTools.has(callId) || !toolStillOpen(entry.raw) || !isBackgroundableCommand(entry.raw)) continue
+      state.bgTools.add(callId)
+      turn.background.start(callId, { kind: "command", title: bgCommandTitle(entry.raw), toolId: entry.id })
+      watch(session, turn)
+    }
+  }
+
+  /** The subagents running by agy's files; unreadable files answer "unknown". */
+  async function runningAsync(session: LiveSession, state: SubagentState): Promise<string[] | "unknown"> {
+    try {
+      const ids = await runningSubagentsAsync(session, state)
+      state.unreadable = false
+      return ids
+    } catch (error) {
+      if (!state.unreadable) console.warn(`rudderd: ${host.label} session ${session.id}: its subagent files cannot be read:`, error)
+      state.unreadable = true
+      return "unknown"
+    }
+  }
+
+  /** The subagent's name; one an earlier process made is read from its file. */
+  async function roleOfAsync(session: LiveSession, state: SubagentState, id: string): Promise<string | undefined> {
+    const known = state.roles.get(id)
+    if (known !== undefined || !NATIVE_ID.test(id)) return known
+    try {
+      const about = obj(obj(JSON.parse(await readFile(join(folder(session, "subagents"), `${id}.json`), "utf8"))).subagentDescriptor)
+      const role = str(about.role) || str(about.typeName)
+      state.roles.set(id, role)
+      return role
+    } catch {
+      return undefined
+    }
+  }
+
+  async function countAsync(session: LiveSession, turn: Turn, state: SubagentState, id: string) {
+    const title = await roleOfAsync(session, state, id)
+    if (title === undefined || turn.background.running().includes(id)) return
+    if (!turn.background.reopen(id)) turn.background.start(id, { kind: "subagent", title })
+    watch(session, turn)
+  }
+
+  /** Counts what agy's files say is running and no frame told of; true while the turn must stay open for it. */
+  async function countRunningAsync(session: LiveSession, turn: Turn): Promise<boolean> {
+    const state = stateOf(session)
+    const ids = await runningAsync(session, state)
+    if (ids === "unknown") return true
+    for (const id of ids) await countAsync(session, turn, state, id)
+    return turn.background.open > 0
+  }
+
+  async function take(session: LiveSession, turn: Turn, state: SubagentState): Promise<boolean> {
+    await hydrateState(session, state)
+    let changed = false
+    for (const found of await unseen(folder(session, "subagents"), state.subagents)) {
+      changed = true
+      const about = obj(found.subagentDescriptor)
+      const role = str(about.role)
+      const at = Math.max(0, state.launches.findIndex((launch) => launch.role === role))
+      const [launch] = state.launches.splice(at, 1)
+      const id = str(found.conversationId)
+      state.roles.set(id, role || str(about.typeName))
+      turn.background.start(id, { kind: "subagent", title: state.roles.get(id)!, toolId: launch?.toolId })
+    }
+    const letters = await unseen(folder(session, "messages"), state.messages)
+    if (letters.length > 0) changed = true
+    const known = await runningAsync(session, state)
+    const alive = known === "unknown" ? [] : known
+    state.openWork = known === "unknown" || alive.length > 0
+    if (known !== "unknown" && alive.length === 0) state.owedAt = undefined
+    // read.json has no sender.
+    for (const message of letters) {
+      const id = stoppedBy(message)
+      // Still in `alive`: woken again since that letter.
+      if (!id || id === "*" || alive.includes(id)) continue
+      // The turn may have handed its subagents on meanwhile.
+      dropCarried(session, id)
+      session.turn?.background.end(id, "done")
+    }
+    for (const id of alive) state.overdue.delete(id)
+    const silentSince = Date.now() - SUBAGENT_SILENT_MS
+    for (const { id, startedAt } of turn.background.openTasks()) {
+      if (state.bgTools.has(id) || alive.includes(id)) continue
+      if (known !== "unknown" && startedAt < silentSince) {
+        // Nothing written for too long, and no letter said it ended.
+        if (state.overdue.delete(id)) {
+          turn.background.end(id, "cancelled")
+          changed = true
+        } else state.overdue.add(id)
+        continue
+      }
+      const text = await readFile(join(folder(session, "subagents"), `${id}.json`), "utf8").catch(() => "")
+      if (text.includes('"SUBAGENT_STATE_KILLED"')) {
+        turn.background.end(id, "cancelled")
+        changed = true
+      }
+    }
+    state.launches = state.launches.filter((launch) => Date.now() - launch.at < LAUNCH_MS)
+    return changed
+  }
+
+  function watch(session: LiveSession, turn: Turn) {
+    turnSessions.set(turn, session)
+    if (watches.has(turn)) return
+    const entry = { attempt: 0, timer: undefined as ReturnType<typeof setTimeout> | undefined }
+    watches.set(turn, entry)
+    const state = stateOf(session)
+    const poll = async () => {
+      const changed = await take(session, turn, state)
+      if (session.turn !== turn || watches.get(turn) !== entry) return
+      if (turn.background.open === 0 && state.launches.length === 0) return void watches.delete(turn)
+      const hasBlockingTool = [...turn.tools.entries()].some(
+        ([callId, toolEntry]) => toolStillOpen(toolEntry.raw) && !state.bgTools.has(callId) && !isScheduleTool(toolEntry.raw),
+      )
+      const quiet = state.finished && Date.now() - state.heardAt >= SPOKEN_MS
+      if (quiet && turn.asking === 0 && !hasBlockingTool) {
+        // The next session/prompt ends this one; the background work goes on and reports to it.
+        turn.yieldHold = () => {
+          for (const [callId, toolEntry] of turn.tools) {
+            if (toolStillOpen(toolEntry.raw) && (state.bgTools.has(callId) || isScheduleTool(toolEntry.raw))) {
+              toolEntry.raw.agyYielded = true
+            }
+          }
+          carryOpen(session, turn)
+          turn.yieldPrompt?.()
+        }
+        if (!turn.paused) breakBlocks(turn)
+        pauseTurn(turn)
+      }
+      entry.attempt = changed || state.overdue.size > 0 ? 0 : Math.min(entry.attempt + 1, WATCH_BACKOFF_MS.length - 1)
+      const timer = setTimeout(poll, WATCH_BACKOFF_MS[entry.attempt])
+      timer.unref?.()
+      entry.timer = timer
+    }
+    const timer = setTimeout(poll, 0)
+    timer.unref?.()
+    entry.timer = timer
+  }
+
+  const holdsTurn = (turn: Turn) => turn.asking > 0 || turn.background.open > 0 || [...turn.tools.values()].some((entry) => toolStillOpen(entry.raw))
+
+  /** Ends a continuation once agy has gone quiet and its own record says the run is over. */
+  function settleWake(session: LiveSession, turn: Turn) {
+    const wake = wakes.get(turn)
+    if (!wake || session.turn !== turn || turn.ctx.signal.aborted) return
+    const run = async () => {
+      const state = stateOf(session)
+      const beforeHeard = state.heardAt
+      // agy's stopped loop is the end; quiet only gives trailing frames time. A late frame after the last usage_update
+      // (a backgrounded command's completion) clears `finished` for good, so quiet here is time alone.
+      if (
+        Date.now() - state.heardAt >= SPOKEN_MS &&
+        !holdsTurn(turn) &&
+        (await agyDoneAsync(session, -1, wake.since)) &&
+        !(await countRunningAsync(session, turn))
+      ) {
+        if (wakes.get(turn) === wake && session.turn === turn && !turn.ctx.signal.aborted) turn.releaseHold?.()
+        return
+      }
+      if (wakes.get(turn) !== wake || session.turn !== turn || turn.ctx.signal.aborted) return
+      wake.attempt = state.heardAt !== beforeHeard ? 0 : Math.min(wake.attempt + 1, POLL_BACKOFF_MS.length - 1)
+      wake.timer = setTimeout(() => void run(), POLL_BACKOFF_MS[wake.attempt])
+      wake.timer.unref?.()
+    }
+    const delay = Date.now() - stateOf(session).heardAt >= SPOKEN_MS ? 0 : POLL_BACKOFF_MS[0]!
+    if (delay === 0) {
+      void run()
+    } else {
+      wake.timer = setTimeout(() => void run(), delay)
+      wake.timer.unref?.()
+    }
+  }
+
+  function armLogCheck(session: LiveSession, wait = host.unansweredPromptCheckMs) {
+    const turn = session.turn
+    const check = turn && logChecks.get(turn)
+    if (!turn || !check) return
+    clearTimeout(check.timer)
+    check.timer = setTimeout(() => void checkLog(session, turn, check), wait)
+    check.timer.unref?.()
+  }
+
+  async function checkLog(session: LiveSession, turn: Turn, check: LogCheck): Promise<void> {
+    check.timer = undefined
+    if (session.turn !== turn || turn.closed || turn.ctx.signal.aborted || !turn.yieldPrompt) return
+    const state = stateOf(session)
+    // Words since the usage_update arm a new check.
+    if (!state.finished) return
+    // Open background work holds the turn on its own terms; a report the poll has not taken in yet ends it soon.
+    if (turn.background.open > 0) return armLogCheck(session)
+    const blocked = turn.asking > 0 || state.launches.length > 0 || [...turn.tools.entries()].some(
+      ([callId, entry]) => toolStillOpen(entry.raw) && !state.bgTools.has(callId) && !isScheduleTool(entry.raw),
+    )
+    if (!blocked && (await agyDoneAsync(session, check.start, check.since))) {
+      if (session.turn !== turn || turn.closed || turn.ctx.signal.aborted || !turn.yieldPrompt) return
+      // Invalidate cached subagent list so a wake letter written to a subagent's own mailbox is never missed.
+      runningSubagentsCache.delete(session)
+      // agy's loop stops while its subagents run on.
+      if (await countRunningAsync(session, turn)) return armLogCheck(session)
+      if (session.turn !== turn || turn.closed || turn.ctx.signal.aborted || !turn.yieldPrompt) return
+      console.warn(
+        `rudderd: ${host.label} session ${session.id} answered ${Date.now() - state.heardAt} ms ago with session/prompt still open; ended on its conversation log`,
+      )
+      turn.yieldPrompt()
+      return
+    }
+    if (session.turn !== turn || turn.closed || turn.ctx.signal.aborted) return
+    armLogCheck(session, LOG_RECHECK_MS[Math.min(check.attempt++, LOG_RECHECK_MS.length - 1)])
+  }
+
+  return {
+    async progressedAt(nativeId: string): Promise<number | undefined> {
+      if (!NATIVE_ID.test(nativeId)) return undefined
+      const mark = await readLogAsync(nativeId, recordMark)
+      if (mark === undefined) return undefined
+      const last = marks.get(nativeId)
+      const at = last && last.mark !== mark ? Date.now() : last?.at
+      marks.delete(nativeId)
+      marks.set(nativeId, { mark, at })
+      if (marks.size > MARKS_MAX) marks.delete(marks.keys().next().value!)
+      return at
+    },
+    hasOpenWork(session: LiveSession): boolean {
+      const state = states.get(session)
+      if (!state) return false
+      void refreshOpenWork(session, state)
+      return state.openWork ?? state.owedAt !== undefined
+    },
+    async beforeTurn(_conn: Connection, session: LiveSession, ctx: AdapterContext): Promise<void> {
+      if (ctx.continuation) return
+      const state = stateOf(session)
+      await hydrateState(session, state)
+      state.prePromptStep = undefined
+      if (!NATIVE_ID.test(session.id)) return
+      const path = logPath(session.id)
+      let step: number | undefined
+      try {
+        await stat(path)
+        step = await readLogAsync(session.id, lastStepIndex)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") step = -1
+      }
+      state.prePromptStep = step
+      if (step !== undefined && step >= 0) state.lastStep = step
+      await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(path))
+    },
+    onPromptStart(session: LiveSession) {
+      const state = stateOf(session)
+      state.finished = false
+      state.promptAt = Date.now()
+      state.owedAt = undefined
+      runningSubagentsCache.delete(session)
+      const turn = session.turn
+      if (!turn) return
+      turnSessions.set(turn, session)
+      adoptCarried(session, turn)
+      if (turn.background.open > 0) watch(session, turn)
+      const start = state.prePromptStep
+      state.prePromptStep = undefined
+      if (start !== undefined) {
+        logChecks.set(turn, { start, since: state.promptAt, attempt: 0 })
+      }
+    },
+    onSessionUpdate(session: LiveSession, update: Json) {
+      const kind = str(update.sessionUpdate)
+      if (kind === "usage_update") {
+        const state = stateOf(session)
+        promoteBackgroundTools(session, state)
+        state.finished = true
+        state.heardAt = Date.now()
+        const check = session.turn && logChecks.get(session.turn)
+        if (check) check.attempt = 0
+        armLogCheck(session)
+        return
+      }
+      if (!["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(kind)) return
+      const state = stateOf(session)
+      if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+        promoteBackgroundTools(session, state)
+      }
+      state.finished = false
+      state.heardAt = Date.now()
+      if (session.turn && !session.turn.paused) session.turn.yieldHold = undefined
+    },
+    afterToolUpdate(session: LiveSession, turn: Turn, _kind: unknown, update: Json) {
+      turnSessions.set(turn, session)
+      const callId = str(update.toolCallId)
+      const entry = turn.tools.get(callId)
+      const raw = entry?.raw ?? update
+      const state = stateOf(session)
+      const name = agyToolName(raw, update)
+      const input = obj(raw.rawInput)
+      const isBgTool = state.bgTools.has(callId) || isScheduleTool(raw, update)
+      const open = toolStillOpen(raw)
+      if (!isBgTool || !open) resumeSpeech(turn)
+      const hasScheduleInput = num(input.DurationSeconds) !== undefined || Boolean(str(input.CronExpression)) || Boolean(str(input.Prompt)) || Boolean(str(input.TimerCondition))
+      if (open && name === "schedule" && hasScheduleInput && !isWatchdogTimer(raw, update) && !state.bgTools.has(callId)) {
+        state.bgTools.add(callId)
+        turn.background.start(callId, { kind: "command", title: scheduleTitle(input), toolId: entry?.id })
+        watch(session, turn)
+        return
+      }
+      if (!open) {
+        if (state.bgTools.has(callId)) {
+          state.bgTools.delete(callId)
+          dropCarried(session, callId)
+          const output = toolOutput(raw) ?? ""
+          const exitCode = num(obj(raw.rawOutput).exitCode) ?? num(raw.exitCode) ?? commandExitCode(output)
+          const status = raw.status === "failed" || (exitCode !== undefined && exitCode !== 0)
+            ? "failed"
+            : raw.status === "cancelled"
+              ? "cancelled"
+              : "done"
+          turn.background.end(callId, status, exitCode)
+        }
+        if (raw.status !== "completed") return
+        if (name === "send_message") void countAsync(session, turn, state, str(input.Recipient))
+        if (name !== "invoke_subagent") return
+        state.launches.push({ role: str(input.Role), toolId: entry?.id, at: Date.now() })
+        watch(session, turn)
+      }
+    },
+    async afterPromptReturn(_conn: Connection, session: LiveSession, turn: Turn, result: Json | undefined) {
+      if (!result || turn.ctx.signal.aborted || turn.closed) return
+      const state = stateOf(session)
+      // A report as old as the answer may not have been polled yet.
+      if (turn.background.open > 0) await take(session, turn, state)
+      for (const callId of turn.background.running()) {
+        if (!state.bgTools.has(callId)) continue
+        state.bgTools.delete(callId)
+        dropCarried(session, callId)
+        turn.background.end(callId, "done")
+      }
+      if (NATIVE_ID.test(session.id)) {
+        await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
+        const latest = await readLogAsync(session.id, lastStepIndex)
+        if (latest !== undefined) state.lastStep = latest
+      }
+      await refreshOpenWork(session, state)
+    },
+    // A log that keeps loop records ends a continuation on agy's own record, so a run with pauses stays one turn.
+    useContinuationQuietTimer(session: LiveSession) {
+      const cached = logStatusCache.get(session.id)
+      const keepsLoops = cached?.loopStopped !== undefined
+      if (keepsLoops) ledgerWakes.add(session)
+      else ledgerWakes.delete(session)
+      if (NATIVE_ID.test(session.id)) {
+        void (async () => {
+          const hasLoops = await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
+          if (hasLoops) ledgerWakes.add(session)
+          else ledgerWakes.delete(session)
+        })()
+      }
+      return !keepsLoops
+    },
+    afterContinuationFold(session: LiveSession, turn: Turn) {
+      if (!ledgerWakes.has(session)) return
+      const state = stateOf(session)
+      const step = state.lastStep ?? -1
+      const wake = { since: state.promptAt, step, heardAt: state.heardAt, attempt: 0 }
+      wakes.set(turn, wake)
+      void readLogAsync(session.id, lastStepIndex).then((latest) => {
+        if (latest !== undefined && wakes.get(turn) === wake) {
+          wake.step = latest
+          state.lastStep = latest
+        }
+      })
+      settleWake(session, turn)
+    },
+    continuationAtDeadline(session: LiveSession, turn: Turn) {
+      const wake = wakes.get(turn)
+      if (!wake) return undefined
+      const state = stateOf(session)
+      const cached = logStatusCache.get(session.id)
+      const needsLog = NATIVE_ID.test(session.id) && (!cached || state.heardAt > cached.at)
+      const needsMail = !state.unreadMailSince || state.unreadMailSince.since !== wake.since || state.heardAt > state.unreadMailSince.at
+      const needsRefresh = needsLog || needsMail || state.openWork === undefined
+      if (needsRefresh && !state.logRefreshing) {
+        const run = (async () => {
+          await refreshOpenWork(session, state)
+          if (NATIVE_ID.test(session.id)) {
+            await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
+            const latest = await readLogAsync(session.id, lastStepIndex)
+            if (latest !== undefined) state.lastStep = latest
+          }
+          const count = await unreadMailAsync(session, wake.since)
+          state.unreadMailSince = { since: wake.since, at: Date.now(), count }
+        })().finally(() => {
+          if (state.logRefreshing === run) state.logRefreshing = undefined
+        })
+        state.logRefreshing = run
+      } else if (NATIVE_ID.test(session.id) && !state.logRefreshing) {
+        void readLogAsync(session.id, lastStepIndex).then((latest) => {
+          if (latest !== undefined) state.lastStep = latest
+        })
+      }
+      // Wait for an in-flight refresh triggered by newer output or missing snapshot before falling back to a "long" timeout.
+      if (needsRefresh || state.logRefreshing) return "working"
+      const quiet = Date.now() - state.heardAt >= SPOKEN_MS
+      const cachedDone = cached?.unreadable !== true && cached?.loopStopped === true
+      const noUnreadMail = state.unreadMailSince?.since === wake.since && state.unreadMailSince.count === 0
+      if (!holdsTurn(turn) && cachedDone && noUnreadMail && state.openWork === false) return quiet ? "done" : "working"
+      // What it waits for runs on. Ending the turn here sends session/cancel, which would stop all of it.
+      const recent = Date.now() - SUBAGENT_SILENT_MS
+      if (state.openWork !== false || turn.background.openTasks().some((task) => task.startedAt > recent)) return "working"
+      const step = state.lastStep ?? wake.step
+      const moved = step > wake.step || state.heardAt > wake.heardAt
+      wake.step = step
+      wake.heardAt = state.heardAt
+      return moved ? "working" : undefined
+    },
+    cleanupTurn(turn: Turn) {
+      clearTimeout(wakes.get(turn)?.timer)
+      wakes.delete(turn)
+      clearTimeout(logChecks.get(turn)?.timer)
+      clearTimeout(watches.get(turn)?.timer)
+      watches.delete(turn)
+      if (!turn.ctx.signal.aborted) return
+      const session = turnSessions.get(turn)
+      const state = session ? states.get(session) : undefined
+      if (!state) return
+      for (const callId of [...turn.tools.keys(), ...turn.background.running()]) {
+        state.bgTools.delete(callId)
+        if (session) dropCarried(session, callId)
+      }
+      if (session) runningSubagentsCache.delete(session)
+      state.launches.length = 0
+    },
+  }
+}
+
+/** Antigravity ACP dialect: schema grouping, per-model efforts, native `agy usage --json` quota, and subagents from its own files. */
+export const antigravityDialect: AcpDialect = {
+  name: "antigravity",
+  schemaGrouper: antigravitySchemaGrouper,
+  mergeToolExtra(raw, update) {
+    if (typeof update.name === "string" && update.name) raw.antigravityTool = update.name
+  },
+  isToolOpen(raw) {
+    return raw.agyYielded ? false : undefined
+  },
+  // thought_level only covers the current model and vanishes on Orchestrator; availableModels lists every
+  // `<model>-<effort>` pair, and a model without levels under its plain id.
+  enrichModel(model, _allModels, meta) {
+    const efforts = EFFORTS.filter((effort) => meta.has(`${model.id}-${effort}`))
+    return efforts.length || meta.has(model.id) ? { ...model, efforts } : model
+  },
+  createInstance(host: AcpDialectHost) {
+    return {
+      ...createAntigravitySubagents(host),
+      limits: cachedQuota(host.label, (options) => {
+        if (options?.noSpawn) return Promise.reject(new BackgroundListSkipped(`${host.label} has no warm quota cache`))
+        return readAntigravityQuota(host.command)
+      }, {
+        credentialsChangedAt: host.credentialsChangedAt,
+      }),
+    }
+  },
+}

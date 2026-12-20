@@ -32,4 +32,16 @@ describe("MagicDNS name", () => {
     await tailnet.refresh()
     expect(tailnet.current).toBeNull()
   })
+
+  test("tries every tailscale candidate until one resolves to ts.net", async () => {
+    const first: HostCandidate = { address: "100.64.0.1", iface: "utun3", kind: "tailscale" }
+    const asked: string[] = []
+    const name = await resolveTailnetName([LAN, first, TAILNET], async (address) => {
+      asked.push(address)
+      if (address === first.address) throw new Error("NXDOMAIN")
+      return ["Mac-Studio.tail1234ab.ts.net."]
+    })
+    expect(asked).toEqual(["100.64.0.1", "100.101.7.9"])
+    expect(name).toBe("mac-studio.tail1234ab.ts.net")
+  })
 })

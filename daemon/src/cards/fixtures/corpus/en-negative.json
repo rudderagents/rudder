@@ -1,0 +1,44 @@
+[
+  {
+    "id": "en-neg-steps",
+    "model": "Claude",
+    "reason": "step summary without pick prompt",
+    "text": "Completed the following steps:\n1. Updated the watch view models\n2. Added strict conflict validation\n3. Ran the test suite"
+  },
+  {
+    "id": "en-neg-which-files",
+    "model": "Codex",
+    "reason": "descriptive list of changed files",
+    "text": "Which files were changed:\n- **server.ts**: added route\n- **store.ts**: added helper"
+  },
+  {
+    "id": "en-neg-api-fields",
+    "model": "Qwen",
+    "reason": "API parameter list",
+    "text": "Request body fields:\n- **cardId**: target card ID\n- **itemId**: item ID\n- **optionId**: selected option ID"
+  },
+  {
+    "id": "en-neg-or-question",
+    "model": "DeepSeek",
+    "reason": "question with 'or' must not trigger confirm",
+    "text": "Should we keep the legacy route or remove it completely?"
+  },
+  {
+    "id": "en-neg-why-question",
+    "model": "Grok",
+    "reason": "explanatory why question",
+    "text": "Why did the long poll time out? Could it be that the port was blocked?"
+  },
+  {
+    "id": "en-neg-unclosed-fence",
+    "model": "Gemini",
+    "reason": "unclosed fence wraps trailing choices",
+    "text": "Example output:\n```text\nChoose one:\n- **Option A**\n- **Option B**"
+  },
+  {
+    "id": "en-neg-markdown-link-inline",
+    "model": "Copilot",
+    "reason": "P3 forbids markdown links",
+    "text": "Choose one: ① [Merge](https://example.com), ② Keep"
+  }
+]

@@ -18,17 +18,35 @@ export function setCapabilitiesMeta(meta: Frame) {
   capabilitiesMeta = meta
 }
 
+// The daemon advertises `elicitation: { form: {} }` to every ACP agent but Grok and Copilot (Task 1, 2026-11-28);
+// recorders for the other agents opt in with setElicitation(true).
+let advertiseElicitation = false
+export function setElicitation(on: boolean) {
+  advertiseElicitation = on
+}
+
 export async function initialize(rec: Recording): Promise<{ rpc: RpcRecording; init: Frame }> {
   const rpc = new RpcRecording(rec)
-  const params = capabilitiesMeta ? { ...CLIENT_INFO, clientCapabilities: { ...CLIENT_INFO.clientCapabilities, _meta: capabilitiesMeta } } : CLIENT_INFO
+  const clientCapabilities: Frame = { ...CLIENT_INFO.clientCapabilities }
+  if (capabilitiesMeta) clientCapabilities._meta = capabilitiesMeta
+  if (advertiseElicitation) clientCapabilities.elicitation = { form: {} }
+  const params = { ...CLIENT_INFO, clientCapabilities }
   const init = await rpc.request("initialize", params, 60_000)
   return { rpc, init }
+}
+
+// Runs right after session/new (DSH's default model id is not one api.deepseek.com serves, so its recorder selects one).
+let afterNewSession: ((session: AcpSession) => Promise<void>) | undefined
+export function setAfterNewSession(hook: (session: AcpSession) => Promise<void>) {
+  afterNewSession = hook
 }
 
 export async function newSession(rec: Recording, cwd: string, mcpServers: Frame[] = []): Promise<AcpSession> {
   const { rpc, init } = await initialize(rec)
   const created = await rpc.request("session/new", { cwd, mcpServers }, 60_000)
-  return { rpc, init, created, sessionId: String(created.sessionId) }
+  const session = { rpc, init, created, sessionId: String(created.sessionId) }
+  await afterNewSession?.(session)
+  return session
 }
 
 type Policy = { approve?: boolean; cancel?: boolean; timeoutMs?: number }
@@ -149,7 +167,8 @@ export function acpPaidScenarios(skip: Set<string> = new Set()): Scenario[] {
         await first.close()
         const { rpc, init } = await initialize(start())
         const caps = (init.agentCapabilities ?? {}) as Frame
-        const method = caps.loadSession ? "session/load" : "session/resume"
+        // The same choice adapter/acp.ts makes: session/resume where advertised (no replay), else session/load.
+        const method = (caps.sessionCapabilities as Frame | undefined)?.resume ? "session/resume" : "session/load"
         await rpc.request(method, { sessionId: session.sessionId, cwd, mcpServers: [] }, 60_000)
         await prompt({ rpc, init, created: {}, sessionId: session.sessionId }, "What word did I ask you to remember?")
       },

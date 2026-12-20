@@ -10,6 +10,7 @@ regexTarget = "line"
 regexes = ['''"api_message_id":\s*"[^"]*"''']
 paths = [
   '''daemon/src/adapter/redact\.test\.ts''',        # fake keys for the redaction tests
+  '''daemon/src/account/fixtures/letter-vector\.json''', # throwaway sealed-letter test vector
   '''daemon/src/relay/fixtures/pass-vector\.json''', # Ed25519 test vector, never used by any live relay
 ]
 stopwords = [

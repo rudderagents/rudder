@@ -10,8 +10,8 @@ a reasonable time to release a fix before disclosing publicly.
 
 ## Scope
 
-In scope: the `rudder` daemon and the protocol in this repository, and the release binaries published through
-`rudderagents/homebrew-tap` — for example authentication bypass on the pairing or device endpoints, ways for a
+In scope: the `rudder` daemon, the `rudder-launcher` launcher (`crates/rudder-launcher/`), and the protocol in this repository, the release binaries published through
+`rudderagents/homebrew-tap`, and Windows CI builds from `.github/workflows/windows.yml` — for example authentication bypass on the pairing or device endpoints, ways for a
 network peer or the relay to read or alter session content, path traversal in the file and attachment endpoints,
 or signing/notarization problems with the published binaries.
 
@@ -25,4 +25,5 @@ Only the latest release receives security fixes. Upgrade with `brew upgrade rudd
 ## Verifying what you run
 
 See "Verify the binary" in [README.md](README.md) for checksums, `codesign` (Team ID `RU6YBAV7ZA`) and notarization
-checks, and [NETWORK.md](NETWORK.md) for every connection the daemon makes.
+checks, [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for code signing scope and Windows verification,
+[NETWORK.md](NETWORK.md) for every connection the daemon makes, and the [Privacy Policy](https://rudderagents.com/privacy/).

@@ -122,21 +122,39 @@ export function createSampleWorker(options: { idleMs?: number; timeoutMs?: numbe
   const spawn = options.spawn ?? spawnLines
   let proc: LineProcess | null = null
   let lines: string[] = []
-  let waiting: ((text: string) => void) | null = null
+  let active: { child: LineProcess; resolve: (text: string) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null
   let idle: ReturnType<typeof setTimeout> | undefined
 
+  const settleReject = (expectedChild: LineProcess, error: Error) => {
+    if (!active || active.child !== expectedChild) return
+    const current = active
+    active = null
+    clearTimeout(current.timer)
+    current.reject(error)
+  }
+
   const start = (): LineProcess => {
+    lines = []
     const child = spawn(sampleWorkerArgv(), {
       onLine: (line) => {
+        if (proc !== child) return
         if (line !== SAMPLE_END) return void lines.push(line)
         const text = lines.join("\n")
         lines = []
-        waiting?.(text)
-        waiting = null
+        if (active && active.child === child) {
+          const current = active
+          active = null
+          clearTimeout(current.timer)
+          current.resolve(text)
+        }
       },
     })
-    void child.exited.then(() => {
-      if (proc === child) proc = null
+    void child.exited.then((code) => {
+      if (proc === child) {
+        proc = null
+        lines = []
+      }
+      settleReject(child, new Error(`powershell exited with code ${code}${child.stderrTail() ? `: ${child.stderrTail()}` : ""}`))
     })
     return child
   }
@@ -145,32 +163,28 @@ export function createSampleWorker(options: { idleMs?: number; timeoutMs?: numbe
     clearTimeout(idle)
     const child = proc
     proc = null
+    lines = []
     void child?.stop({ closeStdinFirst: true, graceMs: 1000 })
   }
 
   return {
     async read(): Promise<CommandResult> {
-      if (waiting) throw new Error("a Windows reading is already running")
+      if (active) throw new Error("a Windows reading is already running")
       proc ??= start()
       const child = proc
       clearTimeout(idle)
       const text = await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
-          waiting = null
+          settleReject(child, new Error(`powershell gave no reading within ${timeoutMs / 1000}s${child.stderrTail() ? `: ${child.stderrTail()}` : ""}`))
           close()
-          reject(new Error(`powershell gave no reading within ${timeoutMs / 1000}s${child.stderrTail() ? `: ${child.stderrTail()}` : ""}`))
         }, timeoutMs)
-        waiting = (value) => {
-          clearTimeout(timer)
-          resolve(value)
+        active = { child, resolve, reject, timer }
+        try {
+          child.write("sample")
+        } catch (error) {
+          settleReject(child, error instanceof Error ? error : new Error(String(error)))
+          close()
         }
-        void child.exited.then((code) => {
-          if (!waiting) return
-          waiting = null
-          clearTimeout(timer)
-          reject(new Error(`powershell exited with code ${code}${child.stderrTail() ? `: ${child.stderrTail()}` : ""}`))
-        })
-        child.write("sample")
       })
       idle = setTimeout(close, idleMs)
       idle.unref?.()

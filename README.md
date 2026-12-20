@@ -12,11 +12,11 @@
 
 <p align="center"><b>Your coding agents, anywhere.</b></p>
 
-<p align="center">End-to-end encrypted · No account · No tracking</p>
+<p align="center">End-to-end encrypted · Account optional · No tracking</p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: FSL-1.1-ALv2" src="https://img.shields.io/badge/license-FSL--1.1--ALv2-2ea44f?style=flat-square"></a>
-  <img alt="Platform: macOS 13+" src="https://img.shields.io/badge/platform-macOS%2013%2B-111111?style=flat-square">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square"></a>
+  <img alt="Public package: macOS 13+" src="https://img.shields.io/badge/package-macOS%2013%2B-111111?style=flat-square">
   <a href="#install"><img alt="Homebrew" src="https://img.shields.io/badge/homebrew-rudderagents%2Ftap-f9d094?style=flat-square"></a>
 </p>
 
@@ -28,47 +28,55 @@
   <a href="#install">Install</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#use">Use</a> ·
+  <a href="#code-signing-policy">Code signing policy</a> ·
   <a href="#security">Security</a> ·
+  <a href="https://rudderagents.com/privacy/">Privacy</a> ·
   <a href="#license">License</a>
 </p>
 
-Rudder lets you steer the coding agents on your Mac from your iPhone. This repository holds the part that runs on
+Rudder lets you steer the coding agents on your computer from your iPhone. This repository holds the part that runs on
 your computer: the `rudder` daemon, plus the wire protocol the phone and the daemon speak.
 
 The daemon starts the official coding-agent CLIs you already use, keeps your sessions on your computer, and
-streams them to the phone. Your code and transcripts stay on your machine.
+sends the conversations and files you open to your phone over an encrypted connection. Each agent connects to its model provider according to its own settings.
 
-> **What is open and what is not.** Only the computer daemon (`daemon/`) and the protocol definitions
-> (`daemon/src/protocol.ts`, `protocol/swift/` = the `RudderProtocol` Swift package) are published here, under the
-> [Functional Source License 1.1 with an Apache 2.0 future license](#license). The Rudder iOS app, relay service and
+> **What is open and what is not.** Only the computer daemon (`daemon/`), launcher (`crates/rudder-launcher/`), and
+> protocol definitions (`daemon/src/protocol.ts`, `protocol/swift/` = the `RudderProtocol` Swift package) are published
+> here, under the [Apache License 2.0](#license). The Rudder iOS app, relay service and
 > push gateway are distributed separately. See [NETWORK.md](NETWORK.md) for what the daemon sends over the network.
 
 ## Install
 
+### On a Mac
+
+Install the command on the Mac that runs your coding agents, then start pairing:
+
 ```sh
 brew install rudderagents/tap/rudder
+rudder
 ```
 
-The formula installs a prebuilt, Developer ID–signed and Apple-notarized single-file binary. (homebrew-core only
-accepts formulae built from source, which is why the notarized binary lives in our own tap.)
+The public package supports macOS 13 (Ventura) or later. Homebrew selects the signed, notarized binary for Apple silicon or Intel. See the [Rudder website](https://rudderagents.com/) for app availability.
 
-See the [Homebrew tap](https://github.com/rudderagents/homebrew-tap) for release binaries and the [Rudder website](https://rudderagents.com/) for iPhone availability.
+### On Linux
 
-### Supported systems
+The public Homebrew package currently supports macOS. Check the [release assets](https://github.com/rudderagents/homebrew-tap/releases) for a package for your Linux system.
 
-- macOS on Apple silicon (`darwin-arm64`) and Intel (`darwin-x64`). Two separate binaries are published; Homebrew
-  picks the right one.
-- macOS 13.0 (Ventura) or later (the binaries are built with a minimum OS version of 13.0).
-- Windows builds exist in the source tree (`daemon/scripts/build-windows.sh`) but are **not released** for 1.0.
+### On Windows
+
+Windows x64 and arm64 packages (the `rudder.exe` launcher and `runtime\rudder.exe` seed runtime) are built directly from this repository in GitHub Actions (`.github/workflows/windows.yml`). Signed Windows releases will be published once SignPath Foundation enrollment completes (see [Code signing policy](#code-signing-policy)).
+
+Once installed, `rudder install`, `rudder status`, and `rudder uninstall` manage the logon Scheduled Task.
 
 ## How it works
 
 <p align="center"><img alt="One command on your Mac, then scan to pair" src="docs/assets/feature-install-en.png" width="100%"></p>
 
-Run `rudder` and scan the QR code with the Rudder app on your iPhone. The code is single-use; after a phone pairs,
-the token rotates and the terminal prints the next one.
+Open a pairing window by running `rudder` (or `rudder pair`). On the same Wi‑Fi, the Rudder app finds this
+computer; tap Connect and type the 6-digit code the terminal shows. You can also scan the QR code. With a Rudder
+account, run `rudder login` once and the computer appears on every device signed in to that account.
 
-<p align="center"><img alt="Read the exact command, then approve it" src="docs/assets/feature-approve-en.png" width="100%"></p>
+<p align="center"><img alt="The Lock Screen shows a command summary. Open Rudder for the full command." src="docs/assets/feature-approve-en.png" width="100%"></p>
 
 When an agent wants to run a command or edit a file, the request shows up in the chat, on your lock screen and in
 the Dynamic Island. Approve, deny, or keep chatting.
@@ -76,23 +84,31 @@ the Dynamic Island. Approve, deny, or keep chatting.
 <p align="center"><img alt="Away from home, the relay can't read your traffic" src="docs/assets/feature-relay-en.png" width="100%"></p>
 
 On the same Wi-Fi or Tailscale tailnet the phone connects directly (`https`/`wss` on port 7749, with certificate
-fingerprint pinning). When a direct connection is unavailable, supported actions can use the Rudder relay. A
+fingerprint pinning). Both direct routes are free. When neither is available, Rudder Pro lets you read and reply through the official relay. A
 pairing-derived, end-to-end encrypted Noise channel lets the relay forward ciphertext. See [NETWORK.md](NETWORK.md).
 
 ## Use
 
 ```sh
-rudder               # run the daemon in this terminal and show a pairing QR code
+rudder               # run the daemon in this terminal, open a pairing window and show a QR code
+rudder login         # add this computer to your Rudder account (prints a link to confirm on a signed-in device)
+rudder logout        # remove it from your account; paired phones keep working
 ```
 
-Scan the code with the Rudder app on your iPhone. The code is single-use; after a phone pairs, the token rotates
-and the terminal prints the next one. If a daemon is already running, `rudder` shows its code instead.
+The pairing window stays open for 10 minutes or until a phone pairs. Nearby phones find the computer and pair with
+a 6-digit code (valid 120 seconds, three wrong tries void it), or you can scan the QR code, which is single-use.
+If a daemon is already running, `rudder` shows its fresh code instead. An account is optional: pairing without one
+works exactly the same, and `rudder login` only adds the computer to the devices you have signed in.
 
 The phone reaches the daemon directly over your LAN or a Tailscale tailnet (`https`/`wss` on port 7749, a
-self-signed certificate the app pins by fingerprint), or through the end-to-end encrypted Rudder relay when you
+self-signed certificate the app pins by fingerprint), or with Rudder Pro through the end-to-end encrypted Rudder relay when you
 are away (see [NETWORK.md](NETWORK.md)).
 
-Keep it running in the background:
+On Linux, leave the terminal running `bun start` open or use a service manager you configured. Check that terminal or
+service manager for its status. On Windows, an installed Windows build uses `rudder install`, `rudder status` and
+`rudder uninstall` to manage its logon Scheduled Task.
+
+On macOS, keep it running in the background:
 
 ```sh
 rudder install       # register a user LaunchAgent: starts at login, restarts after a crash
@@ -117,7 +133,7 @@ again, so the new binary takes over.
 Other commands:
 
 ```sh
-rudder pair                  # show a fresh pairing code for the running daemon (local machine only)
+rudder pair                  # open a 10-minute pairing window and show a fresh code (local machine only)
 rudder devices               # list paired phones
 rudder devices revoke NAME   # disconnect a phone; it must pair again
 rudder relay on|off          # use the official relay or not (default: on)
@@ -132,8 +148,8 @@ brew upgrade rudder
 rudder install       # if you use background mode: restart the LaunchAgent on the new binary
 ```
 
-To remove everything: `rudder uninstall --purge && brew uninstall rudder`. (`rudder uninstall` only removes the
-LaunchAgent; it does not touch the Homebrew package.)
+On macOS, remove the LaunchAgent, data and package with `rudder uninstall --purge && brew uninstall rudder`.
+On Linux, stop the daemon and remove the source checkout. The data directory is separate.
 
 ### Stable names
 
@@ -146,7 +162,7 @@ Future Rudder desktop apps rely on these names; they will not change within 1.x.
 | local socket | `$RUDDER_HOME/rudder.sock`, owner-only (Windows builds use the token channel file `rudder-local.json` instead) |
 | default port | `7749` (override with `RUDDER_PORT`) |
 
-Only one daemon serves a data directory. Running `rudder` while one already answers shows that daemon's fresh pairing code and exits 0. If the socket accepts connections but the daemon does not answer within 3 seconds, `rudder` exits 1 with ``rudder is already running for <dataDir> (socket <path>). Stop it first, or use `rudder status`.``
+Only one daemon serves a data directory. Running `rudder` while one already answers shows that daemon's fresh pairing code and exits 0. If the socket accepts connections but the daemon does not answer within 3 seconds, `rudder` exits 1 with ``rudder is already running for <dataDir> (socket <path>). Stop it first. On macOS or Windows, `rudder status` reports the installed service state.``
 
 `rudder pair --json` is the scripted form of `rudder pair`. On success it prints one line on stdout and exits 0:
 
@@ -164,7 +180,7 @@ Only one daemon serves a data directory. Running `rudder` while one already answ
 | `RUDDER_PUSH_GATEWAY=off` | no lock-screen notifications are sent |
 | `RUDDER_UPDATE_CHECK=off` | no daily check for a newer Homebrew release |
 
-With all three off, the daemon only listens for your phone on the local network.
+These settings disable the official relay, push notifications and update checks. A computer added to a Rudder account still contacts the account service. Run `rudder logout` to remove it from the account.
 
 ## Verify the binary
 
@@ -219,16 +235,20 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution process and DCO sign
 
 ## License
 
-The daemon and the protocol are licensed under the **Functional Source License, Version 1.1, ALv2 Future License**
-(`FSL-1.1-ALv2`, also written FSL-1.1-Apache-2.0). In short: you may use, modify and redistribute the software for any
-purpose except a competing commercial product or service; two years after each version is released, that version
-also becomes available under the Apache License 2.0. See [LICENSE](LICENSE) for the full terms.
+The daemon, launcher, and protocol are licensed under the **Apache License, Version 2.0** (`Apache-2.0`). See
+[LICENSE](LICENSE) for the full terms.
 
 The release binaries also contain the Bun runtime and the libraries it links (MIT, and LGPL for JavaScriptCore /
 WebKit and tinycc); their licenses ship next to the binary in `THIRD_PARTY_NOTICES` and live in
 [packaging/notices](packaging/notices).
 
 "Rudder" and the Rudder logo are trademarks of Yu Zhu; the license does not grant rights to them.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+macOS releases are signed with Apple Developer ID (`Team ID: RU6YBAV7ZA`) and notarized by Apple. Windows binaries are built in GitHub Actions (`.github/workflows/windows.yml`) and are enrolling with SignPath Foundation; unsigned CI artifacts are never distributed as signed releases. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing scope, team roles, and verification steps, [Privacy Policy](https://rudderagents.com/privacy/) for privacy terms, and [NETWORK.md](NETWORK.md) for every outbound connection the daemon makes.
 
 ## Security
 

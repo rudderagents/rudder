@@ -5,6 +5,7 @@ import { DONE_WINDOW_MS, NotifyPolicy } from "./notify-policy"
 import { openPush, PushNotifier, type PushPayload } from "./push"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 const TICKET = "dGlja2V0LWZvci1waG9uZS1vbmU"
 
@@ -21,12 +22,24 @@ function policy(start = 1_000) {
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
 
 describe("NotifyPolicy: the done window (v67 A4)", () => {
+  test("completion batches only include results routed to the same device", () => {
+    const policy = new NotifyPolicy()
+    const firstPhone = { stoppedByUser: false, deviceKey: "first" }
+    const secondPhone = { stoppedByUser: false, deviceKey: "second" }
+    expect(policy.turnEnded(done("a", "Only first"), firstPhone)?.payload.kind).toBe("done")
+    expect(policy.turnEnded(done("b", "Both phones"), secondPhone)?.payload.kind).toBe("done")
+    const batch = policy.turnEnded(done("b", "Both phones"), firstPhone)
+    expect(batch?.payload.sessions?.map((session) => session.sessionId)).toEqual(["a", "b"])
+    const secondBatch = policy.turnEnded(done("c", "Only second"), secondPhone)
+    expect(secondBatch?.payload.sessions?.map((session) => session.sessionId)).toEqual(["b", "c"])
+  })
+
   test("one, two, three finished sessions in a window: done, then doneBatch under the same collapse id, ringing once", () => {
     const { clock, policy: p } = policy()
     const first = p.turnEnded(done("a", "修复登录跳转", { added: 26, removed: 2, files: 3 }), { stoppedByUser: false })
@@ -47,7 +60,7 @@ describe("NotifyPolicy: the done window (v67 A4)", () => {
     expect(third?.collapseId).toBe("done-w-w1")
     expect(third?.sound).toBe(false)
     // An extension older than v67 still reads something.
-    expect(third?.payload.title).toBe("3 个会话做完了")
+    expect(third?.payload.title).toBe("3 个会话已完成")
   })
 
   test("the window starts at the first and does not slide", () => {
@@ -146,6 +159,22 @@ describe("device prefs (v67 A5)", () => {
     expect(refused.error?.code).toBe("invalid")
   })
 
+  test("device.registerPush merges prefs keys: daemonUpdate leaves done alone", async () => {
+    const devices = new Store(":memory:")
+    devices.putDevice({ id: "d", session_key: "k", name: "phone", created_at: 0, push_token: null })
+    const adapter: AgentAdapter = { spec: { ...FAKE_SPEC, id: "s", label: "s" }, reply: async () => {} }
+    const svc = new SessionService(devices, adapter, () => {}, { push: () => {} })
+    await svc.invoke("device.registerPush", { ticket: TICKET, prefs: { done: false } }, "r", { deviceKey: "k" })
+    await svc.invoke("device.registerPush", { ticket: TICKET, prefs: { daemonUpdate: false } }, "r", { deviceKey: "k" })
+    expect(JSON.parse(devices.listDevices()[0]!.push_prefs!)).toEqual({ done: false, daemonUpdate: false })
+    await svc.invoke("device.registerPush", { ticket: TICKET, prefs: { done: true } }, "r", { deviceKey: "k" })
+    expect(JSON.parse(devices.listDevices()[0]!.push_prefs!)).toEqual({ done: true, daemonUpdate: false })
+    const refused = await svc.invoke("device.registerPush", { ticket: TICKET, prefs: { daemonUpdate: "no" } }, "r", { deviceKey: "k" })
+    expect(refused.error?.code).toBe("invalid")
+    const empty = await svc.invoke("device.registerPush", { ticket: TICKET, prefs: {} }, "r", { deviceKey: "k" })
+    expect(empty.error?.code).toBe("invalid")
+  })
+
   test("device.registerPush keeps liveStart until null withdraws it (r70 1.2a)", async () => {
     const devices = new Store(":memory:")
     devices.putDevice({ id: "d", session_key: "k", name: "phone", created_at: 0, push_token: null })
@@ -195,5 +224,63 @@ describe("what rudderd does not push (v67 A3)", () => {
     await svc.invoke("message.steer", { sessionId, action: "cancel" }, "s")
     await Bun.sleep(50)
     expect(pushed).toHaveLength(1)
+  })
+})
+
+describe("NotifyPolicy.previewTurnEnded", () => {
+  test("computes single-done and doneBatch with eventId without mutating windows or advancing newId", () => {
+    let idCount = 0
+    const now = 10_000
+    const np = new NotifyPolicy({ now: () => now, newId: () => `w${++idCount}` })
+    const opts = { stoppedByUser: false, deviceKey: "dev-1" }
+
+    // Preview on empty window leaves idCount and internal windows untouched.
+    const firstPayload: PushPayload = { ...done("s1", "First"), eventId: "t:turn-1" }
+    const p1 = np.previewTurnEnded(firstPayload, opts)
+    expect(p1?.payload.kind).toBe("done")
+    expect(p1?.payload.eventId).toBe("t:turn-1")
+    expect(p1?.collapseId).toBe("done-w-preview")
+    expect(idCount).toBe(0)
+
+    // Actually record s1 into the window.
+    const committed1 = np.turnEnded(firstPayload, opts)
+    expect(committed1?.collapseId).toBe("done-w-w1")
+    expect(idCount).toBe(1)
+
+    // Previewing s2 returns doneBatch with batch eventId and leaves committed window at length 1.
+    const secondPayload: PushPayload = { ...done("s2", "Second"), eventId: "t:turn-2" }
+    const p2 = np.previewTurnEnded(secondPayload, opts)
+    expect(p2?.payload.kind).toBe("doneBatch")
+    expect(p2?.payload.count).toBe(2)
+    expect(p2?.payload.eventId).toBe("batch:w1:2")
+    expect(p2?.collapseId).toBe("done-w-w1")
+    expect(idCount).toBe(1)
+
+    // Re-recording s1 proves preview did NOT append s2 to the real window.
+    const repeat1 = np.turnEnded(firstPayload, opts)
+    expect(repeat1?.payload.kind).toBe("done")
+
+    // Committing s2 then repeating s1 bumps doneBatch revision monotonically so outbox does not dedup it.
+    const batch1 = np.turnEnded(secondPayload, opts)
+    expect(batch1?.payload.eventId).toBe("batch:w1:3")
+    const batch2 = np.turnEnded({ ...done("s1", "First again"), eventId: "t:turn-3" }, opts)
+    expect(batch2?.payload.count).toBe(2)
+    expect(batch2?.payload.eventId).toBe("batch:w1:4")
+  })
+
+  test("concrete preview windowId aligns with committed turnEnded collapseId", () => {
+    let idCount = 0
+    const np = new NotifyPolicy({ now: () => 20_000, newId: () => `w${++idCount}` })
+    const windowId = np.nextWindowId()
+    const first = { ...done("s1", "One"), eventId: "t:1" }
+    const preview = np.previewTurnEnded(first, { stoppedByUser: false, deviceKey: "d1", windowId })
+    expect(preview?.collapseId).toBe("done-w-w1")
+    expect(preview?.windowId).toBe("w1")
+    const committed = np.turnEnded(first, { stoppedByUser: false, deviceKey: "d1", windowId })
+    expect(committed?.collapseId).toBe("done-w-w1")
+    expect(idCount).toBe(1)
+    const batch = np.turnEnded({ ...done("s2", "Two"), eventId: "t:2" }, { stoppedByUser: false, deviceKey: "d1" })
+    expect(batch?.collapseId).toBe("done-w-w1")
+    expect(batch?.payload.kind).toBe("doneBatch")
   })
 })

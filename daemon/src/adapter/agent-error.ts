@@ -2,6 +2,8 @@
 // plain text. Adapters throw `AgentError` when the agent's own protocol names the cause (Codex codexErrorInfo,
 // an ACP auth error); everything else is read from the failure text by `classifyAgentFailure`.
 
+import { BUILTIN_AGENT_META } from "./core/builtin-metadata"
+
 export type AgentErrorInfo =
   // resetsAt: ms on the daemon clock, when known.
   | { code: "usage_limit"; resetsAt?: number }
@@ -20,12 +22,17 @@ export class AgentError extends Error {
   }
 }
 
-// The login command each agent's CLI documents. Only agents whose command is certain are listed.
-const LOGIN_COMMANDS: Record<string, string> = { codex: "codex login" }
+const CUSTOM_LOGIN_COMMANDS = new Map<string, string>()
+
+/** Registers or clears a terminal login hint for a dynamically configured agent. */
+export function registerLoginCommand(agent: string, command: string | undefined) {
+  if (command) CUSTOM_LOGIN_COMMANDS.set(agent, command)
+  else CUSTOM_LOGIN_COMMANDS.delete(agent)
+}
 
 export function loginCommand(agent: string, text = ""): string | undefined {
   const named = text.match(/\brun\s+[`'"]?((?:[a-z][\w.-]*\s+)?(?:login|auth\s+login))\b/i)?.[1]
-  return named ?? LOGIN_COMMANDS[agent]
+  return named ?? CUSTOM_LOGIN_COMMANDS.get(agent) ?? BUILTIN_AGENT_META[agent]?.loginCommand
 }
 
 const STDERR_LINES = 6
@@ -39,9 +46,9 @@ export function stderrTail(stderr: string): string | undefined {
   return lines.length > 0 ? lines.slice(-STDERR_LINES).join("\n") : undefined
 }
 
-const USAGE_LIMIT = /usage limit|usageLimitExceeded|limit reached|rate limit(?:ed| exceeded)|quota exceeded|insufficient_quota/i
+const USAGE_LIMIT = /usage limit|usageLimitExceeded|limit reached|rate limit(?:ed| exceeded)|quota (?:exceeded|reached)|insufficient_quota/i
 const AUTH = /\b401\b|unauthori[sz]ed|not (?:logged|signed) in|please run \/login|invalid api key|authentication (?:failed|required)|requiresOpenaiAuth|未登录/i
-const EXITED = /exited with code (-?\d+)(?:[^:]*:\s*([\s\S]*))?/i
+const EXITED = /exited(?:\s+early)?\s+(?:with code|\(code)\s*(-?\d+)\)?(?:[^:]*:\s*([\s\S]*))?/i
 
 /** Reads a failure's text. Undefined: an ordinary error with no card of its own. */
 export function classifyAgentFailure(agent: string, message: string): AgentErrorInfo | undefined {

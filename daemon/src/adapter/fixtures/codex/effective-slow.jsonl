@@ -1,0 +1,3 @@
+{"expect":"initialize","result":{}}
+{"expect":"initialized"}
+{"expect":"model/list","result":{"data":[{"id":"gpt-6.3-astra","model":"gpt-6.3-astra","displayName":"GPT-6.3-Astra","description":"","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"medium","isDefault":true},{"id":"gpt-6-sol","model":"gpt-6-sol","displayName":"GPT-6-Sol","description":"","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"medium","isDefault":false}],"nextCursor":null}}

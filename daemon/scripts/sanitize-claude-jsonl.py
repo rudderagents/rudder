@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Builds the session-handoff fixtures (daemon/src/handoff/fixtures/claude-<version>/) from real Claude transcripts.
+"""Builds the session-handoff fixtures (rudderd/src/handoff/fixtures/claude-<version>/) from real Claude transcripts.
 
 Keeps the structure the parser reads (record types, uuid links, sidechain and meta flags, entrypoints, content block
 types, tool names, tool-result flags, permission decisions) and replaces every other string with a placeholder, so no
 original text, path, id or name leaves the machine. The same original string always gets the same placeholder: an
 AskUserQuestion answer still keys on its question, a tool result still names its tool_use id.
 
-    python3 -I daemon/scripts/sanitize-claude-jsonl.py OUT_DIR SRC.jsonl [SRC2.jsonl …]
+    python3 -I rudderd/scripts/sanitize-claude-jsonl.py OUT_DIR SRC.jsonl [SRC2.jsonl …]
 
 Each source contributes chain windows around the records the parser cares about (question, rejection, interrupt,
 compaction); two synthetic cases (a branch and a sidechain) are derived from the first window. Run it read-only on

@@ -35,7 +35,7 @@ test("pending and acknowledged resume claims are durable states", () => {
   store.db.close()
 })
 
-test("orderly shutdown is resumed once without replaying the original action", async () => {
+test("orderly shutdown is not auto-resumed by default, and resumes once when enabled", async () => {
   const store = new Store(":memory:")
   let entered = false
   const first: AgentAdapter = { spec: FAKE_SPEC, reply: async (_text, ctx) => {
@@ -51,6 +51,12 @@ test("orderly shutdown is resumed once without replaying the original action", a
   await service.shutdown()
   const seen: string[] = []
   const second: AgentAdapter = { spec: FAKE_SPEC, reply: async (text) => { seen.push(text) } }
+  const defaultOff = new SessionService(store, second, () => {}, { autoResume: { restartDelayMs: 5 } })
+  await Bun.sleep(30)
+  expect(seen).toEqual([])
+  await defaultOff.shutdown()
+
+  store.setMeta("continue_after_restart", "1")
   const restarted = new SessionService(store, second, () => {}, { autoResume: { restartDelayMs: 5 } })
   for (let i = 0; seen.length === 0 && i < 100; i++) await Bun.sleep(5)
   expect(seen).toEqual([RESUME_PROMPT])
@@ -85,6 +91,7 @@ test("restart claims survive a database reopen", () => {
 
 test.each(["before_accept", "after_accept"] as const)("restart recovery is idempotent at %s", async (point) => {
   const store = new Store(":memory:")
+  store.setMeta("continue_after_restart", "1")
   const session = store.createSession({ agent: FAKE_SPEC.id })
   store.patchSession(session.id, { nativeId: "kept-native" })
   const user = store.insertMessage({ id: "prompt", session_id: session.id, kind: "text", role: "user", text: "original", created_at: Date.now() })
@@ -128,4 +135,60 @@ test.each(["agent", "native", "generation"] as const)("restart continuation reje
   expect(store.listLatestTurns().find(row => row.session_id === session.id)?.id).toBe(turn.id)
   await service.shutdown()
   store.db.close()
+})
+
+test.each(["pending", "submitted"] as const)("generation recovery preserves the %s submission boundary", async (delivery) => {
+  const store = new Store(":memory:")
+  store.setMeta("continue_after_restart", "1")
+  const session = store.createSession({ agent: FAKE_SPEC.id })
+  const user = store.insertMessage({ id: "prompt", session_id: session.id, kind: "text", role: "user", text: "original", created_at: Date.now() })
+  const turn = store.createTurn(session.id, user.id, "client-message", true)
+  store.setTurnExecution(turn.id, { sessionId: session.id, turnId: turn.id, agentId: session.agent, generation: session.generation ?? 0 })
+  if (delivery === "submitted") expect(store.claimGenerationSubmission(turn.id)).toBe(true)
+  const seen: string[] = []
+  const adapter: AgentAdapter = { spec: FAKE_SPEC, tracksGenerationSubmission: true, reply: async (text, ctx) => {
+    ctx.assertLaunchCurrent?.()
+    seen.push(text)
+  } }
+  const service = new SessionService(store, adapter, () => {}, { autoResume: { restartDelayMs: 5 } })
+  try {
+    for (let attempt = 0; delivery === "pending" && seen.length === 0 && attempt < 100; attempt++) await Bun.sleep(5)
+    await Bun.sleep(30)
+    expect(seen).toEqual(delivery === "pending" ? ["original"] : [])
+    expect(store.getTurn(turn.id)?.generation_delivery).toBe("submitted")
+    expect(store.listMessages(session.id).filter((row) => row.role === "user")).toHaveLength(1)
+  } finally {
+    await service.shutdown()
+    store.db.close()
+  }
+})
+
+test.each(["daemon_shutdown", "user_stop"] as const)("pre-submit request after %s restores only for daemon shutdown", async (cause) => {
+  const store = new Store(":memory:")
+  const entered = Promise.withResolvers<void>()
+  const waiting: AgentAdapter = { spec: FAKE_SPEC, tracksGenerationSubmission: true, reply: async (_text, ctx) => {
+    entered.resolve()
+    if (!ctx.signal.aborted) await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }))
+  } }
+  const first = new SessionService(store, waiting, () => {})
+  const session = store.createSession({ agent: FAKE_SPEC.id })
+  await first.invoke("message.send", { sessionId: session.id, text: "original" }, "send")
+  await entered.promise
+  if (cause === "user_stop") await first.invoke("message.steer", { sessionId: session.id, action: "cancel" }, "stop")
+  await first.shutdown()
+  const seen: string[] = []
+  const next: AgentAdapter = { spec: FAKE_SPEC, tracksGenerationSubmission: true, reply: async (text, ctx) => {
+    ctx.assertLaunchCurrent?.()
+    seen.push(text)
+  } }
+  const restored = new SessionService(store, next, () => {})
+  try {
+    for (let retry = 0; cause === "daemon_shutdown" && seen.length === 0 && retry < 100; retry++) await Bun.sleep(5)
+    await Bun.sleep(30)
+    expect(seen).toEqual(cause === "daemon_shutdown" ? ["original"] : [])
+    expect(store.listMessages(session.id).filter(row => row.role === "user")).toHaveLength(1)
+  } finally {
+    await restored.shutdown()
+    store.db.close()
+  }
 })

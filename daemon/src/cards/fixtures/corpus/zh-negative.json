@@ -1,0 +1,86 @@
+[
+  {
+    "id": "zh-neg-work-summary",
+    "model": "Claude",
+    "reason": "numbered work summary without decision prompt",
+    "text": "已完成全部修改：\n1. 修复了消息去重逻辑\n2. 补齐了手表路由测试\n3. 通过类型检查与 lint"
+  },
+  {
+    "id": "zh-neg-steps-report",
+    "model": "Qwen",
+    "reason": "plain bullet list after colon without invitation",
+    "text": "排查过程如下：\n- 检查了本地 SQLite 索引\n- 对比了长轮询超时配置\n- 确认问题出在重连顺序"
+  },
+  {
+    "id": "zh-neg-api-params",
+    "model": "DeepSeek",
+    "reason": "API parameter list with bold keys",
+    "text": "接口参数说明：\n- **cardId**：卡片唯一标识\n- **itemId**：题目编号\n- **optionId**：所选选项编号"
+  },
+  {
+    "id": "zh-neg-fenced-code",
+    "model": "Codex",
+    "reason": "choice-like text inside fenced code block",
+    "text": "示例提示如下：\n```md\n请选择如何处理：\n- **合并进 main**\n- **保留分支**\n```"
+  },
+  {
+    "id": "zh-neg-blockquote",
+    "model": "Grok",
+    "reason": "choice-like text inside blockquote",
+    "text": "> 1. 方案 A\n> 2. 方案 B\n> 选哪个？"
+  },
+  {
+    "id": "zh-neg-table",
+    "model": "Gemini",
+    "reason": "markdown table",
+    "text": "| 方案 | 优缺点 |\n|---|---|\n| A | 简单 |\n| B | 完整 |"
+  },
+  {
+    "id": "zh-neg-nested-list",
+    "model": "Claude",
+    "reason": "nested sublist",
+    "text": "请决定如何处理：\n- **方案 A**\n  - 子步骤 1\n  - 子步骤 2\n- **方案 B**"
+  },
+  {
+    "id": "zh-neg-or-question",
+    "model": "Copilot",
+    "reason": "alternative question with 还是 should not trigger confirm",
+    "text": "你是要合并进 main 还是继续留在这个分支？"
+  },
+  {
+    "id": "zh-neg-rhetorical-why",
+    "model": "Antigravity",
+    "reason": "explanatory/rhetorical question",
+    "text": "为什么会出现重连抖动？是不是因为缓存没清？"
+  },
+  {
+    "id": "zh-neg-consult-right",
+    "model": "Claude",
+    "reason": "pure consultative question",
+    "text": "我先按这个思路整理好了，你看这样行吗？"
+  },
+  {
+    "id": "zh-neg-quoted-inline",
+    "model": "Qwen",
+    "reason": "inline circled markers inside quotes",
+    "text": "文档里写了「请选择 ① 合并、② 保留」作为示例。"
+  },
+  {
+    "id": "zh-neg-duplicate-labels",
+    "model": "Codex",
+    "reason": "duplicate cleaned option labels must fall back to plain prose",
+    "text": "请选择：\n- **保持现状**：不改代码\n- **保持现状**：只补测试"
+  },
+  {
+    "id": "zh-neg-bold-summary-open-q",
+    "model": "Claude",
+    "reason": "bold status list followed by yes/no or open non-pick question",
+    "text": "总结如下：\n- **登录页**：已更新\n- **设置页**：已对齐\n\n你看还有别的要改吗？"
+  },
+  {
+    "id": "zh-neg-html-block",
+    "model": "Gemini",
+    "reason": "preceding html block blocks P3",
+    "text": "<div>旧内容</div>\n\n请选择 ① 选项一、② 选项二。"
+  }
+]

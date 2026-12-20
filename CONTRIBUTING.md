@@ -22,8 +22,8 @@ GitHub. From 1.1 this repository becomes the primary home of the code and pull r
 ## License of contributions
 
 Sign off every commit (`git commit -s`) to certify the [Developer Certificate of Origin](https://developercertificate.org/).
-By contributing you license your contribution to the project under the Apache License 2.0, so it can be
-distributed under this repository's license (FSL-1.1-ALv2, which converts to Apache-2.0 two years after each release).
+By contributing you license your contribution to the project under the Apache License 2.0, matching this
+repository's license.
 Commits without a sign-off cannot be accepted.
 
 ## Security issues

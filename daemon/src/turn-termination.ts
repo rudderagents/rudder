@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 export type TurnTerminationCause =
-  | "user_stop" | "background_stop" | "queue_promote" | "session_removed" | "agent_switch"
+  | "user_stop" | "background_stop" | "queue_promote" | "stall_continue" | "session_removed" | "agent_switch"
   | "daemon_shutdown" | "restart_recovery" | "watchdog" | "transport_closed"
   | "engine_error" | "auth_required" | "usage_limit" | "unknown"
   // Plan 2026-11-18: the turn ended without the agent's own end signal (no idle frame to wait for), on quiet or a cap.
@@ -30,16 +30,17 @@ export type TurnTermination = {
   }
 }
 
-const EXPLICIT = new Set<TurnTerminationCause>(["user_stop", "background_stop", "queue_promote", "session_removed", "agent_switch"])
+const EXPLICIT = new Set<TurnTerminationCause>(["user_stop", "background_stop", "queue_promote", "stall_continue", "session_removed", "agent_switch"])
 
 export function recordTermination(current: TurnTermination | undefined, incoming: TurnTermination): TurnTermination {
-  if (!current || (EXPLICIT.has(incoming.cause) && !EXPLICIT.has(current.cause))) return incoming
+  // A stop that means to carry on gives way to one that does not.
+  if (!current || (EXPLICIT.has(incoming.cause) && (!EXPLICIT.has(current.cause) || current.cause === "stall_continue"))) return incoming
   return current
 }
 
 export function restartCandidate(turn: { id: string; phase: string; updatedAt: number; outcome?: { termination?: TurnTermination } }, now: number, enabled: boolean, windowMs = 1_800_000): boolean {
   const cause = turn.outcome?.termination?.cause
-  return enabled && turn.phase === "interrupted" && (cause === "daemon_shutdown" || cause === "restart_recovery")
+  return enabled && turn.phase === "interrupted" && (cause === "daemon_shutdown" || cause === "restart_recovery" || cause === "stall_continue")
     && now >= turn.updatedAt && now - turn.updatedAt <= windowMs
 }
 

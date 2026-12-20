@@ -7,10 +7,14 @@ const LOOKUP_TIMEOUT_MS = 1000
 
 export type ReverseLookup = (address: string) => Promise<string[]>
 
-function magicDnsReverse(address: string): Promise<string[]> {
+const magicResolver = (() => {
   const resolver = new Resolver({ timeout: LOOKUP_TIMEOUT_MS, tries: 1 })
   resolver.setServers([MAGIC_DNS])
-  return resolver.reverse(address)
+  return resolver
+})()
+
+function magicDnsReverse(address: string): Promise<string[]> {
+  return magicResolver.reverse(address)
 }
 
 /**
@@ -22,21 +26,23 @@ export async function resolveTailnetName(
   candidates: HostCandidate[] = hostCandidates(),
   reverse: ReverseLookup = magicDnsReverse,
 ): Promise<string | null> {
-  const address = candidates.find((candidate) => candidate.kind === "tailscale")?.address
-  if (!address) return null
-  try {
-    const names = await reverse(address)
-    const name = names.map((entry) => entry.toLowerCase().replace(/\.$/, "")).find((entry) => entry.endsWith(".ts.net"))
-    return name ?? null
-  } catch {
-    // No answer is the normal state of a machine without MagicDNS; the link then carries only LAN hosts.
-    return null
+  for (const candidate of candidates) {
+    if (candidate.kind !== "tailscale") continue
+    try {
+      const names = await reverse(candidate.address)
+      const name = names.map((entry) => entry.toLowerCase().replace(/\.$/, "")).find((entry) => entry.endsWith(".ts.net"))
+      if (name) return name
+    } catch {
+      // Try the next tailscale candidate; if none answers, the link carries only LAN hosts.
+    }
   }
+  return null
 }
 
 /** The last resolved MagicDNS name, refreshed in the background because Tailscale comes and goes. */
 export class TailnetName {
   private name: string | null = null
+  private inflight: Promise<string | null> | null = null
 
   constructor(private readonly resolve: () => Promise<string | null> = () => resolveTailnetName()) {}
 
@@ -45,12 +51,19 @@ export class TailnetName {
   }
 
   async refresh(): Promise<string | null> {
-    this.name = await this.resolve()
-    return this.name
+    this.inflight ??= this.resolve()
+      .then((resolved) => {
+        this.name = resolved
+        return resolved
+      })
+      .finally(() => {
+        this.inflight = null
+      })
+    return this.inflight
   }
 
   /** Re-resolves every `intervalMs` without keeping the process alive; returns the stop function. */
-  watch(intervalMs: number): () => void {
+  watch(intervalMs = 30 * 60 * 1000): () => void {
     const timer = setInterval(() => void this.refresh(), intervalMs)
     timer.unref?.()
     return () => clearInterval(timer)

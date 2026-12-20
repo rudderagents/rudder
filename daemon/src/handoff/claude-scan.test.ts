@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { inspectTranscript, TranscriptScanner } from "./claude-scan"
+import { findTranscript, inspectTranscript, TranscriptScanner } from "./claude-scan"
 
 const DAY = 24 * 60 * 60 * 1000
 const dirs: string[] = []
@@ -96,4 +96,39 @@ test("a transcript that opens with a slash command takes its first ordinary prom
   const alone = join(dir, "alone.jsonl")
   writeFileSync(alone, `${JSON.stringify(record(command))}\n`)
   expect((await inspectTranscript(alone)).title).toBe("requesting code review")
+
+  const wrapped = join(dir, "wrapped.jsonl")
+  const ctxOnly = "<session_context>\n  cwd: /tmp\n</session_context>"
+  const ctxThenPrompt = "<session_context>\n  cwd: /tmp\n</session_context>\nFix sidebar click reliability"
+  writeFileSync(wrapped, `${[record(ctxOnly), record(ctxThenPrompt)].map((line) => JSON.stringify(line)).join("\n")}\n`)
+  expect((await inspectTranscript(wrapped)).title).toBe("Fix sidebar click reliability")
+
+  const unclosedCtx = join(dir, "unclosed-ctx.jsonl")
+  const unclosedId = "abcdef12-0000-4000-8000-000000000001"
+  writeFileSync(
+    join(dir, `${unclosedId}.jsonl`),
+    `${JSON.stringify(record("<session_context>\n  cwd: /tmp"))}\n${JSON.stringify({ type: "last-prompt", lastPrompt: "Tail prompt title" })}\n`,
+  )
+  expect((await inspectTranscript(join(dir, `${unclosedId}.jsonl`))).title).toBe("Tail prompt title")
+  expect((await inspectTranscript(wrapped)).preview).toBe("Fix sidebar click reliability")
+  void unclosedCtx
+})
+
+test("findTranscript validates nativeId and blocks path traversal", () => {
+  const root = mkdtempSync(join(tmpdir(), "rudder-find-"))
+  dirs.push(root)
+  const projects = join(root, "projects")
+  const folder = join(projects, "-tmp-app")
+  mkdirSync(folder, { recursive: true })
+  const validId = "abcdef12-0000-4000-8000-000000000001"
+  const validPath = join(folder, `${validId}.jsonl`)
+  writeFileSync(validPath, "{}\n")
+  // Place a secret file outside `projects` that traversal would hit if unvalidated.
+  writeFileSync(join(root, "secret.jsonl"), "{}\n")
+
+  expect(findTranscript(projects, validId)).toBe(validPath)
+  expect(findTranscript(projects, "session_1.test-ok")).toBeNull()
+  for (const unsafe of ["../../secret", "../secret", "a/../b", "..", "a..b", "sub/id", "sub\\id", "", "id with space"]) {
+    expect(findTranscript(projects, unsafe)).toBeNull()
+  }
 })

@@ -9,9 +9,9 @@ export const CREATOR_OWNER_SID = "S-1-3-0"
 
 export class AclError extends Error {}
 
-/** `whoami /user /fo csv /nh` → `"desktop-7\me","S-1-5-21-…-1001"`. */
+/** `whoami /user /fo csv /nh` → `"desktop-7\me","S-1-5-21-…-1001"` or Entra ID `"S-1-12-1-…"`. */
 export function parseWhoamiSid(stdout: string): string | null {
-  const match = stdout.match(/"(S-1-5-[0-9-]+)"\s*$/m)
+  const match = stdout.match(/"(S-1-[0-9]+-[0-9-]+)"\s*$/m)
   return match ? match[1]! : null
 }
 

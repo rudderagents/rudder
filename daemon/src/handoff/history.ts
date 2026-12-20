@@ -1,7 +1,8 @@
 // Session handoff P2a / P3: an agent's history entries (adapter readExternal) → Rudder message rows. The payloads are
 // the ones SessionService writes for the same live events, marked `imported: true` like the Claude importer's rows.
 import type { HistoryEntry } from "../adapter/types"
-import { TOOL_OUTPUT_LIMIT, truncateDiff, truncateUtf8, type PlanPayload, type ToolPayload } from "../store"
+import { protocolReplyCard } from "../cards/reply-card"
+import { TOOL_OUTPUT_LIMIT, replyQuestionPayload, truncateDiff, truncateUtf8, type PlanPayload, type ToolPayload } from "../store"
 import type { ImportedRow } from "./claude-transcript"
 
 const PLAN_MARKS = { pending: "[ ]", in_progress: "[~]", completed: "[x]" } as const
@@ -21,14 +22,24 @@ function historyRow(entry: HistoryEntry, createdAt: number): ImportedRow {
   switch (entry.type) {
     case "user":
       return { ...base, kind: "text", role: "user", text: entry.text, payload: JSON.stringify({ imported: true }) }
-    case "text":
+    case "text": {
+      const replyQuestions = entry.replyQuestions ?? (entry.replyQuestion ? [entry.replyQuestion] : undefined)
       return {
         ...base,
         kind: "text",
         role: "assistant",
         text: entry.text,
-        payload: JSON.stringify({ ...(entry.notice ? { notice: true } : {}), ...(entry.phase ? { phase: entry.phase } : {}), imported: true }),
+        payload: JSON.stringify({
+          ...(entry.notice ? { notice: true } : {}),
+          ...(entry.phase ? { phase: entry.phase } : {}),
+          replyGroupId: entry.replyGroupId,
+          replyChoices: entry.replyChoices,
+          ...(entry.replyQuestion ? { replyQuestion: replyQuestionPayload(entry.id, entry.replyQuestion, "expired") } : {}),
+          ...(replyQuestions ? { replyCard: protocolReplyCard(entry.id, replyQuestions, "expired") } : {}),
+          imported: true,
+        }),
       }
+    }
     case "reasoning":
       return {
         ...base,

@@ -1,6 +1,13 @@
 import { arr, isObject, obj, str } from "./json"
+import type { ProcessHandoffEvent, ProcessLifecycleLog } from "./process-supervisor"
+import type { AgentAdapter, ManagedProcessStats, ProcessLifecycleEvent } from "./types"
 
 export type DiagnosticState = "configured" | "ready" | "failed" | "unsupported"
+export type ProcessHealthSnapshot = {
+  live: ManagedProcessStats[]
+  recentRecycles: ProcessLifecycleEvent[]
+  recentHandoffs: ProcessHandoffEvent[]
+}
 export type AgentDiagnostics = {
   agent: string
   cwd: string
@@ -10,6 +17,7 @@ export type AgentDiagnostics = {
   permissionSource: "native" | "override" | "unknown"
   mcp: { state: DiagnosticState; servers: { name: string; state: DiagnosticState; enabled: boolean }[]; error?: string }
   hooks: { state: DiagnosticState; events: string[]; enabled: number; errors: number; pendingTrust?: number }
+  processHealth?: ProcessHealthSnapshot
 }
 type Request = (method: string, params?: Record<string, unknown>) => Promise<unknown>
 type Probe = { state: "ready"; value: unknown } | { state: "failed" | "unsupported" }
@@ -107,6 +115,16 @@ export async function readClaudeDiagnostics(request: Request, cwd: string, confi
     agent: "claude", cwd, configRoot, runtimeScope: nativeId ? "session" : "configuration", ...(nativeId ? { nativeId } : {}), permissionSource: "native",
     mcp: { state, servers }, hooks: { state: "unsupported", events: [], enabled: 0, errors: 0 },
   }
+}
+
+export function collectProcessHealth(
+  adapters: readonly Pick<AgentAdapter, "processStats">[],
+  lifecycleLog?: ProcessLifecycleLog,
+  agentId?: string,
+): ProcessHealthSnapshot {
+  const live = adapters.flatMap((adapter) => (adapter.processStats?.() ?? []).filter((stat) => !agentId || stat.agent === agentId))
+  const recentRecycles = lifecycleLog?.recent(50, agentId) ?? []
+  return { live, recentRecycles, recentHandoffs: lifecycleLog?.recentHandoffs(50, agentId) ?? [] }
 }
 
 export async function collectAgentDiagnostics(adapters: readonly { spec: { id: string }; diagnostics?: (cwd: string) => Promise<unknown> }[], cwd: string): Promise<{ agent: string; [key: string]: unknown }[]> {

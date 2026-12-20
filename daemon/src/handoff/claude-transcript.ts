@@ -2,9 +2,10 @@
 // The format is Claude's own and has no published schema: only a handful of fields are read, every one of them
 // loosely, and unknown record types are skipped. Row ids are the transcript's own record uuids and tool_use ids
 // (`claude:<uuid>`, `claude:tool:<id>`), so importing the same file twice upserts the same rows.
-import { describeTool } from "../adapter/claude"
+import { claudeReplyGroupId, describeTool, fromClaudeMode } from "../adapter/claude"
 import { arr, isObject, isString, num, obj, parseQuestions, str, type Json } from "../adapter/json"
-import type { QuestionAnswers } from "../adapter/types"
+import { CLAUDE_MODES } from "../adapter/modes"
+import type { ExternalSessionSettings, QuestionAnswers } from "../adapter/types"
 import { TOOL_OUTPUT_LIMIT, truncateDiff, truncateUtf8, type PermissionPayload, type QuestionPayload, type ToolPayload } from "../store"
 
 export type ImportedRow = {
@@ -34,7 +35,13 @@ export function dividerRow(id: string, side: HandoffSide, createdAt: number): Im
   }
 }
 
+export function isMainClaudeRecord(record: Json): boolean {
+  return record.isSidechain !== true && record.parent_tool_use_id == null
+}
+
 type ToolSlot = { row: ImportedRow; payload: ToolPayload } | { question: Json }
+
+const MAX_PENDING_TOOLS = 256
 
 /**
  * Maps records one at a time. Earlier rows a later record updates (a tool card its result finishes) come from
@@ -44,12 +51,21 @@ export class ClaudeMapper {
   private readonly tools = new Map<string, ToolSlot>()
   title: string | undefined
 
+  private rememberTool(useId: string, slot: ToolSlot) {
+    if (this.tools.has(useId)) this.tools.delete(useId)
+    this.tools.set(useId, slot)
+    if (this.tools.size > MAX_PENDING_TOOLS) {
+      const oldest = this.tools.keys().next().value
+      if (oldest !== undefined) this.tools.delete(oldest)
+    }
+  }
+
   constructor(private readonly known: (id: string) => ImportedRow | undefined = () => undefined) {}
 
   map(record: Json): ImportedRow[] {
     const type = str(record.type)
     if (type === "ai-title" && str(record.aiTitle)) this.title = str(record.aiTitle)
-    if (record.isSidechain === true) return []
+    if (!isMainClaudeRecord(record)) return []
     const at = time(record.timestamp)
     if (type === "user") return this.user(record, at)
     if (type === "assistant") return this.assistant(record, at)
@@ -96,11 +112,12 @@ export class ClaudeMapper {
   private assistant(record: Json, at: number): ImportedRow[] {
     const message = obj(record.message)
     const base = `claude:${str(record.uuid) || str(message.id)}`
+    const replyGroupId = claudeReplyGroupId(str(record.sessionId), str(message.id))
     const rows: ImportedRow[] = []
     arr(message.content).filter(isObject).forEach((block, index) => {
       const id = index === 0 ? base : `${base}:${index}`
       if (block.type === "text" && str(block.text).trim()) {
-        rows.push({ id, kind: "text", role: "assistant", text: str(block.text), payload: JSON.stringify({ imported: true }), createdAt: at })
+        rows.push({ id, kind: "text", role: "assistant", text: str(block.text), payload: JSON.stringify({ imported: true, replyGroupId }), createdAt: at })
       } else if (block.type === "thinking" && str(block.thinking).trim()) {
         const took = num(record.thinkingDurationMs)
         const reasoning = { startedAt: took !== undefined ? at - took : at, endedAt: at, imported: true }
@@ -119,7 +136,7 @@ export class ClaudeMapper {
     const name = str(block.name)
     const input = obj(block.input)
     if (name === "AskUserQuestion") {
-      this.tools.set(useId, { question: input })
+      this.rememberTool(useId, { question: input })
       return undefined
     }
     const info = describeTool(name, input)
@@ -135,7 +152,7 @@ export class ClaudeMapper {
       imported: true,
     }
     const row: ImportedRow = { id, kind: "tool", role: "assistant", text: `${name}: ${info.title}`, payload: JSON.stringify(payload), createdAt: at }
-    this.tools.set(useId, { row, payload })
+    this.rememberTool(useId, { row, payload })
     return row
   }
 
@@ -148,6 +165,7 @@ export class ClaudeMapper {
     if ("question" in slot) {
       const answers = obj(obj(result).answers)
       if (Object.keys(answers).length === 0) return []
+      this.tools.delete(useId)
       return [questionRow(useId, slot.question, answers, at)]
     }
     const { payload } = slot
@@ -159,6 +177,7 @@ export class ClaudeMapper {
     if (record.toolDenialKind !== undefined || decision.decision === "reject") payload.status = "declined"
     else if (obj(result).interrupted === true || INTERRUPTED.test(output.trim())) payload.status = "cancelled"
     else payload.status = failed ? "failed" : "completed"
+    this.tools.delete(useId)
     const exit = failed && payload.tool === "Bash" ? /^Exit code (\d+)/.exec(output) : null
     if (exit) payload.exitCode = Number(exit[1])
     const rows: ImportedRow[] = [{ ...slot.row, payload: JSON.stringify(payload) }]
@@ -185,7 +204,7 @@ export class ClaudeMapper {
     if (!row) return undefined
     try {
       const slot = { row, payload: JSON.parse(row.payload) as ToolPayload }
-      this.tools.set(useId, slot)
+      this.rememberTool(useId, slot)
       return slot
     } catch {
       return undefined
@@ -253,6 +272,7 @@ export type TranscriptRead = {
   version?: string
   entrypoint?: string
   nativeId?: string
+  settings: ExternalSessionSettings
   badLines: number
   /** False when the file has records but none in a shape this parser knows (the format changed). */
   recognized: boolean
@@ -304,7 +324,7 @@ export function currentBranch(records: Json[]): Set<string> {
     }
     return seen
   }
-  const main = records.filter((record) => record.isSidechain !== true && byId.has(str(record.uuid)))
+  const main = records.filter((record) => isMainClaudeRecord(record) && byId.has(str(record.uuid)))
   const newest = main.at(-1)
   if (!newest) return new Set()
   let branch = ancestry(str(newest.uuid))
@@ -331,28 +351,50 @@ export function currentBranch(records: Json[]): Set<string> {
   return branch
 }
 
-/** The whole file: rows of the current branch with each tool card in its final state. */
-export function readTranscript(text: string): TranscriptRead {
-  const { records, badLines } = parseRecords(text.split("\n"))
+function* readTranscriptSteps(text: string, yieldEvery: number): Generator<void, TranscriptRead, void> {
+  const lines = text.split("\n")
+  const records: Json[] = []
+  let badLines = 0
+  for (let start = 0; start < lines.length; start += yieldEvery) {
+    const parsed = parseRecords(lines.slice(start, start + yieldEvery))
+    for (const record of parsed.records) records.push(record)
+    badLines += parsed.badLines
+    yield
+  }
   const rows = new Map<string, ImportedRow>()
   const mapper = new ClaudeMapper((id) => rows.get(id))
   const branch = currentBranch(records)
+  const settings: ExternalSessionSettings = {}
   let head: Json | undefined
   let recognized = false
+  let seen = 0
   for (const record of records) {
+    seen += 1
+    if (seen % yieldEvery === 0) yield
     const type = str(record.type)
     if ((type === "user" || type === "assistant") && isObject(record.message) && isString(record.uuid)) {
       recognized = true
-      if (record.isSidechain !== true) head ??= record
+      if (isMainClaudeRecord(record)) head ??= record
     }
     if (type === "user" || type === "assistant" || type === "system") {
       if (!branch.has(str(record.uuid))) continue
+    }
+    if (isMainClaudeRecord(record)) {
+      if (type === "assistant") {
+        const model = str(obj(record.message).model)
+        if (model && !model.startsWith("<")) settings.model = model
+      }
+      if (type === "user" || (type === "permission-mode" && record.sessionId === head?.sessionId)) {
+        const mode = fromClaudeMode(str(record.permissionMode))
+        if (mode !== "native" && CLAUDE_MODES.some((option) => option.id === mode)) settings.permissionMode = mode
+      }
     }
     for (const row of mapper.map(record)) rows.set(row.id, row)
   }
   const list = [...rows.values()]
   return {
     rows: list,
+    settings,
     title: mapper.title,
     cwd: head ? str(head.cwd) || undefined : undefined,
     version: head ? str(head.version) || undefined : undefined,
@@ -361,6 +403,25 @@ export function readTranscript(text: string): TranscriptRead {
     badLines,
     recognized: recognized || records.length === 0,
     userTurns: list.filter((row) => row.kind === "text" && row.role === "user").length,
+  }
+}
+
+/** The whole file: rows of the current branch with each tool card in its final state. */
+export function readTranscript(text: string): TranscriptRead {
+  const steps = readTranscriptSteps(text, 2000)
+  for (;;) {
+    const step = steps.next()
+    if (step.done) return step.value
+  }
+}
+
+/** Same result as `readTranscript`, yielding to the event loop every `yieldEvery` lines / records. */
+export async function readTranscriptAsync(text: string, yieldEvery = 2000): Promise<TranscriptRead> {
+  const steps = readTranscriptSteps(text, yieldEvery)
+  for (;;) {
+    const step = steps.next()
+    if (step.done) return step.value
+    await Bun.sleep(0)
   }
 }
 

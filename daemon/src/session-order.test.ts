@@ -4,6 +4,7 @@ import { FAKE_SPEC } from "./adapter/fake"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { sessionPublic, Store } from "./store"
+import { scaled } from "./test-support/wait"
 
 // Product decision (2026-11-19): the home list moves a row only when a turn starts, when the owner is needed and when
 // the turn ends. `activeAt` is that key; `updatedAt` keeps moving with every streamed row.
@@ -15,7 +16,7 @@ async function tick() {
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
   while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error("timed out")
+    if (Date.now() - started > scaled(timeoutMs)) throw new Error("timed out")
     await Bun.sleep(5)
   }
 }
