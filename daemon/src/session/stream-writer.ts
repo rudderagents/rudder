@@ -1,7 +1,16 @@
 import { activityField } from "./activity"
 import {
-  DEFAULT_TITLES, RESUME_PROMPT, STREAM_FLUSH_MS, STREAM_RETRY_BUDGET_BYTES, type SessionServiceHost, type SessionStream, type StreamBlock, endsInHighSurrogate, persistInterval, stepFor, streamPayload,
+  DEFAULT_TITLES, LIVE_TAIL_THROTTLE_MS, RESUME_PROMPT, STREAM_FLUSH_MS, STREAM_RETRY_BUDGET_BYTES, type SessionServiceHost, type SessionStream, type StreamBlock, endsInHighSurrogate, persistInterval, stepFor, streamPayload,
 } from "./service-types"
+
+function maybePushLiveTail(host: SessionServiceHost, sessionId: string) {
+  if (!host.hooks.isWatched?.(sessionId)) return
+  const now = Date.now()
+  const prev = host.lastLiveTailAt.get(sessionId) ?? 0
+  if (now - prev < LIVE_TAIL_THROTTLE_MS) return
+  host.lastLiveTailAt.set(sessionId, now)
+  host.pushTail(sessionId, { compact: true })
+}
 import { AgentError, type AgentErrorInfo, classifyAgentFailure } from "../adapter/agent-error"
 import type { PhoneCopy } from "../phone-copy"
 import type {
@@ -169,6 +178,8 @@ export function persistStream(this: SessionServiceHost, sessionId: string) {
 // interval old. `timer` writes back whatever is still unsaved. Both write quietly (no rev, no session version): the
 // sockets already have the text. `settle` (the default: a block ending, the turn ending, any request, shutdown)
 // writes everything and gives every quietly written block its one rev, sent in a frame like any other.
+const PREVIEW_PERSIST_THROTTLE_MS = 1_500
+
 export function flushStream(this: SessionServiceHost, sessionId: string, mode: "tick" | "timer" | "settle" = "settle"): boolean {
   const stream = this.streams.get(sessionId)
   if (!stream) return true
@@ -218,11 +229,15 @@ export function flushStream(this: SessionServiceHost, sessionId: string, mode: "
     }
     return cached
   }
+  const previewDue =
+    !quiet ||
+    blocks.some((block) => block.kind === "text" && !block.notice && !block.preview && Boolean(nextPreviewOf(block))) ||
+    now - (stream.lastPreviewPersist ?? 0) >= PREVIEW_PERSIST_THROTTLE_MS
   const saving = blocks.filter(
     (block) =>
       (block.dirty || block.unsaved) &&
       (due || !block.row || (block.kind === "text" &&
-        (streamPayload(block) !== block.row.payload || (!block.notice && !block.previewSettled && nextPreviewOf(block) !== block.preview)))),
+        (streamPayload(block) !== block.row.payload || (previewDue && !block.notice && !block.previewSettled && nextPreviewOf(block) !== block.preview)))),
   )
   // Stored quietly and unchanged since: only the rev is owed.
   const settling = quiet ? [] : blocks.filter((block) => block.quiet && !block.dirty && !block.unsaved)
@@ -233,7 +248,7 @@ export function flushStream(this: SessionServiceHost, sessionId: string, mode: "
   const saved = new Map<StreamBlock, MessageRow>()
   const settled = new Map<StreamBlock, number | null>()
   const conflicts = new Map<StreamBlock, unknown>()
-  const previewWouldMove = saving.some((block) => {
+  const previewWouldMove = previewDue && saving.some((block) => {
     if (block.kind !== "text" || block.notice || block.previewSettled) return false
     const next = nextPreviewOf(block)
     return Boolean(next && next !== block.preview)
@@ -332,6 +347,7 @@ export function flushStream(this: SessionServiceHost, sessionId: string, mode: "
   }
   if (dirty.length > 0) stream.lastFlush = now
   if (due) stream.lastPersist = now
+  if (previewWouldMove) stream.lastPreviewPersist = now
   const revOnly: StreamBlock[] = []
   for (const [block, error] of conflicts) {
     block.dropped = true
@@ -375,9 +391,12 @@ export function flushStream(this: SessionServiceHost, sessionId: string, mode: "
     if (!block.dropped && block.row && !block.dirty) this.broadcastBlock(block, block.row)
   }
   let previewMoved = false
+  const dirtySet = new Set<StreamBlock>()
   for (const { block, row } of written) {
+    dirtySet.add(block)
     this.broadcastBlock(block, row)
     if (block.kind !== "text" || block.notice) continue
+    if (!previewDue && block.preview) continue
     const preview = row.text === block.text ? nextPreviewOf(block) : previewText(row.text)
     if (row.text === block.text && block.text.length >= PREVIEW_SOURCE_CHARS) {
       block.previewSettled = true
@@ -385,6 +404,21 @@ export function flushStream(this: SessionServiceHost, sessionId: string, mode: "
     if (preview && preview !== block.preview) {
       block.preview = preview
       previewMoved = true
+      stream.lastPreviewPersist = now
+    }
+  }
+  if (previewDue) {
+    for (const [block, row] of saved) {
+      if (dirtySet.has(block) || block.dropped || block.kind !== "text" || block.notice) continue
+      const preview = row.text === block.text ? nextPreviewOf(block) : previewText(row.text)
+      if (row.text === block.text && block.text.length >= PREVIEW_SOURCE_CHARS) {
+        block.previewSettled = true
+      }
+      if (preview && preview !== block.preview) {
+        block.preview = preview
+        previewMoved = true
+        stream.lastPreviewPersist = now
+      }
     }
   }
   // The list shows the reply's opening words as they stream in. A thinking block is not a preview,
@@ -400,6 +434,9 @@ export function flushStream(this: SessionServiceHost, sessionId: string, mode: "
   const freshRows = written.filter((item) => !item.block.notice && !item.block.steerChecked)
   for (const item of freshRows) item.block.steerChecked = true
   if (freshRows.length > 0) this.markSteerRead(sessionId)
+  if ((saved.size > 0 || settled.size > 0) && this.generating.has(sessionId)) {
+    maybePushLiveTail(this, sessionId)
+  }
   if (stream.closing && !retryBumped && !blocks.some((block) => block.unsaved && !block.dropped)) {
     this.discardStream(sessionId, stream)
   }
@@ -492,6 +529,9 @@ export function appendMessage(this: SessionServiceHost, row: Omit<MessageRow, "s
   // the extra upsert just keeps the badge in step.
   this.notifySession(stored.session_id, beforeVersion !== undefined ? { afterVersion: beforeVersion } : undefined)
   if (stored.role === "assistant" && stored.kind !== "error") this.markSteerRead(stored.session_id)
+  if (stored.kind === "text" && (stored.role === "user" || stored.role === "assistant")) {
+    maybePushLiveTail(this, stored.session_id)
+  }
   return stored
 }
 

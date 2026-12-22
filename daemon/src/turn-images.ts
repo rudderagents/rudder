@@ -2,7 +2,7 @@
 // Any picture file on this computer that the reply names is attached: an absolute or ~/ path, a path relative to
 // the session folder, or a Markdown image. A bare file name (no directory) is looked up in the directories the same
 // reply mentions (nearest preceding first, at most MAX_DIRECTORIES, then the session folder); no match is ignored.
-// Every file needs a picture extension and must pass the size, signature and symlink checks against its own root.
+// Every file needs a picture extension and must pass the size, signature, symlink and protected-root checks.
 
 import { basename, extname, isAbsolute, relative } from "node:path"
 import { readPlainFile } from "./attachments"

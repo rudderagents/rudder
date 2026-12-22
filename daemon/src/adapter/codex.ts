@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import { readCodexDiagnostics } from "./diagnostics"
 import { openExternalUrl } from "../platform/open-url"
 import { urlElicitation } from "./url-elicitation"
-import { statSync } from "node:fs"
 import { access, readFile, realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
@@ -58,7 +57,7 @@ import type {
   ToolStatus,
   TurnUsage,
 } from "./types"
-import { binaryFingerprint } from "./version"
+import { binaryFingerprintCached, resolvedBinaryCached } from "./version"
 import { callMatch } from "../v32"
 import type { TurnExecutionIdentity } from "../turn-termination"
 import { existsWithin } from "../workspace"
@@ -700,7 +699,7 @@ async function lsofLockHolders(threadIds: string[], codexHome?: string, opts?: L
   if (files.length === 0) return holders
   opts?.signal?.throwIfAborted()
   if (process.platform === "win32") return holders
-  if (!Bun.which("lsof")) throw new Error("lsof is required to verify who holds the Codex thread")
+  if (!resolvedBinaryCached("lsof")) throw new Error("lsof is required to verify who holds the Codex thread")
   const args = ["lsof", "-n", "-P"]
   if (opts?.pids && opts.pids.length > 0) args.push("-a", "-p", opts.pids.join(","))
   args.push("-F", "pn", "--", ...files)
@@ -1346,7 +1345,28 @@ class CodexTurn {
   private item(item: ThreadItem | undefined, done: boolean) {
     if (!item?.id) return
     if (done) {
-      const signature = createHash("sha256").update(JSON.stringify(item)).digest("base64")
+      const hash = createHash("sha256")
+      const rec = item as Record<string, unknown>
+      hash.update(String(rec.type ?? "")).update("\0").update(String(rec.id ?? "")).update("\0").update(String(rec.status ?? ""))
+      for (const field of ["phase", "exitCode", "command", "summary", "mimeType", "name"]) {
+        if (rec[field] !== undefined) hash.update("\0").update(field).update("=").update(String(rec[field]).slice(0, 512))
+      }
+      for (const field of ["text", "aggregatedOutput", "output", "result"]) {
+        const val = rec[field]
+        if (typeof val === "string") {
+          hash.update("\0").update(field).update(`:${val.length}:`)
+          if (val.length <= 64 * 1024) {
+            hash.update(val)
+          } else {
+            const mid = Math.max(0, Math.floor((val.length - 2048) / 2))
+            hash.update(val.slice(0, 2048))
+            hash.update(val.slice(mid, mid + 2048))
+            hash.update(val.slice(-2048))
+          }
+        }
+      }
+      if (Array.isArray(rec.changes)) hash.update(`\0changes:${rec.changes.length}`)
+      const signature = hash.digest("base64")
       if (this.completedItems.get(item.id) === signature) return
       this.completedItems.set(item.id, signature)
     }
@@ -1742,12 +1762,35 @@ function windowSize(catalog: ((model: string) => number | undefined) | undefined
   return reported != null ? reported : undefined
 }
 
+const CREDENTIAL_MTIME_TTL_MS = 5_000
+const credentialMtimeCache = new Map<string, { at: number; mtime: number; inflight?: Promise<void> }>()
+
+function refreshCredentialMtimeAsync(path: string, force = false): Promise<number> {
+  const now = Date.now()
+  const hit = credentialMtimeCache.get(path)
+  if (!force && hit && now - hit.at < CREDENTIAL_MTIME_TTL_MS) return Promise.resolve(hit.mtime)
+  if (hit?.inflight) return hit.inflight.then(() => hit.mtime)
+  const entry = hit ?? { at: 0, mtime: 0 }
+  entry.at = now
+  entry.inflight = stat(path)
+    .then((info) => {
+      entry.mtime = info.mtimeMs
+    }, () => {
+      entry.mtime = 0
+    })
+    .finally(() => {
+      entry.inflight = undefined
+    })
+  credentialMtimeCache.set(path, entry)
+  return entry.inflight.then(() => entry.mtime)
+}
+
 function credentialMtime(path: string): number {
-  try {
-    return statSync(path).mtimeMs
-  } catch {
-    return 0
-  }
+  const now = Date.now()
+  const hit = credentialMtimeCache.get(path)
+  if (hit && now - hit.at < CREDENTIAL_MTIME_TTL_MS) return hit.mtime
+  void refreshCredentialMtimeAsync(path, false)
+  return hit?.mtime ?? 0
 }
 
 function waitUntilSettledOrAbort(work: Promise<void>, signal: AbortSignal): Promise<void> {
@@ -1817,6 +1860,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
   // configDefaults: the config/read answer per cwd, and the last model/list read (for the catalog fallback).
   const followCache = new Map<string, { at: number; config: Record<string, unknown> }>()
   let lastCatalog: AgentModel[] | undefined
+  let lastCatalogFingerprint = ""
+  let catalogGeneration = 0
   // A subagent's thread → the thread whose turn spawned it. Its approvals belong to that turn (T3 Code's Codex
   // adapter keeps the same map, MIT); without it they were answered cancel and the subagent silently refused.
   const parentsByConnection = new WeakMap<CodexConnection, Map<string, string>>()
@@ -2075,8 +2120,8 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
 
   function currentFingerprint(): string {
     if (!executable) return ""
-    const resolved = Bun.which(executable) ?? executable
-    return binaryFingerprint(resolved, options.watchedBinaryFiles?.())
+    const resolved = resolvedBinaryCached(executable) ?? executable
+    return binaryFingerprintCached(resolved, options.watchedBinaryFiles?.())
   }
 
   function hasActiveWork(conn: CodexConnection): boolean {
@@ -2347,6 +2392,14 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     }
     const startedAt = Date.now()
     const fingerprint = currentFingerprint()
+    if (lastCatalogFingerprint && fingerprint && lastCatalogFingerprint !== fingerprint) {
+      catalogGeneration += 1
+      lastCatalog = undefined
+      followCache.clear()
+      lastCatalogFingerprint = fingerprint
+    } else if (!lastCatalogFingerprint && fingerprint) {
+      lastCatalogFingerprint = fingerprint
+    }
     const initialDiskVersion = options.diskVersion?.()
     const conn = new CodexConnection(command, handlers, {
       requestTimeoutMs,
@@ -2381,8 +2434,10 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     return ready
   }
 
-  function server(caller: "reply" | "other", signal?: AbortSignal, opts?: { touchIdle?: boolean }): Promise<CodexConnection> {
-    if (stopped) return Promise.reject(new Error("codex adapter is stopped"))
+  async function server(caller: "reply" | "other", signal?: AbortSignal, opts?: { touchIdle?: boolean }): Promise<CodexConnection> {
+    if (stopped) throw new Error("codex adapter is stopped")
+    await refreshCredentialMtimeAsync(credentialFile, true)
+    if (stopped) throw new Error("codex adapter is stopped")
     if (replacing) return replacing
     const current = live && !live.conn.closed ? live : undefined
     if (!current) {
@@ -2608,7 +2663,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     const retiring = [...drainingStates].map((state) => state.conn).filter((old) => old !== conn && !old.closed)
     if (retiring.length === 0) return false
     const { signal, sessionId } = ctx
-    if (!options.lockHolders && !Bun.which("lsof")) {
+    if (!options.lockHolders && !resolvedBinaryCached("lsof")) {
       lifecycleLog?.recordHandoff(options.spec.id, sessionId, "waiting", retiring[0]?.pid)
       await waitForProcessRelease(() => retiring.every((old) => old.closed), signal)
       lifecycleLog?.recordHandoff(options.spec.id, sessionId, "released", conn.pid)
@@ -2930,7 +2985,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     },
     async detect() {
       const binary = command[0]
-      if (!binary || !Bun.which(binary)) return unavailable(phoneCopy.commandMissing(binary ?? "codex"))
+      if (!binary || !resolvedBinaryCached(binary)) return unavailable(phoneCopy.commandMissing(binary ?? "codex"))
       const conn = await server("other")
       try {
         const result = await conn.request<{ account: unknown; requiresOpenaiAuth: boolean }>("account/read", {})
@@ -2969,6 +3024,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     },
     async listModels() {
       return runWithReusedControlRetry("other", undefined, async (conn) => {
+        const generation = catalogGeneration
         try {
           const models: AgentModel[] = []
           let cursor: string | null = null
@@ -2990,16 +3046,28 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (!cursor) break
           }
           touchState(conn)
-          lastCatalog = models
+          if (models.length > 0 && generation === catalogGeneration) {
+            const connFp = stateByConn.get(conn)?.fingerprint || currentFingerprint()
+            if (!lastCatalogFingerprint || connFp === lastCatalogFingerprint) {
+              lastCatalog = models
+              lastCatalogFingerprint = connFp
+            }
+          }
           return models
         } finally {
           if (!maybeCloseDrainingState(conn)) scheduleProcessIdle(conn)
         }
       })
     },
+    forgetDetect() {
+      catalogGeneration += 1
+      lastCatalog = undefined
+      lastCatalogFingerprint = ""
+      followCache.clear()
+    },
     async limits(opts?: QuotaReadOptions) {
       const binary = command[0]
-      if (!binary || !Bun.which(binary)) return undefined
+      if (!binary || !resolvedBinaryCached(binary)) return undefined
       if (opts?.force || !rateLimits || Date.now() - rateLimits.readAt > RATE_LIMITS_TTL_MS) {
         if (!rateRead && opts?.noSpawn) {
           const current = live
@@ -3096,7 +3164,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     // Session handoff P2a: interactive threads (cli / vscode), never Rudder's own (originator "rudder"), never one whose
     // folder is gone. A thread whose writer lock another process holds is loaded there and is only listed.
     async listExternal({ since, limit, signal, background }) {
-      if (!command[0] || !Bun.which(command[0])) throw new HandoffUnsupported("not_installed", `${command[0] ?? "codex"} is not installed`)
+      if (!command[0] || !resolvedBinaryCached(command[0])) throw new HandoffUnsupported("not_installed", `${command[0] ?? "codex"} is not installed`)
       return runWithReusedControlRetry("other", signal, async (conn) => {
         try {
           const kept: ListedThread[] = []

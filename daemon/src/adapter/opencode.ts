@@ -40,6 +40,7 @@ import {
   type AgentEvent,
   type AgentModel,
   type AgentSpec,
+  type Availability,
   type HistoryEntry,
   type ManagedProcessStats,
   type PermissionOption,
@@ -49,7 +50,7 @@ import {
   type ToolKind,
   type ToolStatus,
 } from "./types"
-import { binaryFingerprint, resolvedBinary } from "./version"
+import { binaryFingerprintCached, resolvedBinaryCached } from "./version"
 
 type Options = {
   spec: AgentSpec
@@ -306,6 +307,10 @@ class Pool {
     return size && size > 0 ? size : undefined
   }
 
+  clearCatalog(): void {
+    this.catalog = undefined
+  }
+
   close(): Promise<void> {
     this.closed = true
     clearTimeout(this.timer)
@@ -401,8 +406,8 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
   let disposing = false
 
   function currentFingerprint(): string {
-    const resolved = resolvedBinary(executable) ?? executable
-    return resolved ? binaryFingerprint(resolved, options.watchedBinaryFiles?.()) : ""
+    const resolved = resolvedBinaryCached(executable) ?? executable
+    return resolved ? binaryFingerprintCached(resolved, options.watchedBinaryFiles?.()) : ""
   }
 
   function recordLifecycle(
@@ -643,6 +648,15 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
       session.turn.finish()
     }
     pool.sessions.delete(session.sessionId)
+    for (const childId of [...pool.parents.keys()]) {
+      if (pool.owner(childId) === undefined) {
+        pool.parents.delete(childId)
+        pool.children.delete(childId)
+      }
+    }
+    for (const childId of [...pool.children.keys()]) {
+      if (pool.owner(childId) === undefined) pool.children.delete(childId)
+    }
   }
 
   // A pooled server when one is running and healthy (for `cwd`, or any unless `anyPool` is false), else a short-lived
@@ -705,14 +719,38 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     }
   }
 
+  let configuredDefault = ""
+  let catalogGeneration = 0
+  let listModelsInFlight: Promise<AgentModel[]> | null = null
+  let detectInFlight: Promise<Availability> | null = null
+
   // The phone preselects `isDefault`; without it, it took the first listed model (an opencode-hosted one with no key).
-  const listModels = () => withServer(undefined, async (server) => {
-    const models = modelsFrom(await server.request<Json>("GET", "/provider"))
-    const configured = str(obj(await server.request<Json>("GET", "/config").catch(() => ({}))).model)
-    // The configured model leads: app builds before the isDefault fix take the list's first.
-    const marked = models.map((model) => (model.id === configured ? { ...model, isDefault: true } : model))
-    return [...marked.filter((model) => model.isDefault), ...marked.filter((model) => !model.isDefault)]
-  })
+  const listModels = (): Promise<AgentModel[]> => {
+    if (listModelsInFlight) return listModelsInFlight
+    const task = withServer(undefined, async (server) => {
+      const generation = catalogGeneration
+      const models = modelsFrom(await server.request<Json>("GET", "/provider"))
+      let configured = generation === catalogGeneration ? configuredDefault : ""
+      try {
+        const next = str(obj(await server.request<Json>("GET", "/config")).model)
+        if (generation === catalogGeneration) {
+          configured = next
+          configuredDefault = next
+        } else {
+          configured = next
+        }
+      } catch (error) {
+        console.warn(`rudderd: opencode GET /config failed; preserving last default model: ${errorMessage(error)}`)
+      }
+      // The configured model leads: app builds before the isDefault fix take the list's first.
+      const marked = models.map((model) => (model.id === configured ? { ...model, isDefault: true } : model))
+      return [...marked.filter((model) => model.isDefault), ...marked.filter((model) => !model.isDefault)]
+    }).finally(() => {
+      if (listModelsInFlight === task) listModelsInFlight = null
+    })
+    listModelsInFlight = task
+    return task
+  }
 
   function route(pool: Pool, event: OpencodeEvent) {
     const props = event.properties
@@ -1118,6 +1156,9 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
       finish = resolve
     })
     const model = splitModel(ctx.model)
+    if (ctx.model && !model) {
+      throw Object.assign(new Error(`Not an opencode model id: "${ctx.model}" (expected "<provider>/<model>")`), { code: "invalid" })
+    }
     const prompt: PromptOptions = { ...(model ? { model } : {}), agent: agentFor(session.mode), ...(ctx.effort ? { variant: ctx.effort } : {}) }
     const turn: Turn = {
       ctx, session, prompt, messageIds: new Set([messageId]), steering: new Set(), answered: new Set(), accepted: false, admitted: false,
@@ -1212,18 +1253,31 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     spec,
     tracksGenerationSubmission: true,
     async detect() {
-      if (!Bun.which(command[0] ?? "opencode")) return { available: false, reason: `Command not installed: ${command[0]}` }
-      try {
-        if (!(await listModels()).length) {
-          return { available: false, reason: "opencode has no connected provider. Run opencode auth login on the computer." }
+      if (!resolvedBinaryCached(command[0] ?? "opencode")) return { available: false, reason: `Command not installed: ${command[0]}` }
+      if (detectInFlight) return detectInFlight
+      const task = (async (): Promise<Availability> => {
+        try {
+          if (!(await listModels()).length) {
+            return { available: false, reason: "opencode has no connected provider. Run opencode auth login on the computer." }
+          }
+          return { available: true }
+        } catch (error) {
+          const copy = copyOf(error)
+          return copy ? unavailable(copy) : { available: false, reason: errorMessage(error) }
         }
-        return { available: true }
-      } catch (error) {
-        const copy = copyOf(error)
-        return copy ? unavailable(copy) : { available: false, reason: errorMessage(error) }
-      }
+      })().finally(() => {
+        if (detectInFlight === task) detectInFlight = null
+      })
+      detectInFlight = task
+      return task
     },
     listModels,
+    emptyCatalogIsAuthoritative: true,
+    forgetDetect() {
+      catalogGeneration += 1
+      configuredDefault = ""
+      for (const pool of [...livePools, ...drainingPools]) pool.clearCatalog()
+    },
     // isDefault marks the model of opencode's GET /config.
     catalogDefaultSource: "config",
     listPermissionModes: () => OPENCODE_MODES,

@@ -1,7 +1,7 @@
-import { existsSync, rmSync } from "node:fs"
+import { rmSync } from "node:fs"
 import { join } from "node:path"
 import type { DeviceRow, Store } from "../store"
-import { ACCOUNT_FILE, base64UrlDecode, loadComputerKey, readAccountId } from "./claim"
+import { ACCOUNT_FILE, base64UrlDecode, invalidateAccountFileCache, loadComputerKey, readAccountId, readAccountIdAsync } from "./claim"
 import { challengeNonce } from "./computer-claim"
 import { keyIdFor } from "./letter"
 
@@ -197,7 +197,9 @@ export class AccountDevices {
     this.cacheSnapshot = null
     this.recoveryAlertPresent = false
     this.deps.store.deleteAllIntroductionTokens()
+    // hotpath-lint: allow(no-sync-fs-hotpath) synchronous forgetAccount() API removes account.json immediately on logout/notMember
     rmSync(join(this.deps.dataDir, ACCOUNT_FILE), { force: true })
+    invalidateAccountFileCache(this.deps.dataDir)
     this.deps.onCleared?.()
     return devices.length
   }
@@ -242,13 +244,13 @@ export class AccountDevices {
   private async run(epoch: number): Promise<DeviceListResult> {
     const { store, dataDir } = this.deps
     const log = this.deps.log ?? ((line: string) => console.log(line))
-    if (!existsAccount(dataDir)) return failed("not joined")
+    if (!(await readAccountIdAsync(dataDir))) return failed("not joined")
     // A device paired while the request is in flight is missing from the answer through no fault of its own.
     const startedAt = this.now()
     this.lastAttempt = startedAt
     const settled = () => store.devicesWithAccountMember().filter((device) => device.created_at <= startedAt)
     const result = await fetchAccountDevices(this.deps)
-    if (epoch !== this.accountEpoch || !existsAccount(dataDir)) {
+    if (epoch !== this.accountEpoch || !(await readAccountIdAsync(dataDir))) {
       return failed("account changed")
     }
     this.lastFailed = result.kind === "failed"
@@ -359,7 +361,7 @@ export class AccountDevices {
    * floor the letter waits (`"unavailable"`) for the next poll rather than being dropped.
    */
   async lookup(publicKey: string, maxAgeMs: number, readAt = this.now()): Promise<AccountDevice | null | "unavailable"> {
-    const currentAccountId = readAccountId(this.deps.dataDir)
+    const currentAccountId = await readAccountIdAsync(this.deps.dataDir)
     const find = (cache: Cache) => cache.devices.find((device) => device.publicKey === publicKey) ?? null
     const cache = this.readCache()
     if (maxAgeMs > 0 && cache && currentAccountId && cache.accountId === currentAccountId && this.now() - cache.fetchedAt <= maxAgeMs) {
@@ -372,17 +374,13 @@ export class AccountDevices {
       await this.inflight
       if (this.lastFailed) return "unavailable"
     }
-    const afterAccountId = readAccountId(this.deps.dataDir)
+    const afterAccountId = await readAccountIdAsync(this.deps.dataDir)
     const after = this.readCache()
     if (!after || !afterAccountId || after.accountId !== afterAccountId) return "unavailable"
     const hit = find(after)
     // A shared request sent before the letter was read cannot say the sender is missing.
     return hit || (after.startedAt ?? -Infinity) >= readAt ? hit : "unavailable"
   }
-}
-
-function existsAccount(dataDir: string): boolean {
-  return existsSync(join(dataDir, ACCOUNT_FILE))
 }
 
 function sameAccountDevices(a: AccountDevice[], b: AccountDevice[]): boolean {

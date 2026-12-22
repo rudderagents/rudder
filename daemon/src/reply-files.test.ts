@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -9,7 +9,7 @@ import { ABSOLUTE_MENTION_WIN32, directoryProbe, picturePlacesInReply, readReply
 import { SessionService } from "./session-service"
 import { Store } from "./store"
 import { collectTurnImages, TURN_IMAGE_MAX, TurnImageScan } from "./turn-images"
-import { WORKSPACE_ROOT } from "./workspace"
+import { protectedRoots, WORKSPACE_ROOT } from "./workspace"
 
 // 1×1 PNG.
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
@@ -176,19 +176,134 @@ describe("file.stat with the reply's messageId", () => {
     expect((await service.invoke("file.stat", { sessionId, path: absolute }, "s")).error?.code).toBe("forbidden")
   })
 
-  test("a fake picture, a hidden folder and a symlink are refused outside the session folder", async () => {
-    const text = `\`${join(shots, "shots")}/\` \`fake.png\` \`${join(shots, ".private", "hidden.png")}\` \`${join(shots, "alias.png")}\``
+  test("a real picture in an external hidden folder resolves with and without messageId", async () => {
+    const hiddenPath = join(shots, ".private", "hidden.png")
+    const text = `\`${hiddenPath}\``
     const { service, sessionId, messageId } = await serviceWithReply(text)
     for (const params of [
-      { path: "fake.png", messageId },
-      { path: join(shots, "shots", "fake.png") },
-      { path: join(shots, ".private", "hidden.png"), messageId },
-      { path: join(shots, ".private", "hidden.png") },
-      { path: join(shots, "alias.png"), messageId },
-      { path: join(shots, "alias.png") },
+      { path: hiddenPath, messageId },
+      { path: hiddenPath },
     ]) {
-      const code = (await service.invoke("file.stat", { sessionId, ...params }, "s")).error?.code
-      expect([params.path, code]).toEqual([params.path, params.path === "fake.png" ? "not_found" : "forbidden"])
+      const answer = await service.invoke("file.stat", { sessionId, ...params }, "s")
+      expect(answer.error).toBeUndefined()
+      expect(answer.result).toMatchObject({ name: "hidden.png", kind: "image", size: PNG.byteLength })
+      const got = await service.invoke("file.get", { sessionId, ...params, offset: 0, length: 1000 }, "g")
+      expect(got.error).toBeUndefined()
+      expect(Buffer.from((got.result as { data: string }).data, "base64")).toEqual(PNG)
+    }
+  })
+
+  test("a fake picture, a symlink, a hard link, a non-picture and protected roots stay refused outside the session folder", async () => {
+    const hiddenFake = join(shots, ".private", "fake.png")
+    const hiddenNotes = join(shots, ".private", "notes.txt")
+    const hardTarget = join(shots, ".private", "hard-target.png")
+    const hardLinked = join(shots, ".private", "hard-link.png")
+    const protectedRoot = join(shots, "protected-rudder-home")
+    const protectedPic = join(protectedRoot, "thumbs", "leak.png")
+    const protectedLink = join(shots, "protected-link")
+    const protectedLeafLink = join(shots, "protected-leaf.png")
+    const tempHome = join(shots, "protected-home")
+    const dbFile = join(shots, "rudder.sqlite.png")
+    mkdirSync(join(protectedRoot, "thumbs"), { recursive: true })
+    writeFileSync(hiddenFake, "not a picture")
+    writeFileSync(hiddenNotes, PNG)
+    writeFileSync(hardTarget, PNG)
+    linkSync(hardTarget, hardLinked)
+    writeFileSync(protectedPic, PNG)
+    writeFileSync(dbFile, PNG)
+    symlinkSync(join(protectedRoot, "thumbs"), protectedLink)
+    symlinkSync(protectedPic, protectedLeafLink)
+    // Bun's os.homedir() ignores process.env.HOME on macOS; verify macOS Library roots via protectedRoots() directly.
+    const rootsForTempHome = protectedRoots({}, tempHome, "darwin")
+    expect(rootsForTempHome).toEqual(expect.arrayContaining([
+      join(tempHome, "Library", "Application Support", "Rudder"),
+      join(tempHome, "Library", "Logs", "Rudder"),
+      join(tempHome, "Library", "LaunchAgents"),
+      join(tempHome, "Library", "Keychains"),
+    ]))
+    const previousRudderHome = process.env.RUDDER_HOME
+    const previousRudderDb = process.env.RUDDER_DB
+    process.env.RUDDER_HOME = protectedRoot
+    process.env.RUDDER_DB = dbFile
+    try {
+      const text = [
+        `\`${join(shots, "shots")}/\``,
+        "`fake.png`",
+        `\`${hiddenFake}\``,
+        `\`${hiddenNotes}\``,
+        `\`${hardTarget}\``,
+        `\`${hardLinked}\``,
+        `\`${join(shots, "alias.png")}\``,
+        `\`${protectedPic}\``,
+        `\`${join(protectedLink, "leak.png")}\``,
+        `\`${join(protectedLink, "absent.png")}\``,
+        `\`${protectedLeafLink}\``,
+        `\`${dbFile}\``,
+      ].join(" ")
+      const { service, sessionId, messageId } = await serviceWithReply(text)
+      const cases = [
+        { path: "fake.png", messageId },
+        { path: join(shots, "shots", "fake.png") },
+        { path: hiddenFake, messageId },
+        { path: hiddenFake },
+        { path: hiddenNotes, messageId },
+        { path: hiddenNotes },
+        { path: hardTarget, messageId },
+        { path: hardTarget },
+        { path: hardLinked, messageId },
+        { path: hardLinked },
+        { path: join(shots, "alias.png"), messageId },
+        { path: join(shots, "alias.png") },
+        { path: protectedPic, messageId },
+        { path: protectedPic },
+        { path: join(protectedLink, "leak.png"), messageId },
+        { path: join(protectedLink, "leak.png") },
+        { path: join(protectedLink, "absent.png"), messageId },
+        { path: join(protectedLink, "absent.png") },
+        { path: protectedLeafLink, messageId },
+        { path: protectedLeafLink },
+        { path: dbFile, messageId },
+        { path: dbFile },
+      ]
+      for (const params of cases) {
+        const code = (await service.invoke("file.stat", { sessionId, ...params }, "s")).error?.code
+        const expected = params.path === "fake.png" ? "not_found" : "forbidden"
+        expect([params.path, code]).toEqual([params.path, expected])
+      }
+    } finally {
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME
+      else process.env.RUDDER_HOME = previousRudderHome
+      if (previousRudderDb === undefined) delete process.env.RUDDER_DB
+      else process.env.RUDDER_DB = previousRudderDb
+      rmSync(protectedRoot, { recursive: true, force: true })
+      rmSync(protectedLink, { force: true })
+      rmSync(protectedLeafLink, { force: true })
+      rmSync(hiddenFake, { force: true })
+      rmSync(hiddenNotes, { force: true })
+      rmSync(hardTarget, { force: true })
+      rmSync(hardLinked, { force: true })
+      rmSync(dbFile, { force: true })
+    }
+  })
+
+  test("a parent-relative picture in an external hidden folder resolves with messageId only", async () => {
+    const relRoot = mkdtempSync(join(WORKSPACE_ROOT, "reply-files-rel-"))
+    const subCwd = join(relRoot, "work")
+    const hiddenDir = join(relRoot, ".private")
+    mkdirSync(subCwd, { recursive: true })
+    mkdirSync(hiddenDir, { recursive: true })
+    writeFileSync(join(hiddenDir, "k.png"), PNG)
+    try {
+      const { service, sessionId, messageId } = await serviceWithReply("`../.private/k.png`", subCwd)
+      const answer = await service.invoke("file.stat", { sessionId, path: "../.private/k.png", messageId }, "s")
+      expect(answer.error).toBeUndefined()
+      expect(answer.result).toMatchObject({ name: "k.png", kind: "image", size: PNG.byteLength })
+      const got = await service.invoke("file.get", { sessionId, path: "../.private/k.png", messageId, offset: 0, length: 1000 }, "g")
+      expect(got.error).toBeUndefined()
+      expect(Buffer.from((got.result as { data: string }).data, "base64")).toEqual(PNG)
+      expect((await service.invoke("file.stat", { sessionId, path: "../.private/k.png" }, "s2")).error?.code).toBe("forbidden")
+    } finally {
+      rmSync(relRoot, { recursive: true, force: true })
     }
   })
 

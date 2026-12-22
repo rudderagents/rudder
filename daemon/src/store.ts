@@ -229,6 +229,17 @@ export class Store {
         waited_ms INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS wait_settles_at ON wait_settles(at);
+      CREATE TABLE IF NOT EXISTS turn_activity_stats (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        agent TEXT NOT NULL,
+        writing_ms INTEGER NOT NULL,
+        thinking_ms INTEGER NOT NULL,
+        stalled INTEGER NOT NULL,
+        recovered INTEGER NOT NULL,
+        ended_by TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS turn_activity_stats_agent_at ON turn_activity_stats(agent, at);
       CREATE TABLE IF NOT EXISTS session_copy_jobs (
         destination_id TEXT PRIMARY KEY NOT NULL,
         source_id TEXT NOT NULL,
@@ -506,6 +517,16 @@ export class Store {
     this.uniqueNativeIds()
     this.migrateUsageEvents()
     this.migrateSync(userVersion, SCHEMA_USER_VERSION)
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS messages_sent_steer
+        ON messages(session_id, seq DESC)
+        WHERE role = 'user' AND json_extract(payload, '$.steer') = 'sent';
+      CREATE INDEX IF NOT EXISTS messages_session_rev_seq ON messages(session_id, rev, seq);
+      CREATE INDEX IF NOT EXISTS permission_rules_session ON permission_rules(session_id);
+      CREATE INDEX IF NOT EXISTS live_activities_session ON live_activities(session_id);
+      CREATE INDEX IF NOT EXISTS push_outbox_device_status ON push_outbox(device_id, status);
+      CREATE INDEX IF NOT EXISTS turn_background_links_session ON turn_background_links(json_extract(identity, '$.sessionId'));
+    `)
     this.transaction(() => {
       if (!this.ensureColumn("session_turns", "limit_message_id", "limit_message_id TEXT")) return
       for (const pending of this.turns.listLimitResumes()) {
@@ -853,6 +874,14 @@ export class Store {
 
   watchWaitStats(since: number, now: number, minSamples: number, fallback: number, cap: number) {
     return this.sessions.watchWaitStats(since, now, minSamples, fallback, cap)
+  }
+
+  recordTurnActivity(row: { at: number; agent: string; writingMs: number; thinkingMs: number; stalled: number; recovered: number; endedBy: string }) {
+    this.sessions.recordTurnActivity(row)
+  }
+
+  turnActivitySummary(limit = 500) {
+    return this.sessions.turnActivitySummary(limit)
   }
 
   createSession(input: Parameters<SessionRepository["createSession"]>[0] = {}): SessionRow {

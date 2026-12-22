@@ -1,9 +1,10 @@
-import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { describe, expect, test } from "bun:test"
-import { FileService } from "./file-service"
+import { FileService, locateReplyPicture } from "./file-service"
+import { sniffImage } from "./image-bytes"
 import { refusesExternalPicture } from "./platform"
 import { collectTurnImages, imageMentions, TURN_IMAGE_LIMIT_BYTES, TURN_IMAGE_MAX, TURN_IMAGE_MAX_ATTEMPTS, TurnImageScan } from "./turn-images"
 
@@ -11,6 +12,14 @@ const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAADAAEABf4C/tzMWecAAAAASUVORK5CYII=",
   "base64",
 )
+// Minimal 1×1 baseline JFIF JPEG.
+const JPEG = Buffer.from([
+  0xff, 0xd8,
+  0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00,
+  0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+  0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xd2, 0xcf, 0x20,
+  0xff, 0xd9,
+])
 
 describe("imageMentions", () => {
   test("finds a picture after long uninterrupted non-image text", () => {
@@ -129,9 +138,11 @@ describe("collectTurnImages", () => {
       const fencedExample = join(root, "fenced.png")
       const alias = join(root, "alias.png")
       const hidden = join(root, ".private.png")
+      const hiddenFake = join(root, ".fake.png")
       const invalid = join(root, "invalid.png")
       for (const path of [external, ordinary, codeExample, fencedExample, hidden, join(cwd, "inside.png")]) writeFileSync(path, PNG)
       symlinkSync(external, alias)
+      writeFileSync(hiddenFake, "not a picture")
       writeFileSync(invalid, "not a picture")
       const scan = new TurnImageScan()
       scan.noteText("reply", [
@@ -145,6 +156,7 @@ describe("collectTurnImages", () => {
         `![duplicate](${pathToFileURL(external).href})`,
         `![alias](${alias})`,
         `![hidden](${hidden})`,
+        `![hidden-fake](${hiddenFake})`,
         `![invalid](${invalid})`,
       ].join("\n"))
       const images = await collectTurnImages(scan.candidates(), cwd)
@@ -154,6 +166,7 @@ describe("collectTurnImages", () => {
         ["fenced.png", undefined],
         ["preview with spaces.png", undefined],
         ["inside.png", "inside.png"],
+        [".private.png", undefined],
       ])
       expect(images[0]?.bytes).toEqual(new Uint8Array(PNG))
     } finally {
@@ -161,44 +174,67 @@ describe("collectTurnImages", () => {
     }
   })
 
-  test("imports and reopens the same Antigravity preview from a stored reply", async () => {
+  test("imports and reopens Antigravity previews including .system_generated steps while keeping safety checks", async () => {
     const { root, cwd } = folder()
-    const previousHome = process.env.HOME
-    process.env.HOME = root
+    const previousRudderHome = process.env.RUDDER_HOME
+    const protectedRoot = join(root, "Library", "Application Support", "Rudder")
+    // Bun's os.homedir() ignores process.env.HOME on macOS, so point RUDDER_HOME at the temp protected root.
+    process.env.RUDDER_HOME = protectedRoot
     try {
       const dir = join(root, ".gemini", "antigravity-cli", "brain", "session", "v201-previews")
+      const stepDir = join(root, ".gemini", "antigravity-cli", "brain", "session", ".system_generated", "steps", "23")
       mkdirSync(dir, { recursive: true })
+      mkdirSync(stepDir, { recursive: true })
       const path = join(dir, "2560-find.png")
+      const stepImage = join(stepDir, "media_0.jpg")
       writeFileSync(path, PNG)
-      const text = `[2560-find.png](${path})\n![preview](${path})`
+      writeFileSync(stepImage, JPEG)
+      expect(sniffImage(JPEG)).toEqual({ mediaType: "image/jpeg", width: 1, height: 1 })
+      const text = `[2560-find.png](${path})\n![preview](${path})\n[step](${stepImage})`
       const scan = new TurnImageScan()
       scan.noteText("reply", text)
       const pictures = await collectTurnImages(scan.pictures(), cwd)
-      expect(pictures.map(p => p.fileName)).toEqual(["2560-find.png"])
+      expect(pictures.map(p => [p.fileName, p.mediaType])).toEqual([
+        ["2560-find.png", "image/png"],
+        ["media_0.jpg", "image/jpeg"],
+      ])
       const files = new FileService({ cacheDir: root, blobBase: "" })
       const located = await files.locate(cwd, "session", { path }, undefined, { key: "reply", text })
       expect((await files.stat(located)).size).toBe(PNG.length)
-      const hidden = join(dir, ".system_generated")
-      mkdirSync(hidden)
-      writeFileSync(join(hidden, "internal.png"), PNG)
+      const locatedStep = await files.locate(cwd, "session", { path: stepImage }, undefined, { key: "reply", text })
+      expect((await files.stat(locatedStep)).size).toBe(JPEG.length)
+
+      const fake = join(stepDir, "fake.png")
+      const polyglot = join(stepDir, "polyglot.jpg")
+      const oversized = join(stepDir, "huge.png")
+      const notes = join(stepDir, "notes.txt")
+      const hardlinkTarget = join(stepDir, "target.png")
       const linked = join(dir, "linked.png")
-      linkSync(join(hidden, "internal.png"), linked)
-      for (const candidate of [linked, join(hidden, "internal.png")]) {
+      writeFileSync(fake, "not a picture")
+      writeFileSync(polyglot, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.from("SECRET=1")]))
+      writeFileSync(oversized, Buffer.concat([PNG, Buffer.alloc(TURN_IMAGE_LIMIT_BYTES)]))
+      writeFileSync(notes, PNG)
+      writeFileSync(hardlinkTarget, PNG)
+      linkSync(hardlinkTarget, linked)
+      const protectedDir = join(protectedRoot, "thumbs")
+      const protectedPic = join(protectedDir, "leak.png")
+      const protectedLink = join(dir, "leak-dir")
+      const protectedMissing = join(protectedLink, "nonexistent.png")
+      mkdirSync(protectedDir, { recursive: true })
+      writeFileSync(protectedPic, PNG)
+      symlinkSync(protectedDir, protectedLink)
+      for (const candidate of [fake, polyglot, oversized, notes, hardlinkTarget, linked, protectedPic, join(protectedLink, "leak.png"), protectedMissing]) {
         expect(await collectTurnImages([candidate], cwd)).toHaveLength(0)
-        await expect(files.locate(cwd, "session", { path: candidate })).rejects.toThrow()
+        await expect(files.locate(cwd, "session", { path: candidate })).rejects.toMatchObject({
+          code: candidate === oversized ? "too_large" : "forbidden",
+        })
       }
+
       writeFileSync(path, "changed")
-      await expect(files.stat(located)).rejects.toThrow()
-      const brain = join(root, ".gemini", "antigravity-cli", "brain")
-      const moved = join(root, "moved")
-      renameSync(brain, moved)
-      symlinkSync(moved, brain, "dir")
-      writeFileSync(path, PNG)
-      expect(await collectTurnImages(scan.pictures(), cwd)).toHaveLength(0)
-      await expect(files.locate(cwd, "session", { path })).rejects.toThrow()
+      await expect(files.stat(located)).rejects.toMatchObject({ code: "forbidden" })
     } finally {
-      if (previousHome === undefined) delete process.env.HOME
-      else process.env.HOME = previousHome
+      if (previousRudderHome === undefined) delete process.env.RUDDER_HOME
+      else process.env.RUDDER_HOME = previousRudderHome
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -374,13 +410,27 @@ describe("pictures named anywhere on the computer", () => {
     }
   })
 
-  test("a dot-directory is refused directly, through a bare name and through ..", async () => {
+  test("a real picture in an external dot-directory resolves, while fake, non-image, symlink and hard-link stay refused", async () => {
     const { root, cwd } = area()
     try {
-      mkdirSync(join(root, ".private"))
-      writeFileSync(join(root, ".private", "k.png"), PNG)
-      expect(names(await collect(`${join(root, ".private", "k.png")} \`${join(root, ".private")}/\` k.png`, cwd))).toEqual([])
-      expect(names(await collect(`${cwd}/../.private/k.png`, cwd))).toEqual([])
+      const hiddenDir = join(root, ".private")
+      mkdirSync(hiddenDir)
+      const realPic = join(hiddenDir, "k.png")
+      const fakePic = join(hiddenDir, "fake.png")
+      const textFile = join(hiddenDir, "notes.txt")
+      const symlinked = join(hiddenDir, "alias.png")
+      const hardTarget = join(hiddenDir, "hard-target.png")
+      const hardLinked = join(hiddenDir, "hard-link.png")
+      writeFileSync(realPic, PNG)
+      writeFileSync(fakePic, "not a picture")
+      writeFileSync(textFile, PNG)
+      symlinkSync(realPic, symlinked)
+      writeFileSync(hardTarget, PNG)
+      linkSync(hardTarget, hardLinked)
+      expect(names(await collect(`${realPic}`, cwd))).toEqual(["k.png"])
+      expect(names(await collect(`\`${hiddenDir}/\` k.png`, cwd))).toEqual(["k.png"])
+      expect(names(await collect(`${cwd}/../.private/k.png`, cwd))).toEqual(["k.png"])
+      expect(names(await collect(`${fakePic} ${textFile} ${symlinked} ${hardTarget} ${hardLinked}`, cwd))).toEqual([])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -414,5 +464,24 @@ describe("UNC pictures on Windows", () => {
     expect(refusesExternalPicture("C:\\Users\\me\\a.png", true)).toBe(false)
     expect(refusesExternalPicture("Z:\\share\\a.png", true)).toBe(false)
     expect(refusesExternalPicture("//host/share/a.png", false)).toBe(false)
+  })
+
+  test("locateReplyPicture refuses UNC, device, ADS and reserved names on Windows without touching the filesystem", async () => {
+    for (const candidate of [
+      "//evil.example/share/a.png",
+      "/dir/secret:a.png",
+      "/dir/CON.png",
+      "/dir/NUL.png",
+      "\\\\evil.example\\share\\a.png",
+      "\\\\?\\C:\\a.png",
+      "\\\\.\\C:\\a.png",
+      "\\??\\UNC\\evil\\s\\a.png",
+      "C:\\dir\\a.png:secret",
+      "C:\\dir\\secret:a.png",
+      "C:\\dir\\CON.png",
+      "C:\\dir\\NUL.png",
+    ]) {
+      await expect(locateReplyPicture("/work", candidate, { windows: true })).rejects.toMatchObject({ code: "forbidden" })
+    }
   })
 })

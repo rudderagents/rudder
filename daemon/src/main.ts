@@ -41,6 +41,7 @@ import { UpdateStateStore } from "./update/state"
 import type { UpdateLevel } from "./update/types"
 import { autoUpdateEnvOff, verifyOnStart } from "./update/verifier"
 import { closePools } from "./worker-pool"
+import { startBundledAppWatchdog } from "./bundled-app-watchdog"
 
 if (process.env.RUDDER_CPU_WORKER === "1") {
   const { runCpuWorkerMain } = await import("./workers/cpu-worker")
@@ -82,9 +83,10 @@ void store.purgeOrphanMessages().catch((error) => console.warn("rudderd: could n
 store.seedIfEmpty()
 // Resolved before the certificate so a first-run certificate names it; re-read because Tailscale comes and goes.
 const tailnet = new TailnetName()
+let stopTailnetWatch: (() => void) | null = null
 if (TLS_ENABLED) {
   await tailnet.refresh()
-  tailnet.watch(30 * 60 * 1000)
+  stopTailnetWatch = tailnet.watch(30 * 60 * 1000)
 }
 const tls = TLS_ENABLED ? ensureTlsMaterial(DATA_DIR, { sanNames: tailnet.current ? [tailnet.current] : [] }) : null
 const push = PUSH_GATEWAY ? new PushNotifier(store, { gateway: parseGateway(PUSH_GATEWAY) }) : null
@@ -121,8 +123,6 @@ const started = startServer({
   onNetworkChange: () => {
     if (TLS_ENABLED) void tailnet.refresh()
     relayDirectory?.nudge()
-    void started.accountDevices?.sync()
-    void started.introductions?.poll().catch((error) => console.error(`rudderd: account mailbox: ${error instanceof Error ? error.message : String(error)}`))
   },
   onPairingRotated: () => announcePair("next"),
   relay: relayIdentity
@@ -145,6 +145,9 @@ const started = startServer({
   }),
   // Session handoff reads Claude's registry and transcripts (session-handoff.md); macOS and Linux only for now.
   handoff: isWindows() ? null : claudeHandoffDirs(),
+})
+const bundledAppWatchdog = startBundledAppWatchdog({
+  onRemoved: (reason) => void shutdown(reason),
 })
 applyRelayMode = (mode) => {
   writeRelayMode(DATA_DIR, mode)
@@ -444,6 +447,9 @@ async function shutdown(signal: string, exitCode = 0) {
   if (shuttingDown) return
   shuttingDown = true
   console.log(`rudderd: ${signal}, stopping agents`)
+  bundledAppWatchdog.stop()
+  stopTailnetWatch?.()
+  stopTailnetWatch = null
   updates.stop()
   cancelHealthy()
   started.service.stopScheduler()

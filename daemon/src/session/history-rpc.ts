@@ -1,5 +1,5 @@
 import {
-  BODY_PAGE_BYTES, type BodyPage, CHANGES_MAX, CHANGES_PAGE, type FileAccess, HISTORY_PAGE, type QueuePause, type SessionOpenResult, type SessionServiceHost, TAIL_BYTES, TAIL_ROWS, liveOutlineParam, minCardsParam, outlineLimit, readOpenParams,
+  BODY_PAGE_BYTES, type BodyPage, CHANGES_MAX, CHANGES_PAGE, type FileAccess, HISTORY_PAGE, LIVE_TAIL_BYTES, LIVE_TAIL_ROWS, type QueuePause, type SessionOpenResult, type SessionServiceHost, TAIL_BYTES, TAIL_ROWS, VIEWPORT_INLINE_CHANGES_MAX_BYTES, VIEWPORT_OPEN_MAX_BYTES, VIEWPORT_OPEN_MAX_ROWS, VIEWPORT_OPEN_MIN_CARDS, VIEWPORT_OPEN_SCAN_MAX_ROWS, liveOutlineParam, minCardsParam, outlineLimit, readOpenParams,
 } from "./service-types"
 import {
   attachPreSerializedResult,
@@ -55,10 +55,28 @@ type PreviewCacheEntry = {
 
 const previewSliceCache = new Map<string, PreviewCacheEntry>()
 let previewSliceCacheBytes = 0
+let previewSliceSweepTimer: ReturnType<typeof setTimeout> | null = null
+
+function armPreviewSliceSweepTimer() {
+  if (previewSliceCache.size === 0 || previewSliceSweepTimer) return
+  previewSliceSweepTimer = setTimeout(() => {
+    previewSliceSweepTimer = null
+    const now = Date.now()
+    for (const [k, v] of previewSliceCache) {
+      if (now - v.at > PREVIEW_CACHE_TTL_MS) evictPreviewEntry(k, v)
+    }
+    if (previewSliceCache.size > 0) armPreviewSliceSweepTimer()
+  }, PREVIEW_CACHE_TTL_MS)
+  previewSliceSweepTimer.unref?.()
+}
 
 function evictPreviewEntry(key: string, entry: PreviewCacheEntry) {
   previewSliceCache.delete(key)
   previewSliceCacheBytes = Math.max(0, previewSliceCacheBytes - entry.data.byteLength)
+  if (previewSliceCache.size === 0 && previewSliceSweepTimer) {
+    clearTimeout(previewSliceSweepTimer)
+    previewSliceSweepTimer = null
+  }
 }
 
 function getCachedPreview(key: string, now: number): PreviewCacheEntry | null {
@@ -87,11 +105,23 @@ function setCachedPreview(key: string, entry: PreviewCacheEntry, now: number) {
   }
   previewSliceCache.set(key, entry)
   previewSliceCacheBytes += entry.data.byteLength
+  armPreviewSliceSweepTimer()
+}
+
+export function forgetTurnPreviewCacheForSession(sessionId: string) {
+  const prefix = `${sessionId}\0`
+  for (const [key, entry] of previewSliceCache) {
+    if (key.startsWith(prefix)) evictPreviewEntry(key, entry)
+  }
 }
 
 export function resetTurnPreviewCacheForTests() {
   previewSliceCache.clear()
   previewSliceCacheBytes = 0
+  if (previewSliceSweepTimer) {
+    clearTimeout(previewSliceSweepTimer)
+    previewSliceSweepTimer = null
+  }
 }
 import { sniffImage } from "../image-bytes"
 import { isWorkerPoolEnabled, sharedCpuPool } from "../worker-pool"
@@ -166,8 +196,10 @@ export function snapshotWindow(
   liveOutline = false,
   sessionIdle = false,
   minCards?: number,
+  maxBytes?: number,
+  maxRows?: number,
 ): WindowResult {
-  if (outline) return this.outlineWindow(sessionId, { maxMessages: outlineLimit(limit), liveOutline, sessionIdle, minCards })
+  if (outline) return this.outlineWindow(sessionId, { maxMessages: outlineLimit(limit), liveOutline, sessionIdle, minCards, maxBytes, maxRows })
   return this.recentFullMessages(sessionId, undefined, HISTORY_PAGE, minCards)
 }
 
@@ -246,7 +278,16 @@ export function openSession(this: SessionServiceHost, params: Record<string, unk
   return this.snapshotRead(open.id, { markRead: open.markRead, peek: open.peek }, context, (read) => {
     const id = read.session.id
     const sessionIdle = read.session.status === "idle"
-    const source = this.snapshotWindow(id, open.outline, open.limit, open.liveOutline, sessionIdle, open.minCards)
+    const isViewport = open.mode === "viewport"
+    const windowLimit = isViewport
+      ? Math.min(outlineLimit(open.limit) ?? VIEWPORT_OPEN_MAX_ROWS, VIEWPORT_OPEN_MAX_ROWS)
+      : open.limit
+    const windowMinCards = isViewport
+      ? Math.min(open.minCards ?? VIEWPORT_OPEN_MIN_CARDS, VIEWPORT_OPEN_MIN_CARDS)
+      : open.minCards
+    const windowMaxBytes = isViewport ? VIEWPORT_OPEN_MAX_BYTES : undefined
+    const windowMaxRows = isViewport ? VIEWPORT_OPEN_SCAN_MAX_ROWS : undefined
+    const source = this.snapshotWindow(id, open.outline, windowLimit, open.liveOutline, sessionIdle, windowMinCards, windowMaxBytes, windowMaxRows)
     const result: SessionOpenResult = {
       session: read.session,
       messages: [],
@@ -266,23 +307,56 @@ export function openSession(this: SessionServiceHost, params: Record<string, unk
     let changesJsons: string[] | undefined
     if (open.generation !== undefined && open.generation !== read.sync.generation) result.reset = true
     else if (open.generation !== undefined && open.sinceRev !== undefined) {
-      const page = this.changesPage(id, open.sinceRev, open.changesLimit, open.outline, open.liveOutline, sessionIdle)
+      const probeLimit = isViewport ? Math.min(open.changesLimit, 40) : open.changesLimit
+      const page = this.changesPage(id, open.sinceRev, probeLimit, open.outline, open.liveOutline, sessionIdle)
       const shown = new Set(result.messages.map((message) => message.id))
       // Window rows count towards the limit but are not sent twice; the phone takes them from `messages` up to
       // `lastRev`, which a truncated page stops at its own last row.
       const rows = page.rows.filter((row) => !shown.has(row.id))
-      const { messages: _windowMsgs, ...metaForChanges } = result
-      const baseChangesBytes =
-        wireBytes(resultFrame(budget.id, { ...metaForChanges, messages: [], changes: { rows: [], lastRev: 0, hasMore: true } })) +
-        window.jsons.reduce((sum, item, idx) => sum + Buffer.byteLength(item) + (idx === 0 ? 0 : 1), 0)
-      const fitted = takeResultRowsWithJson<OutlineMessage | PublicMessage>(budget, { baseBytes: baseChangesBytes }, rows)
-      const truncated = page.hasMore || fitted.omitted
-      const last = fitted.omitted ? fitted.rows.at(-1) : page.rows.at(-1)
-      changesJsons = fitted.jsons
-      result.changes = {
-        rows: fitted.rows,
-        lastRev: truncated && last ? last.rev : read.sync.lastRev,
-        hasMore: truncated,
+      if (isViewport) {
+        let missingBytes = 0
+        if (!page.hasMore) {
+          for (let i = 0; i < rows.length; i += 1) {
+            missingBytes += wireRowBytes(rows[i]!) + (i === 0 ? 0 : 1)
+            if (missingBytes > VIEWPORT_INLINE_CHANGES_MAX_BYTES) break
+          }
+        }
+        if (page.hasMore || missingBytes > VIEWPORT_INLINE_CHANGES_MAX_BYTES) {
+          changesJsons = []
+          result.changes = {
+            rows: [],
+            lastRev: open.sinceRev,
+            hasMore: true,
+          }
+        } else {
+          const { messages: _windowMsgs, ...metaForChanges } = result
+          const baseChangesBytes =
+            wireBytes(resultFrame(budget.id, { ...metaForChanges, messages: [], changes: { rows: [], lastRev: 0, hasMore: true } })) +
+            window.jsons.reduce((sum, item, idx) => sum + Buffer.byteLength(item) + (idx === 0 ? 0 : 1), 0)
+          const fitted = takeResultRowsWithJson<OutlineMessage | PublicMessage>(budget, { baseBytes: baseChangesBytes }, rows)
+          const truncated = fitted.omitted
+          const last = fitted.omitted ? fitted.rows.at(-1) : page.rows.at(-1)
+          changesJsons = fitted.jsons
+          result.changes = {
+            rows: fitted.rows,
+            lastRev: truncated && last ? last.rev : read.sync.lastRev,
+            hasMore: truncated,
+          }
+        }
+      } else {
+        const { messages: _windowMsgs, ...metaForChanges } = result
+        const baseChangesBytes =
+          wireBytes(resultFrame(budget.id, { ...metaForChanges, messages: [], changes: { rows: [], lastRev: 0, hasMore: true } })) +
+          window.jsons.reduce((sum, item, idx) => sum + Buffer.byteLength(item) + (idx === 0 ? 0 : 1), 0)
+        const fitted = takeResultRowsWithJson<OutlineMessage | PublicMessage>(budget, { baseBytes: baseChangesBytes }, rows)
+        const truncated = page.hasMore || fitted.omitted
+        const last = fitted.omitted ? fitted.rows.at(-1) : page.rows.at(-1)
+        changesJsons = fitted.jsons
+        result.changes = {
+          rows: fitted.rows,
+          lastRev: truncated && last ? last.rev : read.sync.lastRev,
+          hasMore: truncated,
+        }
       }
     }
     attachPreSerializedResult(result, () => {
@@ -307,7 +381,7 @@ export function queueList(this: SessionServiceHost, sessionId: string): { items:
 export function outlineWindow(
   this: SessionServiceHost,
   sessionId: string,
-  options: { beforeSeq?: number; maxMessages?: number; minCards?: number; liveOutline?: boolean; sessionIdle?: boolean } = {},
+  options: { beforeSeq?: number; maxMessages?: number; minCards?: number; maxBytes?: number; maxRows?: number; liveOutline?: boolean; sessionIdle?: boolean } = {},
 ): WindowResult {
   const sessionIdle = options.liveOutline
     ? (options.sessionIdle ?? this.store.getSession(sessionId)?.status === "idle")
@@ -323,8 +397,10 @@ export function outlineWindow(
         beforeSeq: options.beforeSeq,
         minCards: options.minCards,
         minRows: options.maxMessages,
-        maxRows: Math.max(options.maxMessages ?? 0, CARD_PAGE_MAX_ROWS),
-        maxBytes: CARD_PAGE_MAX_BYTES,
+        maxRows: options.maxRows ?? (options.maxBytes !== undefined
+          ? Math.max(options.maxMessages ?? 0, VIEWPORT_OPEN_SCAN_MAX_ROWS)
+          : Math.max(options.maxMessages ?? 0, CARD_PAGE_MAX_ROWS)),
+        maxBytes: options.maxBytes ?? CARD_PAGE_MAX_BYTES,
         ...live,
       },
     )
@@ -351,12 +427,15 @@ export function outlineWindow(
  * finished live-turn tools and idle reasoning outlined, oldest dropped until the rows fit `TAIL_BYTES`. `complete`
  * when the rows start at the last prompt. Read synchronously with the cursor, so a tail never mixes generations. Null for no session.
  */
-export function tailFrame(this: SessionServiceHost, sessionId: string): Frame | null {
+export function tailFrame(this: SessionServiceHost, sessionId: string, options?: { compact?: boolean }): Frame | null {
   const session = this.store.getSession(sessionId)
   if (!session) return null
   const generation = session.generation ?? 0
   const lastRev = session.rev_counter ?? 0
-  const page = this.store.listMessages(sessionId, { limit: TAIL_ROWS })
+  const compact = options?.compact === true || session.status === "running"
+  const rowCap = compact ? LIVE_TAIL_ROWS : TAIL_ROWS
+  const byteCap = compact ? LIVE_TAIL_BYTES : TAIL_BYTES
+  const page = this.store.listMessages(sessionId, { limit: rowCap })
   const lastPromptSeq = this.store.lastPromptSeq(sessionId)
   const prompt = page.findIndex((row) => row.seq === lastPromptSeq)
   const newestSeq = page.at(-1)?.seq
@@ -365,7 +444,7 @@ export function tailFrame(this: SessionServiceHost, sessionId: string): Frame | 
   const serialized = rows.map(wireRowSerialized)
   let bytes = 2 + Math.max(0, rows.length - 1) + serialized.reduce((sum, entry) => sum + entry.bytes, 0)
   let start = 0
-  while (start < rows.length && bytes > TAIL_BYTES) {
+  while (rows.length - start > 1 && bytes > byteCap) {
     bytes -= (serialized[start]?.bytes ?? 0) + (rows.length - start > 1 ? 1 : 0)
     start += 1
   }
@@ -381,9 +460,9 @@ export function tailFrame(this: SessionServiceHost, sessionId: string): Frame | 
 }
 
 /** Hands a changed session to `hooks.tail`; a failing transport must not break the turn or the call that changed it. */
-export function pushTail(this: SessionServiceHost, sessionId: string) {
+export function pushTail(this: SessionServiceHost, sessionId: string, options?: { compact?: boolean }) {
   try {
-    this.hooks.tail?.(sessionId)
+    this.hooks.tail?.(sessionId, options)
   } catch (error) {
     console.warn(`rudderd: tail of ${sessionId} failed:`, error)
   }
@@ -703,7 +782,9 @@ export async function previewTurnSlice(
   const data = variant === "screen"
     ? await this.files.screenBytes(file.data, path, `${sessionId}:${turnId}:${side}:${path}`)
     : file.data
-  const version = createHash("sha256").update(data).digest("hex")
+  const version = isWorkerPoolEnabled() && data.byteLength >= 64 * 1024
+    ? await sharedCpuPool().sha256Hex(data, { signal })
+    : createHash("sha256").update(data).digest("hex")
   setCachedPreview(cacheKey, { data, version, at: Date.now() }, Date.now())
   return sliceBinaryOrBase64(data, params.offset, params.length, version, preferBinary)
 }

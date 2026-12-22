@@ -239,6 +239,7 @@ export type LiveCardOptions = {
   /** 7h50: the phone ends this card and starts a new one (ActivityKit's 8-hour cap). */
   onRotate?: (deviceKey: string) => void
   onTicketDropped?: (device: DeviceRow, reason: string) => void
+  onLiveStartDropped?: (device: DeviceRow, reason: string) => void
   /** Delay before one immediate inline retry when a gateway request throws a network error (default 1000ms). */
   inlineRetryDelayMs?: number
   /** Notified whenever a Live Activity push response includes an opaque gateway `endpoint`. */
@@ -441,7 +442,7 @@ export class LiveCardNotifier {
         ok: true,
         action: "end",
         ...(dismissAtMs !== undefined ? { dismissAtMs } : {}),
-        diagnostics: this.diagnostics(existingCard, initialCandidates.length, null, null),
+        diagnostics: this.diagnostics(deviceKey, existingCard, initialCandidates.length, null, null),
       }
     }
     this.store.putLiveCard(row)
@@ -500,13 +501,13 @@ export class LiveCardNotifier {
         ok: true,
         action: "update",
         state,
-        diagnostics: this.diagnostics(postCard, postCandidates.length, postFocus, phase),
+        diagnostics: this.diagnostics(deviceKey, postCard, postCandidates.length, postFocus, phase),
       }
     }
     return {
       ok: true,
       action: "keep",
-      diagnostics: this.diagnostics(postCard, postCandidates.length, null, null),
+      diagnostics: this.diagnostics(deviceKey, postCard, postCandidates.length, null, null),
     }
   }
 
@@ -538,7 +539,7 @@ export class LiveCardNotifier {
       return {
         ok: true,
         action: "keep",
-        diagnostics: this.diagnostics(undefined, candidates.length, focus ?? null, track ? cardPhaseFor(track) : null),
+        diagnostics: this.diagnostics(deviceKey, undefined, candidates.length, focus ?? null, track ? cardPhaseFor(track) : null),
       }
     }
     if ((row && row.activity_id !== input.activityId) || !row) {
@@ -566,13 +567,13 @@ export class LiveCardNotifier {
           ok: true,
           action: "end",
           ...(dismissAtMs !== undefined ? { dismissAtMs } : {}),
-          diagnostics: this.diagnostics(undefined, candidates.length, null, null),
+          diagnostics: this.diagnostics(deviceKey, undefined, candidates.length, null, null),
         }
       }
       return {
         ok: true,
         action: "reregister",
-        diagnostics: this.diagnostics(undefined, candidates.length, focus ?? null, track ? cardPhaseFor(track) : null),
+        diagnostics: this.diagnostics(deviceKey, undefined, candidates.length, focus ?? null, track ? cardPhaseFor(track) : null),
       }
     }
     const card = this.card(deviceKey)
@@ -586,7 +587,7 @@ export class LiveCardNotifier {
         return {
           ok: true,
           action: "keep",
-          diagnostics: this.diagnostics(card, candidates.length, null, null),
+          diagnostics: this.diagnostics(deviceKey, card, candidates.length, null, null),
         }
       }
       const dismissAtMs = this.lockDismissal(row)
@@ -595,7 +596,7 @@ export class LiveCardNotifier {
         ok: true,
         action: "end",
         ...(dismissAtMs !== undefined ? { dismissAtMs } : {}),
-        diagnostics: this.diagnostics(card, candidates.length, null, null),
+        diagnostics: this.diagnostics(deviceKey, card, candidates.length, null, null),
       }
     }
     const track = this.tracks.get(focus)!
@@ -623,7 +624,7 @@ export class LiveCardNotifier {
       ok: true,
       action: "update",
       state,
-      diagnostics: this.diagnostics(card, candidates.length, focus, cardPhaseFor(track)),
+      diagnostics: this.diagnostics(deviceKey, card, candidates.length, focus, cardPhaseFor(track)),
     }
   }
 
@@ -1329,8 +1330,13 @@ export class LiveCardNotifier {
         return
       }
       if (response.status === 410) {
-        // The push-to-start token is gone; the phone sends its next one with `device.registerPush`.
-        this.store.setDeviceLiveStart(deviceKey, null)
+        // Compare against the token we sent so a concurrent rotation or withdrawal is never wiped.
+        const fresh = this.store.deviceByKey(deviceKey)
+        const matchesSent = readLiveStart(fresh?.live_start)?.token === start.token
+        if (fresh && matchesSent) {
+          this.store.setDeviceLiveStart(deviceKey, null)
+          this.options.onLiveStartDropped?.(fresh, reply.reason ?? reply.error ?? "live_start_gone")
+        }
         this.startSent.delete(deviceKey)
         this.log(`live-card: device ${deviceKey.slice(0, 8)} push-to-start token gone`)
         return
@@ -1970,7 +1976,7 @@ export class LiveCardNotifier {
     this.store.noteLiveCard(row.device_key, row.push_token, focus, JSON.stringify(meta))
   }
 
-  private diagnostics(card: Card | undefined, candidateCount: number, focus: string | null, phase: CardPhase | null): LiveCardSyncDiagnostics {
+  private diagnostics(deviceKey: string, card: Card | undefined, candidateCount: number, focus: string | null, phase: CardPhase | null): LiveCardSyncDiagnostics {
     return {
       focusSession: focus,
       phase,
@@ -1979,6 +1985,7 @@ export class LiveCardNotifier {
       lastPushAt: card?.fsm.lastPushAt ?? null,
       lastError: card?.fsm.lastError ?? null,
       seq: card?.fsm.seq ?? 0,
+      liveStartRegistered: Boolean(this.store.deviceByKey(deviceKey)?.live_start),
     }
   }
 

@@ -2,7 +2,15 @@
 // progress: they kept the old guard's clock moving while a reply stood still.
 
 export type ActivityStage = "starting" | "thinking" | "writing"
-export type ActivityLimits = { writingMs: number; /** For an agent that cannot say it is writing a long tool call. */ blindWritingMs: number; thinkingMs: number; retryGraceMs: number }
+export type ActivityLimits = {
+  writingMs: number
+  /** For a blind agent (no tool-call progress) stopped mid-sentence or mid-token. */
+  blindMidWritingMs: number
+  /** For a blind agent paused cleanly at a sentence or line boundary (may be writing a large tool call). */
+  blindWritingMs: number
+  thinkingMs: number
+  retryGraceMs: number
+}
 export type ActivityGates = { waiting: boolean; openTools: number; openBackground: number; pendingFinalization: boolean }
 /** Judged state. The wire form adds `quietMs` to a stall (see `publicActivity`). */
 export type JudgedActivity = { state: "retrying"; attempt: number } | { state: "stalled" }
@@ -11,6 +19,8 @@ export type PublicActivity = { state: "retrying"; attempt: number } | { state: "
 export type TurnActivity = {
   stage: ActivityStage
   progressAt: number
+  /** True when the newest non-whitespace text chunk ended mid-sentence/mid-token (no sentence or line terminator). */
+  midSentence?: boolean
   retry?: { attempt: number; until: number }
   published?: JudgedActivity
   /** Longest quiet spell per stage, tool and waiting time excluded; logged at the turn's end to calibrate the limits. */
@@ -22,8 +32,44 @@ export type TurnActivity = {
   probed?: number
 }
 
-// First values, not measured ones: see the calibration rule in the spec.
-export const ACTIVITY_LIMITS: ActivityLimits = { writingMs: 2 * 60_000, blindWritingMs: 5 * 60_000, thinkingMs: 10 * 60_000, retryGraceMs: 30_000 }
+// Calibrated against 1,453 completed Antigravity steps (2026-12-20): p99 39.5s, 0/1,453 paused >60s mid-prose.
+export const ACTIVITY_LIMITS: ActivityLimits = {
+  writingMs: 2 * 60_000,
+  blindMidWritingMs: 90_000,
+  blindWritingMs: 150_000,
+  thinkingMs: 10 * 60_000,
+  retryGraceMs: 30_000,
+}
+
+const TAIL_WINDOW = 16
+const MAX_CLOSERS = 3
+const CLOSING_CHARS = new Set(["*", "_", "\"", "'", "”", "’", "」", "』", "】", "）", ")", "]", "`"])
+const SENTENCE_END_CHARS = new Set(["。", "！", "？", "：", ".", "!", "?", ":", "…"])
+
+/**
+ * O(1) tail inspection: returns whether a text chunk ends mid-sentence (`true`), cleanly at a line/sentence
+ * boundary (`false`), or `undefined` when it carries only spaces/tabs (preserving prior state).
+ */
+export function isMidSentenceTail(text: string): boolean | undefined {
+  const tail = text.length > TAIL_WINDOW ? text.slice(-TAIL_WINDOW) : text
+  let end = tail.length - 1
+  while (end >= 0 && (tail[end] === " " || tail[end] === "\t")) end -= 1
+  if (end < 0) return undefined
+  if (tail[end] === "\n" || tail[end] === "\r") return false
+  let stripped = 0
+  while (end >= 0 && stripped < MAX_CLOSERS && CLOSING_CHARS.has(tail[end]!)) {
+    end -= 1
+    stripped += 1
+  }
+  if (end < 0) return true
+  return !SENTENCE_END_CHARS.has(tail[end]!)
+}
+
+export function writingLimitMs(activity: TurnActivity, limits: ActivityLimits, reportsProgress: boolean): number {
+  if (reportsProgress) return limits.writingMs
+  if (activity.midSentence === true) return Math.min(limits.blindMidWritingMs, limits.blindWritingMs)
+  return limits.blindWritingMs
+}
 
 export function beginActivity(now: number): TurnActivity {
   return { stage: "starting", progressAt: now, longest: {}, stalls: 0, recoveries: 0 }
@@ -34,11 +80,16 @@ export function noteSpell(activity: TurnActivity, now: number): void {
   if (spell > (activity.longest[activity.stage] ?? 0)) activity.longest[activity.stage] = spell
 }
 
-export function noteProgress(activity: TurnActivity, stage: ActivityStage, now: number): void {
+export function noteProgress(activity: TurnActivity, stage: ActivityStage, now: number, midSentence?: boolean): void {
   noteSpell(activity, now)
   activity.stage = stage
   activity.progressAt = now
   activity.retry = undefined
+  if (stage === "writing") {
+    if (midSentence !== undefined) activity.midSentence = midSentence
+  } else {
+    activity.midSentence = undefined
+  }
 }
 
 export function noteRetry(activity: TurnActivity, attempt: number, delayMs: number, now: number): void {

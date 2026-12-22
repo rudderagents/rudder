@@ -61,11 +61,21 @@ function registryOf(...adapters: AgentAdapter[]): AdapterRegistry {
 function harness(adapters: AdapterRegistry | AgentAdapter, hooks: ConstructorParameters<typeof SessionService>[3] = {}) {
   const store = new Store(":memory:")
   const events: Frame[] = []
-  const service = new SessionService(store, adapters, (frame) => events.push(frame), hooks)
+  const deltas: Frame[] = []
+  const service = new SessionService(
+    store,
+    adapters,
+    (frame, delta) => {
+      events.push(frame)
+      if (delta) deltas.push(delta)
+    },
+    hooks,
+  )
   const named = (name: string) => events.filter((event) => event.name === name)
   return {
     store,
     events,
+    deltas,
     service,
     named,
     async create(params: Record<string, unknown> = {}) {
@@ -2246,9 +2256,12 @@ describe("list preview", () => {
     const assistant = seen.filter((preview) => preview?.role === "assistant").map((preview) => preview?.text)
     const capped = previewText(long)
     expect(capped.endsWith("…")).toBe(true)
-    expect([...new Set(assistant)]).toEqual(["Hi", "Hi there", capped])
-    // One upsert per change while streaming, plus the turn-end idle upsert carrying the final preview.
-    expect(assistant).toEqual(["Hi", "Hi there", capped, capped])
+    // Streaming preview upserts are throttled to 1500 ms: first non-empty chunk + turn-end settle/idle upserts,
+    // while intermediate ticks emit message.delta instead of spamming session.upsert.
+    expect(assistant[0]).toBe("Hi")
+    expect(assistant.at(-1)).toBe(capped)
+    expect(assistant.length).toBeLessThanOrEqual(3)
+    expect(h.deltas.filter((event) => event.name === "message.delta").length).toBeGreaterThanOrEqual(2)
     const listed = await h.service.invoke("session.list", {}, "l")
     const session = (listed.result as { sessions: Array<{ id: string; preview: Preview }> }).sessions.find((row) => row.id === id)
     expect(session?.preview).toMatchObject({ role: "assistant", text: capped })

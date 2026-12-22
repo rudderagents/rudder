@@ -181,12 +181,18 @@ describe("device prefs (v67 A5)", () => {
     const adapter: AgentAdapter = { spec: { ...FAKE_SPEC, id: "s", label: "s" }, reply: async () => {} }
     const svc = new SessionService(devices, adapter, () => {}, { push: () => {} })
     const liveStart = { token: "ef".repeat(40), accountId: "acct", hue: 12, locale: "en", keepSeconds: 3600 }
+    const before = await svc.invoke("hello", {}, "h0", { deviceKey: "k" })
+    expect((before.result as { push?: unknown }).push).toEqual({ registered: false, liveStartRegistered: false })
     await svc.invoke("device.registerPush", { ticket: TICKET, liveStart }, "r", { deviceKey: "k" })
     expect(JSON.parse(devices.listDevices()[0]!.live_start!)).toEqual(liveStart)
+    const afterSet = await svc.invoke("hello", {}, "h1", { deviceKey: "k" })
+    expect((afterSet.result as { push?: unknown }).push).toEqual({ registered: true, liveStartRegistered: true })
     await svc.invoke("device.registerPush", { ticket: TICKET }, "r", { deviceKey: "k" })
     expect(devices.listDevices()[0]!.live_start).not.toBeNull()
     await svc.invoke("device.registerPush", { ticket: TICKET, liveStart: null }, "r", { deviceKey: "k" })
     expect(devices.listDevices()[0]!.live_start).toBeNull()
+    const afterWithdraw = await svc.invoke("hello", {}, "h2", { deviceKey: "k" })
+    expect((afterWithdraw.result as { push?: unknown }).push).toEqual({ registered: true, liveStartRegistered: false })
     const refused = await svc.invoke("device.registerPush", { ticket: TICKET, liveStart: { token: "x" } }, "r", { deviceKey: "k" })
     expect(refused.error?.code).toBe("invalid")
   })

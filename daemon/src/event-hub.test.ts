@@ -515,16 +515,16 @@ describe("tail push", () => {
     hub.close()
   })
 
-  test("watch keeps at most five ids", () => {
+  test("watch keeps at most ten ids", () => {
     const hub = new EventHub(null)
     const socket = watcher(hub, { tails: true })
-    expect(WATCH_LIMIT).toBe(5)
-    expect(hub.watch(socket, ["a", "b", "a", "c", "d", "e", "f"])).toEqual(["a", "b", "c", "d", "e"])
-    expect(hub.sendTail("f", tail("f"))).toBe(0)
+    expect(WATCH_LIMIT).toBe(10)
+    expect(hub.watch(socket, ["a", "b", "a", "c", "d", "e", "f", "g", "h", "i", "j", "k"])).toEqual(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    expect(hub.sendTail("k", tail("k"))).toBe(0)
     // The new set replaces the old one.
-    expect(hub.watch(socket, ["f"])).toEqual(["f"])
+    expect(hub.watch(socket, ["k"])).toEqual(["k"])
     expect(hub.sendTail("a", tail("a"))).toBe(0)
-    expect(hub.sendTail("f", tail("f"))).toBe(1)
+    expect(hub.sendTail("k", tail("k"))).toBe(1)
     hub.close()
   })
 
@@ -901,8 +901,8 @@ describe("interest", () => {
   test("visible ids feed tail push, capped at WATCH_LIMIT and never the focus", () => {
     const hub = new EventHub(null)
     const s = client(hub)
-    const result = hub.setInterest(s, 1, "s1", ["s1", "a", "b", "c", "d", "e", "f"])
-    expect(result.visible).toEqual(["a", "b", "c", "d", "e"])
+    const result = hub.setInterest(s, 1, "s1", ["s1", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"])
+    expect(result.visible).toEqual(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
     expect(result.visible).toHaveLength(WATCH_LIMIT)
     hub.close()
   })

@@ -31,6 +31,7 @@ import {
   turnPublic,
 } from "../store"
 import { type Attachment, attachmentPublic, withAttachments } from "../attachments"
+import { mapConcurrent } from "../worker-pool"
 import { parseReplyCardAnswer, type ReplyCard, type ReplyCardAnswer } from "../cards/reply-card"
 
 /** Fires scheduled sends as they fall due (server.ts). Without it only explicit `tickScheduled` calls fire them. */
@@ -278,12 +279,12 @@ export async function loadSendAttachments(this: SessionServiceHost, sessionId: s
   const session = this.store.getSession(sessionId)
   if (!session) throw Object.assign(new Error("session not found"), { code: "not_found" })
   this.requireSendGeneration(session, expectedGeneration)
-  const attachments: Attachment[] = []
-  for (const id of raw as string[]) {
+  const loaded = await mapConcurrent(raw as string[], 8, async (id) => {
     const found = (await this.savedAttachment(session, id))?.attachment
     if (!found) throw Object.assign(new Error(`attachment ${id} not found`), { code: "not_found" })
-    attachments.push(found)
-  }
+    return found
+  })
+  const attachments: Attachment[] = loaded
   const current = this.store.getSession(sessionId)
   if (current) this.requireSendGeneration(current, expectedGeneration)
   if (!current || current.generation !== session.generation || current.agent !== session.agent || current.cwd !== session.cwd) {
@@ -1211,6 +1212,7 @@ export function patchMachine(this: SessionServiceHost, params: Record<string, un
   this.store.transaction(() => {
     for (const [key, value] of updates) this.store.setMeta(key, value)
   })
+  if (params.localPreviewEnabled !== undefined) this.preview.invalidateConfigCache()
   // Off means off for turns already waiting too.
   if (params.autoResumeLimits === false) {
     for (const row of this.store.listLimitResumes()) if (!row.manual) this.cancelLimitResume(row.session_id)

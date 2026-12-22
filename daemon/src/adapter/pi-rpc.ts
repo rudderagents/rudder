@@ -35,7 +35,7 @@ import {
   type QuestionItem,
   type RudderPermissionMode,
 } from "./types"
-import { binaryFingerprint, resolvedBinary } from "./version"
+import { binaryFingerprintCached, resolvedBinaryCached } from "./version"
 
 type Options = {
   spec: AgentSpec
@@ -618,8 +618,8 @@ export function createPiAdapter(options: Options): AgentAdapter {
   let disposing = false
 
   const currentFingerprint = () => {
-    const resolved = resolvedBinary(executable) ?? executable
-    return resolved ? binaryFingerprint(resolved, options.watchedBinaryFiles?.()) : ""
+    const resolved = resolvedBinaryCached(executable) ?? executable
+    return resolved ? binaryFingerprintCached(resolved, options.watchedBinaryFiles?.()) : ""
   }
 
   const recordLifecycle = (
@@ -767,19 +767,32 @@ export function createPiAdapter(options: Options): AgentAdapter {
       },
     )
 
-  const listModels = async (): Promise<AgentModel[]> => {
-    const tmp = await mkdtemp(join(tmpdir(), "rudder-pi-probe-"))
-    let rpc: PiRpc | undefined
-    try {
-      rpc = new PiRpc([...(await argv(false)), "--no-session"], await realpath(tmp), { requestTimeoutMs })
-      const state = await rpc.request("get_state")
-      const reply = await rpc.request("get_available_models")
-      const current = obj(state.model)
-      return arr(reply.models).map(obj).flatMap((model) => piModel(model, current, str(state.thinkingLevel)) ?? [])
-    } finally {
-      await rpc?.close()
-      await rm(tmp, { recursive: true, force: true })
-    }
+  let catalogGeneration = 0
+  let modelsFlight: { generation: number; promise: Promise<AgentModel[]> } | undefined
+
+  const listModels = (): Promise<AgentModel[]> => {
+    if (modelsFlight && modelsFlight.generation === catalogGeneration) return modelsFlight.promise
+    const generation = catalogGeneration
+    const promise = (async () => {
+      const tmp = await mkdtemp(join(tmpdir(), "rudder-pi-probe-"))
+      let rpc: PiRpc | undefined
+      try {
+        rpc = new PiRpc([...(await argv(false)), "--no-session"], await realpath(tmp), { requestTimeoutMs })
+        const state = await rpc.request("get_state")
+        const reply = await rpc.request("get_available_models")
+        const current = obj(state.model)
+        return arr(reply.models).map(obj).flatMap((model) => piModel(model, current, str(state.thinkingLevel)) ?? [])
+      } finally {
+        await rpc?.close()
+        await rm(tmp, { recursive: true, force: true })
+      }
+    })()
+    const entry = { generation, promise }
+    modelsFlight = entry
+    void promise.finally(() => {
+      if (modelsFlight === entry) modelsFlight = undefined
+    }).catch(() => undefined)
+    return promise
   }
 
   // Before starting pi. A session the old pi-acp bridge opened keeps its UUID as native id: only a file path can be
@@ -888,6 +901,10 @@ export function createPiAdapter(options: Options): AgentAdapter {
       }
     },
     listModels,
+    forgetDetect() {
+      catalogGeneration += 1
+      modelsFlight = undefined
+    },
     // isDefault / defaultEffort come from get_state: the model and thinking level pi itself starts with.
     catalogDefaultSource: "agent",
     listPermissionModes: () => PI_MODES,

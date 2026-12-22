@@ -6,6 +6,7 @@
 import { rm } from "node:fs/promises"
 import { attachmentFiles } from "./attachments"
 import { REPLAY_MAX_AGE_MS } from "./event-hub"
+import { mapConcurrent } from "./worker-pool"
 
 export type AgentImageRetention = {
   /** Total bytes of agent images kept across every session. */
@@ -53,15 +54,17 @@ export async function pruneAgentImages(
   now: number,
   retention: AgentImageRetention = AGENT_IMAGE_RETENTION,
 ): Promise<{ removed: number; freedBytes: number; keptBytes: number }> {
-  const sized: Sized[] = []
-  for (const { cwd, sessionId } of scopes) {
+  const scoped = await mapConcurrent(scopes, 8, async ({ cwd, sessionId }) => {
     const files = await attachmentFiles(cwd, sessionId, (id) => createdAt(sessionId, id))
-    for (const { path, bytes, metadata } of files.values()) sized.push({ path, bytes, createdAt: metadata })
-  }
+    const entries: Sized[] = []
+    for (const { path, bytes, metadata } of files.values()) entries.push({ path, bytes, createdAt: metadata })
+    return entries
+  })
+  const sized: Sized[] = scoped.flat()
   const evict = pickEvictions(sized, now, retention)
   let freedBytes = 0
   let removed = 0
-  for (const image of evict) {
+  await mapConcurrent(evict, 8, async (image) => {
     try {
       await rm(image.path, { force: true })
       freedBytes += image.bytes
@@ -69,7 +72,7 @@ export async function pruneAgentImages(
     } catch (error) {
       console.warn(`rudderd: could not remove old agent image ${image.path}:`, error)
     }
-  }
+  })
   const keptBytes = sized.reduce((sum, image) => sum + image.bytes, 0) - freedBytes
   return { removed, freedBytes, keptBytes }
 }

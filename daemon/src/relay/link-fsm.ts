@@ -17,6 +17,8 @@ export type RelayLinkFsmConfig = {
   silenceMs: number
   idlePingIntervalMs?: number
   idleSilenceMs?: number
+  /** Optional coarse cadence (ms) to align idle pings across multiple RelayLink instances. */
+  idleAlignWindowMs?: number
 }
 
 export type RelayLinkFsmState = {
@@ -27,6 +29,7 @@ export type RelayLinkFsmState = {
   lastHeardMs: number
   heardOnSocket: boolean
   lastPingMs: number
+  lastProbePingMs: number | null
   pingSentAtMs: number | null
   rttMs: number | null
   lastClose: RelayCloseRecord | null
@@ -52,6 +55,7 @@ export type RelayLinkEvent =
   | { type: "pingFailed"; nowMs: number; gen: number }
   | { type: "retryTimerFired"; gen: number; nowMs?: number }
   | { type: "probeOrReconnect"; nowMs: number; timeoutMs: number; socketOpen: boolean }
+  | { type: "probePing"; nowMs: number; cooldownMs: number; socketOpen: boolean }
   | { type: "probeTimeout"; nowMs: number; gen: number }
   | { type: "reconnectNow"; nowMs: number }
 
@@ -92,7 +96,13 @@ function armPingerToNextDeadline(
   effects: RelayLinkEffect[],
   forceReschedule: boolean,
 ): void {
-  const dueAt = nextRelayPingerDueAtMs(fsm, config)
+  let dueAt = nextRelayPingerDueAtMs(fsm, config)
+  const align = !fsm.hasConnections ? (config.idleAlignWindowMs ?? 0) : 0
+  if (align > 0) {
+    const { silenceMs } = effectiveRelayKeepalive(fsm, config)
+    const aligned = Math.ceil(dueAt / align) * align
+    if (aligned <= fsm.lastHeardMs + silenceMs) dueAt = aligned
+  }
   if (!forceReschedule && fsm.pingerArmed && fsm.pingerDueAtMs === dueAt) return
   fsm.pingerArmed = true
   fsm.pingerDueAtMs = dueAt
@@ -109,6 +119,7 @@ export function createRelayLinkFsmState(config: RelayLinkFsmConfig): RelayLinkFs
     lastHeardMs: 0,
     heardOnSocket: false,
     lastPingMs: 0,
+    lastProbePingMs: null,
     pingSentAtMs: null,
     rttMs: null,
     lastClose: null,
@@ -254,8 +265,10 @@ export function stepRelayLinkFsm(
       }
       fsm.connectStartedAtMs = null
       fsm.lastPingMs = event.nowMs
+      fsm.pingSentAtMs = event.nowMs
       fsm.lastHeardMs = event.nowMs
       transitionState(fsm, "connected", effects)
+      effects.push({ type: "sendPing", gen: event.gen })
       armPingerToNextDeadline(fsm, config, event.nowMs, effects, true)
       return effects
     }
@@ -386,6 +399,17 @@ export function stepRelayLinkFsm(
       effects.push({ type: "armProbeTimer", gen: fsm.generation, timeoutMs: event.timeoutMs })
       effects.push({ type: "sendPing", gen: fsm.generation })
       armPingerToNextDeadline(fsm, config, event.nowMs, effects, false)
+      return effects
+    }
+
+    case "probePing": {
+      if (fsm.state !== "connected" || !event.socketOpen) return effects
+      if (fsm.pingSentAtMs !== null) return effects
+      if (fsm.lastProbePingMs !== null && event.nowMs - fsm.lastProbePingMs < event.cooldownMs) return effects
+      fsm.lastPingMs = event.nowMs
+      fsm.lastProbePingMs = event.nowMs
+      fsm.pingSentAtMs = event.nowMs
+      effects.push({ type: "sendPing", gen: fsm.generation })
       return effects
     }
 

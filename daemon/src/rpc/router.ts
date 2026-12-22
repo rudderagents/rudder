@@ -112,13 +112,49 @@ export async function dispatchRpc(
       const id = String(params.id ?? "")
       const current = this.store.getSession(id)
       if (!current) throw Object.assign(new Error("session not found"), { code: "not_found" })
-      const nextModel = typeof params.model === "string" ? params.model : current.model
+      const adapter = this.adapters.get(current.agent)
+      let catalogLoaded = false
+      let catalog: Awaited<ReturnType<SessionServiceHost["agentModels"]>>
+      const loadCatalog = async () => {
+        if (!catalogLoaded) {
+          catalogLoaded = true
+          catalog = (await this.agentModels(current.agent).catch(() => undefined)) ?? this.savedModelCatalog(current.agent)
+        }
+        return catalog ?? []
+      }
+      let patchedModel = typeof params.model === "string" ? params.model : undefined
+      let patchedEffort = typeof params.effort === "string" ? params.effort : undefined
+      let patchedContextWindow =
+        typeof params.contextWindow === "number" || params.contextWindow === null ? params.contextWindow : undefined
+      if (patchedModel && adapter?.normalizeModelSelection) {
+        const normalized = adapter.normalizeModelSelection(patchedModel, patchedEffort, await loadCatalog())
+        if (normalized?.changed) {
+          patchedModel = normalized.model
+          if (patchedEffort === undefined && normalized.effort !== undefined) patchedEffort = normalized.effort
+        }
+      }
+      const nextModel = patchedModel ?? current.model
       if (params.contextWindow !== undefined && params.contextWindow !== null) {
         await this.requireContextWindow(current.agent, nextModel, params.contextWindow)
       }
+      if (patchedModel !== undefined && patchedModel !== current.model && patchedModel !== "") {
+        const target = (await loadCatalog()).find((entry) => entry.id === patchedModel)
+        if (target) {
+          if (patchedEffort === undefined && current.effort && !target.efforts.includes(current.effort)) {
+            patchedEffort = ""
+          }
+          if (
+            patchedContextWindow === undefined &&
+            current.context_window != null &&
+            !(target.contextWindows ?? []).includes(current.context_window)
+          ) {
+            patchedContextWindow = null
+          }
+        }
+      }
       let speed = typeof params.speed === "string" ? params.speed : undefined
-      if (typeof params.model === "string" && speed === undefined && current.speed) {
-        const offered = (await this.agentModels(current.agent))?.find((entry) => entry.id === params.model)?.speeds ?? []
+      if (patchedModel !== undefined && speed === undefined && current.speed) {
+        const offered = (await loadCatalog()).find((entry) => entry.id === nextModel)?.speeds ?? []
         if (!offered.some((choice) => choice.id === current.speed)) speed = ""
       }
       if (speed) await this.requireSpeed(current.agent, nextModel, speed)
@@ -128,6 +164,7 @@ export async function dispatchRpc(
         const latest = this.store.getSession(id)
         if (!latest) throw Object.assign(new Error("session not found"), { code: "not_found" })
         if (latest.agent !== current.agent || latest.generation !== current.generation || latest.model !== current.model
+          || ((patchedModel !== undefined || patchedEffort !== undefined) && latest.effort !== current.effort)
           || latest.speed !== current.speed || latest.context_window !== current.context_window) {
           throw Object.assign(new Error("session capabilities changed while applying settings; retry the update"), { code: "conflict" })
         }
@@ -137,9 +174,9 @@ export async function dispatchRpc(
           pinned: typeof params.pinned === "boolean" ? params.pinned : undefined,
           archived: typeof params.archived === "boolean" ? params.archived : undefined,
           cwd,
-          model: typeof params.model === "string" ? params.model : undefined,
-          contextWindow: typeof params.contextWindow === "number" || params.contextWindow === null ? params.contextWindow : undefined,
-          effort: typeof params.effort === "string" ? params.effort : undefined,
+          model: patchedModel,
+          contextWindow: patchedContextWindow,
+          effort: patchedEffort,
           speed,
           permissionMode,
           unread: typeof params.unread === "boolean" ? params.unread : undefined,
@@ -530,6 +567,7 @@ export async function dispatchRpc(
         agents,
         processHealth,
         ...(agentSession ? { agentSession } : {}),
+        turnActivity: this.store.turnActivitySummary(),
         events: this.diagnosticLog.recent(maxEvents),
       }
       return { snapshot }
@@ -637,6 +675,18 @@ export async function dispatchRpc(
     }
     case "preview.ports":
       return this.preview.listPorts()
+    case "preview.session.targets": {
+      const sessionId = typeof params.sessionId === "string" ? params.sessionId : ""
+      if (!sessionId) throw Object.assign(new Error("sessionId is required"), { code: "invalid" })
+      return this.preview.listSessionTargets(sessionId, {
+        ...(params.refresh === true ? { refresh: true } : {}),
+      })
+    }
+    case "preview.dismiss": {
+      const sessionId = typeof params.sessionId === "string" ? params.sessionId : ""
+      if (!sessionId) throw Object.assign(new Error("sessionId is required"), { code: "invalid" })
+      return this.preview.dismissSessionTarget(sessionId, params.port as number)
+    }
     case "preview.config.set": {
       const caller = context.deviceKey ? this.store.deviceByKey(context.deviceKey) : null
       if (!caller || caller.kind !== SELF_DEVICE_KIND) {
@@ -655,6 +705,7 @@ export async function dispatchRpc(
       }
       return this.preview.pushToPhones({
         ...(typeof params.sessionId === "string" ? { sessionId: params.sessionId } : {}),
+        ...(typeof params.scheme === "string" ? { scheme: params.scheme } : {}),
         port: params.port as number,
         ...(typeof params.path === "string" ? { path: params.path } : {}),
         ...(typeof params.label === "string" ? { label: params.label } : {}),
@@ -671,12 +722,24 @@ export async function dispatchRpc(
         ?? (typeof params.body === "string" && params.body.length > 0 ? Buffer.from(params.body, "base64") : null)
       return this.preview.fetch({
         ...(typeof params.host === "string" ? { host: params.host } : {}),
+        ...(typeof params.scheme === "string" ? { scheme: params.scheme } : {}),
         port: params.port as number,
         ...(typeof params.method === "string" ? { method: params.method } : {}),
         ...(typeof params.path === "string" ? { path: params.path } : {}),
         headers,
         body,
         preferBinary: Boolean(context.preferBinary),
+        allowChunked: params.allowChunked === true,
+        ownerKey: context.deviceKey ?? "",
+      })
+    }
+    case "preview.fetch.chunk": {
+      return this.preview.fetchChunk({
+        streamId: typeof params.streamId === "string" ? params.streamId : "",
+        ...(typeof params.offset === "number" ? { offset: params.offset } : {}),
+        ownerKey: context.deviceKey ?? "",
+        preferBinary: Boolean(context.preferBinary),
+        cancel: params.cancel === true,
       })
     }
     case "watch.stats": {

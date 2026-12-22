@@ -1,5 +1,5 @@
 import type { TurnExecutionIdentity } from "../../turn-termination"
-import { statSync } from "node:fs"
+import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { normalizePlanEntries, normalizeToolEvent } from "../../cards/process-normalizer"
 import { withCarryOver } from "../../carry-over"
@@ -44,7 +44,7 @@ import type {
 } from "../types"
 import { BackgroundListSkipped, HandoffUnsupported, unavailable, unlessAborted } from "../types"
 import type { UpstreamAttachment } from "../upstream-interaction"
-import { binaryFingerprint } from "../version"
+import { binaryFingerprintCached } from "../version"
 import { hasCarried, hasRecentCarried } from "./background-hold"
 import { type AcpDialect, type AcpDialectHost, DEFAULT_ACP_DIALECT } from "./dialect"
 import { resolveExecutableAsync } from "./quota"
@@ -157,14 +157,54 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
   let lastConfig: Json[] = []
   let defaultModelId: string | undefined
   let lastModes: AcpMode[] = []
+  let sawModelConfigOption = false
+  let catalogStamp = ""
   const modelMeta = new Map<string, ModelMeta>()
+  const knownEfforts = new Set<string>()
+  const KNOWN_EFFORTS_MAX = 64
+  const inFlightOptionCategories = new WeakMap<LiveSession, Set<string>>()
   const effortRefused = new Set<string>()
   const processes = new Set<Rpc>()
   const sessionOf = new Map<string, string>()
   const commandsByConnection = new WeakMap<Map<string, LiveSession>, Map<string, AgentCommand[]>>()
-  const captures = new Map<string, ReplayFrame[]>()
+  type ReplayCapture = { frames: ReplayFrame[]; bytes: number }
+  const REPLAY_CAPTURE_MAX_FRAMES = 5_000
+  const REPLAY_CAPTURE_MAX_BYTES = 16 * 1024 * 1024
+  const captures = new Map<string, ReplayCapture>()
   let cachedInitCaps: { fingerprint: string; caps: Json } | undefined
   let resolvedExecutablePath: string | undefined
+
+  function hasSelectableOption(config: readonly Json[], category: string): boolean {
+    const entry = config.find((item) => item.category === category)
+    return Boolean(entry && selectValues(entry).length > 0)
+  }
+
+  function catalogEpoch(): string {
+    // Key catalog invalidation solely on binary fingerprint so async Keychain cold-probe settles
+    // (0 -> mtime) and routine OAuth token refreshes do not spuriously wipe live catalog state.
+    return currentFingerprint()
+  }
+
+  function clearCatalogState() {
+    lastConfig = []
+    defaultModelId = undefined
+    lastModes = []
+    modelMeta.clear()
+    knownEfforts.clear()
+    effortRefused.clear()
+    sawModelConfigOption = false
+  }
+
+  function resetCatalogIfStale(): boolean {
+    const stamp = catalogEpoch()
+    if (catalogStamp && stamp && catalogStamp !== stamp) {
+      clearCatalogState()
+      catalogStamp = stamp
+      return true
+    }
+    if (!catalogStamp && stamp) catalogStamp = stamp
+    return false
+  }
 
   const host: AcpDialectHost = {
     spec,
@@ -182,6 +222,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     emitTool: (turn, entry, callId) => emitToolEvent(turn, normalizeToolEvent(toolEvent(entry, turn.rejected.has(callId), dialect))),
     findLiveConnection: () =>
       pools.get("plain")?.connection ?? [...pools.values()].find((item) => item.connection && !item.connection.rpc.closed)?.connection,
+    poisonConnection,
     credentialsChangedAt,
     settleControl(conn: Connection) {
       if (!maybeCloseDraining(conn) && !busy(conn)) scheduleProcessIdle(conn)
@@ -219,14 +260,41 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (classifyAgentFailure(spec.id, message)?.code === "usage_limit") limitedAt = Date.now()
   }
 
+  let credentialMtimeCached = 0
+  let credentialMtimeAt = 0
+  let credentialMtimeInflight: Promise<void> | undefined
+  const CREDENTIAL_MTIME_TTL_MS = 5_000
+
+  function refreshCredentialMtimeAsync(force = false): Promise<void> {
+    const files = options.credentialFiles ?? []
+    if (files.length === 0) return Promise.resolve()
+    if (credentialMtimeInflight) return credentialMtimeInflight
+    if (!force && Date.now() - credentialMtimeAt < CREDENTIAL_MTIME_TTL_MS) return Promise.resolve()
+    credentialMtimeAt = Date.now()
+    const run = Promise.all(
+      files.map((path) => stat(path).then((info) => info.mtimeMs, () => 0)),
+    )
+      .then((mtimes) => {
+        let newest = 0
+        for (const mtime of mtimes) if (mtime > newest) newest = mtime
+        credentialMtimeCached = newest
+      })
+      .finally(() => {
+        if (credentialMtimeInflight === run) credentialMtimeInflight = undefined
+      })
+    credentialMtimeInflight = run
+    return run
+  }
+
+  function refreshCredentialMtime() {
+    void refreshCredentialMtimeAsync(false)
+  }
+
   function credentialsChangedAt(): number {
-    let newest = 0
-    for (const path of options.credentialFiles ?? []) {
-      try {
-        newest = Math.max(newest, statSync(path).mtimeMs) // hotpath-lint: allow(no-sync-fs-hotpath) synchronous AgentAdapter.credentialsChangedAt interface required by reuse and auth-backoff checks
-      } catch {}
+    if ((options.credentialFiles?.length ?? 0) > 0 && Date.now() - credentialMtimeAt >= CREDENTIAL_MTIME_TTL_MS) {
+      refreshCredentialMtime()
     }
-    return Math.max(newest, options.credentialStamp?.() ?? 0)
+    return Math.max(credentialMtimeCached, options.credentialStamp?.() ?? 0)
   }
 
   function busy(conn: Connection): boolean {
@@ -238,7 +306,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
   function currentFingerprint(): string {
     if (!executable) return ""
     const resolved = resolvedExecutablePath ?? executable
-    return binaryFingerprint(resolved, options.watchedBinaryFiles?.())
+    return binaryFingerprintCached(resolved, options.watchedBinaryFiles?.())
   }
 
   async function attachUpstream(ctx: WarmContext): Promise<UpstreamAttachment | undefined> {
@@ -464,6 +532,38 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     return true
   }
 
+  function poisonConnection(conn: Connection, detail: string) {
+    conn.poisoned = true
+    const pool = pools.get(conn.poolName)
+    if (pool?.connection === conn) pool.connection = undefined
+    clearTimeout(conn.idleTimer)
+    conn.idleTimer = undefined
+    recordLifecycle(conn, "process_exited", "poisoned", detail)
+    if (busy(conn)) {
+      if (!conn.draining) {
+        conn.draining = "process_exited"
+        drainingConnections.add(conn)
+        recordLifecycle(conn, "process_exited", "draining", detail)
+      }
+      releaseIdleSessions(conn)
+      return
+    }
+    void closeRetiredConnection(conn, "process_exited", detail, { logClose: false })
+  }
+
+  function isDegradedModelSession(session: LiveSession): boolean {
+    return Boolean(
+      dialect.modelOptionsAuthoritative &&
+        session.reportedConfigOptions === true &&
+        !hasSelectableOption(session.config, "model") &&
+        (session.config.length > 0 || sawModelConfigOption || modelMeta.size > 0),
+    )
+  }
+
+  function isKnownEffortElsewhere(effort: string): boolean {
+    return knownEfforts.has(effort)
+  }
+
   function poisonRpc(rpc: Rpc, error: RpcTimeoutError) {
     if (error.method === "session/prompt" || dialect.nonPoisoningRpcMethods?.includes(error.method)) return
     const conn = connectionOfRpc.get(rpc)
@@ -506,7 +606,8 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     )
   }
 
-  function connect(name: PoolName = "plain", cwd?: string, opts?: { touchIdle?: boolean; noSpawn?: boolean }): Promise<Connection> {
+  async function connect(name: PoolName = "plain", cwd?: string, opts?: { touchIdle?: boolean; noSpawn?: boolean }): Promise<Connection> {
+    if (!opts?.noSpawn) await refreshCredentialMtimeAsync(true)
     if (opts?.noSpawn) {
       const open = pools.get(name)?.connection
       if (!open || open.rpc.closed || open.closing || open.poisoned || open.draining || evaluateReuseDecision(open) !== "reuse") {
@@ -654,6 +755,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
         await rpc.request("authenticate", { methodId: method }, initTimeoutMs)
       }
       if (runsTurns(name)) {
+        resetCatalogIfStale()
         const modelState = obj(obj(init._meta).modelState)
         absorbModels(modelState)
         recordDefaultModel(undefined, modelState)
@@ -865,6 +967,32 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     }
   }
 
+  function recordOpenValues(session: LiveSession, skipCategory?: string) {
+    const inFlight = inFlightOptionCategories.get(session)
+    session.openValues ??= {}
+    for (const category of ["model", "thought_level"]) {
+      if (
+        category === skipCategory ||
+        inFlight?.has(category) ||
+        session.openValues[category] !== undefined ||
+        session.overridden?.has(category)
+      ) continue
+      const value = session.config.find((entry) => entry.category === category)?.currentValue
+      if (typeof value === "string" && value) session.openValues[category] = value
+    }
+    if (
+      skipCategory !== "model" &&
+      !inFlight?.has("model") &&
+      session.openValues.model === undefined &&
+      !session.overridden?.has("model") &&
+      !dialect.modelOptionsAuthoritative &&
+      !sawModelConfigOption &&
+      session.currentModelId
+    ) {
+      session.openValues.model = session.currentModelId
+    }
+  }
+
   function absorbSession(session: LiveSession, result: Json) {
     const modes = obj(result.modes)
     if (Array.isArray(modes.availableModes)) {
@@ -876,31 +1004,65 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (Array.isArray(result.configOptions)) setConfig(session, result.configOptions)
     const currentModelId = str(obj(result.models).currentModelId)
     if (currentModelId) session.currentModelId = currentModelId
-    if (!session.openValues) {
-      session.openValues = {}
-      for (const category of ["model", "thought_level"]) {
-        const value = session.config.find((entry) => entry.category === category)?.currentValue
-        if (typeof value === "string" && value) session.openValues[category] = value
-      }
-    }
+    recordOpenValues(session)
     absorbModels(obj(result.models))
     const selection = obj(result._meta).context_window_selection
     if (typeof selection === "number") session.contextWindow = selection
     instance?.onSessionAbsorb?.(session, result)
   }
 
-  function setConfig(session: LiveSession, configOptions: unknown[]) {
-    session.config = configOptions.map(obj)
-    lastConfig = session.config
+  function mergeLastConfig(previous: Json[], incoming: Json[]): Json[] {
+    const incomingHasModel = hasSelectableOption(incoming, "model")
+    if (incomingHasModel) {
+      if (!hasSelectableOption(incoming, "thought_level")) {
+        const prevEffort = previous.find((entry) => entry.category === "thought_level")
+        if (prevEffort && selectValues(prevEffort).length > 0) {
+          // Preserve shared effort choices when one session switches to a no-effort model,
+          // stripping currentValue and replacing any empty incoming thought_level entry.
+          const { currentValue: _drop, ...effortChoices } = prevEffort
+          return [...incoming.filter((entry) => entry.category !== "thought_level"), effortChoices]
+        }
+      }
+      return incoming
+    }
+    if (!hasSelectableOption(previous, "model")) return incoming
+    // Degraded or partial configOptions (e.g. `[mode]` during network failure): keep known model/thought_level.
+    const preserved = previous.filter((entry) => entry.category === "model" || entry.category === "thought_level")
+    const incomingOther = incoming.filter((entry) => entry.category !== "model" && entry.category !== "thought_level")
+    return [...preserved, ...incomingOther]
+  }
+
+  function setConfig(session: LiveSession, configOptions: unknown[], skipCategory?: string) {
+    const incoming = configOptions.map(obj)
+    session.reportedConfigOptions = true
+    session.config = incoming
+    if (hasSelectableOption(incoming, "model")) sawModelConfigOption = true
+    const effortOption = incoming.find((entry) => entry.category === "thought_level")
+    if (effortOption) {
+      for (const entry of selectValues(effortOption)) {
+        if (entry.value && knownEfforts.size < KNOWN_EFFORTS_MAX) knownEfforts.add(entry.value)
+      }
+    }
+    lastConfig = mergeLastConfig(lastConfig, incoming)
+    recordOpenValues(session, skipCategory)
   }
 
   function recordDefaultModel(configOptions: unknown[] | undefined, models: Json | undefined) {
-    const option = configOptions?.map(obj).find((entry) => entry.category === "model")
-    const value = (typeof option?.currentValue === "string" && option.currentValue) || str(models?.currentModelId)
+    const parsedOptions = configOptions?.map(obj) ?? []
+    const hasModelOption = hasSelectableOption(parsedOptions, "model")
+    const option = parsedOptions.find((entry) => entry.category === "model")
+    const fromConfig = typeof option?.currentValue === "string" ? option.currentValue : ""
+    if (hasModelOption) {
+      defaultModelId = fromConfig || undefined
+      return
+    }
+    const fromModels = dialect.modelOptionsAuthoritative || sawModelConfigOption ? "" : str(models?.currentModelId)
+    const value = fromConfig || fromModels
     if (value) defaultModelId = value
   }
 
   function absorbModels(models: Json) {
+    const next = new Map<string, ModelMeta>()
     for (const item of arr(models.availableModels)) {
       const model = obj(item)
       const id = str(model.modelId)
@@ -910,7 +1072,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       const contextWindows = arr(obj(model._meta).contextWindows)
       const fallback = efforts.find((effort) => effort.default === true)
       const extraMeta = dialect.parseModelMeta?.(model)
-      modelMeta.set(id, {
+      next.set(id, {
         label: str(model.name) || id,
         ...(Array.isArray(listed) ? { efforts: efforts.map((effort) => str(effort.value)).filter(Boolean) } : {}),
         ...(fallback ? { defaultEffort: str(fallback.value) } : {}),
@@ -919,6 +1081,14 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
           : {}),
         ...extraMeta,
       })
+    }
+    if (next.size === 0) return
+    modelMeta.clear()
+    for (const [id, meta] of next) {
+      modelMeta.set(id, meta)
+      for (const effort of meta.efforts ?? []) {
+        if (effort && knownEfforts.size < KNOWN_EFFORTS_MAX) knownEfforts.add(effort)
+      }
     }
   }
 
@@ -929,11 +1099,43 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       session.modeId = mode
     }
     await instance?.applyModeExtras?.(conn, session, ctx.permissionMode)
-    await setOption(conn, session, "model", ctx.model ?? revertValue(session, "model"))
-    if (!ctx.model) session.overridden?.delete("model")
-    if (ctx.contextWindow !== undefined) await setContextWindow(conn, session, ctx, ctx.model, ctx.contextWindow)
-    const modelId = ctx.model ?? currentModel(session)
+    let requestedModel = ctx.model
+    let requestedEffort = ctx.effort
+    if (requestedModel && dialect.normalizeModelSelection) {
+      const sessionCatalog = modelsFrom(session.config)
+      const activeCatalog = sessionCatalog.length ? sessionCatalog : modelsFrom(lastConfig)
+      const normalized = dialect.normalizeModelSelection(requestedModel, requestedEffort, activeCatalog)
+      if (normalized?.changed) {
+        requestedModel = normalized.model
+        requestedEffort = normalized.effort
+        const emitEffort = normalized.effort !== undefined && !effortRefused.has(normalized.model)
+        await ctx.emit({
+          type: "selectionNormalized",
+          model: normalized.model,
+          ...(emitEffort ? { effort: normalized.effort } : {}),
+        })
+      }
+    }
+    const skipModelOption =
+      ctx.contextWindow !== undefined &&
+      !session.config.some((entry) => entry.category === "model") &&
+      !lastConfig.some((entry) => entry.category === "model")
+    if (!skipModelOption) {
+      await setOption(conn, session, "model", requestedModel ?? revertValue(session, "model"))
+      if (!requestedModel) session.overridden?.delete("model")
+    }
+    if (ctx.contextWindow !== undefined) await setContextWindow(conn, session, ctx, requestedModel, ctx.contextWindow)
+    const modelId = requestedModel ?? currentModel(session)
     if (modelId && effortRefused.has(modelId)) return
+    const effortOption = session.config.find((entry) => entry.category === "thought_level")
+    if (requestedEffort && effortOption) {
+      const offeredEfforts = selectValues(effortOption)
+      if (offeredEfforts.length > 0 && !offeredEfforts.some((entry) => entry.value === requestedEffort) && isKnownEffortElsewhere(requestedEffort)) {
+        console.warn(`rudderd: ${label} model ${modelId ?? "(default)"} does not offer thought_level "${requestedEffort}"; falling back to default`)
+        requestedEffort = undefined
+        await ctx.emit({ type: "selectionNormalized", effort: "" })
+      }
+    }
     try {
       const effort = session.config.find((entry) => entry.category === "thought_level")
       const restoresDefault = Boolean(
@@ -941,11 +1143,11 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
           effort &&
           selectValues(effort).some(({ value }) => value === ""),
       )
-      await setOption(conn, session, "thought_level", ctx.effort ?? (restoresDefault ? "" : revertValue(session, "thought_level")))
-      if (!ctx.effort) session.overridden?.delete("thought_level")
+      await setOption(conn, session, "thought_level", requestedEffort ?? (restoresDefault ? "" : revertValue(session, "thought_level")))
+      if (!requestedEffort) session.overridden?.delete("thought_level")
     } catch (error) {
       if (!/does not support reasoning_effort/i.test(errorMessage(error))) throw error
-      console.warn(`rudderd: ${label} model ${modelId ?? "(default)"} takes no reasoning effort; running without "${ctx.effort}"`)
+      console.warn(`rudderd: ${label} model ${modelId ?? "(default)"} takes no reasoning effort; running without "${requestedEffort}"`)
       if (modelId) {
         effortRefused.add(modelId)
         await ctx.emit({ type: "effortRefused", model: modelId })
@@ -972,14 +1174,20 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (!session.overridden?.has(category)) return undefined
     const value = session.openValues?.[category] ?? (category === "model" ? defaultModelId || undefined : undefined)
     const option = session.config.find((entry) => entry.category === category)
-    // Only a value the option still offers; anything else stays as it is rather than failing the turn.
-    return value && option && selectValues(option).some((entry) => entry.value === value) ? value : undefined
+    if (option) {
+      // Only a value the option still offers; anything else stays as it is rather than failing the turn.
+      return value && selectValues(option).some((entry) => entry.value === value) ? value : undefined
+    }
+    if (category === "model" && !dialect.modelOptionsAuthoritative && !sawModelConfigOption) {
+      return value && modelMeta.has(value) ? value : undefined
+    }
+    return undefined
   }
 
   // The model option's (or models.currentModelId's) value and the thought_level option's, as the agent last said them.
   function reportEffective(session: LiveSession, ctx: AdapterContext) {
     const option = session.config.find((entry) => entry.category === "model")
-    const model = currentModel(session) ?? session.currentModelId
+    const model = currentModel(session) ?? (dialect.modelOptionsAuthoritative || sawModelConfigOption ? undefined : session.currentModelId)
     const level = session.config.find((entry) => entry.category === "thought_level")?.currentValue
     const effort = typeof level === "string" && level ? level : undefined
     if (!model && !effort) return
@@ -995,15 +1203,48 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
   async function setOption(conn: Connection, session: LiveSession, category: string, value: string | undefined) {
     if (value === undefined) return
     const option = session.config.find((entry) => entry.category === category)
-    if (!option || option.currentValue === value) return
-    const values = selectValues(option)
+    if (option?.currentValue === value) return
+    const sessionHasModel = hasSelectableOption(session.config, "model")
+    const allowEffortFallback = Boolean((dialect.modelOptionsAuthoritative || sawModelConfigOption) && !sessionHasModel)
+    const target = option ?? (category === "model" || (category === "thought_level" && allowEffortFallback) ? lastConfig.find((entry) => entry.category === category) : undefined)
+    if (!target) {
+      if (category === "model" && !dialect.modelOptionsAuthoritative && !sawModelConfigOption && modelMeta.size > 0) {
+        if (value === "" || session.currentModelId === value) return
+        if (!modelMeta.has(value)) {
+          throw new Error(`${label} does not offer model "${value}" (available: ${[...modelMeta.keys()].join(", ")})`)
+        }
+        await call(conn.rpc, "session/set_model", { sessionId: session.id, modelId: value })
+        session.currentModelId = value
+        session.overridden ??= new Set()
+        session.overridden.add("model")
+      }
+      return
+    }
+    const values = selectValues(target)
     if (value === "" && !dialect.emptyRestoresDefaultCategories?.includes(category)) return
     if (!values.some((entry) => entry.value === value)) {
       throw new Error(`${label} does not offer ${category} "${value}" (available: ${values.map((entry) => entry.value).join(", ")})`)
     }
-    const result = obj(await call(conn.rpc, "session/set_config_option", { sessionId: session.id, configId: option.id, value }))
-    if (Array.isArray(result.configOptions)) setConfig(session, result.configOptions)
-    else option.currentValue = value
+    let inFlight = inFlightOptionCategories.get(session)
+    if (!inFlight) {
+      inFlight = new Set()
+      inFlightOptionCategories.set(session, inFlight)
+    }
+    inFlight.add(category)
+    let result: Json
+    try {
+      result = obj(await call(conn.rpc, "session/set_config_option", { sessionId: session.id, configId: target.id, value }))
+    } catch (error) {
+      const benign =
+        (category === "thought_level" && /does not support reasoning_effort/i.test(errorMessage(error))) ||
+        isAuthError((error as Error).cause)
+      if (!option && !benign) poisonConnection(conn, `degraded ${category} recovery failed: ${errorMessage(error)}`)
+      throw error
+    } finally {
+      inFlight.delete(category)
+    }
+    if (Array.isArray(result.configOptions)) setConfig(session, result.configOptions, category)
+    else if (option) option.currentValue = value
     if (value !== "") {
       session.overridden ??= new Set()
       session.overridden.add(category)
@@ -1033,7 +1274,13 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (!session) return
     const capture = captures.get(session.id)
     if (capture && session.loading) {
-      capture.push({ update, meta })
+      if (capture.frames.length < REPLAY_CAPTURE_MAX_FRAMES && capture.bytes < REPLAY_CAPTURE_MAX_BYTES) {
+        const size = JSON.stringify(update).length
+        if (capture.bytes + size <= REPLAY_CAPTURE_MAX_BYTES) {
+          capture.frames.push({ update, meta })
+          capture.bytes += size
+        }
+      }
       return
     }
     if (meta.isReplay === true || obj(update._meta).isReplay === true) return
@@ -1639,6 +1886,40 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
           session = nextOpened.session
           releasePreparing = nextOpened.releasePreparing
         }
+        if (!ctx.continuation && isDegradedModelSession(session)) {
+          releasePreparing()
+          const otherBusy = conn.opening > 0 || conn.reopening.size > 0 || conn.preparing.size > 0 ||
+            [...conn.sessions.values()].some((other) => other !== session && Boolean(other.turn || other.inflight))
+          if (otherBusy) {
+            if (!canCloseSession(conn) || !(await closeIdleSession(conn, session.id))) {
+              conn.sessions.delete(session.id)
+              void disposeSessionUpstream(session)
+            }
+            throw new Error(`${label} could not load its model list (network or upstream API unavailable). Check connectivity and try again.`)
+          }
+          conn.poisoned = true
+          await retireConnection(conn, "process_exited", "degraded model catalog; reconnecting once", { force: true })
+          const retryConn = await unlessAborted(connect(name, ctx.cwd), ctx.signal)
+          ctx.signal.throwIfAborted()
+          if (!retryConn) throw new Error(`${label} turn cancelled while waiting for process`)
+          const reopened = await openAndHold(retryConn)
+          conn = retryConn
+          session = reopened.session
+          releasePreparing = reopened.releasePreparing
+          if (isDegradedModelSession(session)) {
+            releasePreparing()
+            const retryOtherBusy = conn.opening > 0 || conn.reopening.size > 0 || conn.preparing.size > 0 ||
+              [...conn.sessions.values()].some((other) => other !== session && Boolean(other.turn || other.inflight))
+            if (!retryOtherBusy) {
+              conn.poisoned = true
+              await retireConnection(conn, "process_exited", "degraded model catalog after reconnect", { force: true })
+            } else if (!canCloseSession(conn) || !(await closeIdleSession(conn, session.id))) {
+              conn.sessions.delete(session.id)
+              void disposeSessionUpstream(session)
+            }
+            throw new Error(`${label} could not load its model list (network or upstream API unavailable). Check connectivity and try again.`)
+          }
+        }
         if (session.turn) throw new Error(`${label} session ${session.id} already has a turn running`)
         await applySettings(conn, session, ctx)
         ctx.signal.throwIfAborted()
@@ -1723,12 +2004,19 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
 
   function modelsFrom(config: Json[]): AgentModel[] {
     const modelOption = config.find((entry) => entry.category === "model")
+    const optionValues = modelOption ? selectValues(modelOption) : []
     const effortOption = config.find((entry) => entry.category === "thought_level")
     const shared = effortOption ? selectValues(effortOption).map((entry) => entry.value).filter(Boolean) : []
-    const listed = modelOption
-      ? selectValues(modelOption).map((entry) => ({ id: entry.value, label: entry.name || entry.value }))
-      : [...modelMeta].map(([id, meta]) => ({ id, label: meta.label }))
-    const current = defaultModelId || (typeof modelOption?.currentValue === "string" ? modelOption.currentValue : "")
+    const allowMetaFallback = !dialect.modelOptionsAuthoritative && !sawModelConfigOption
+    const listed = optionValues.length > 0
+      ? optionValues.map((entry) => ({ id: entry.value, label: entry.name || entry.value }))
+      : allowMetaFallback
+        ? [...modelMeta].map(([id, meta]) => ({ id, label: meta.label }))
+        : []
+    const optionCurrent = typeof modelOption?.currentValue === "string" ? modelOption.currentValue : ""
+    // Do not synthesize a 1-item BYOK list from an older defaultModelId when this config lacks a model option.
+    if (!listed.length && !optionCurrent) return []
+    const current = defaultModelId || optionCurrent
     const byok = current && !listed.some((entry) => entry.id === current) ? [{ id: current, label: current, isDefault: true }] : []
     const inPlace = Boolean(dialect.keepDefaultModelInPlace)
     const leads =
@@ -1753,7 +2041,12 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
         ...(meta?.multiplier !== undefined ? { multiplier: meta.multiplier } : {}),
         ...(meta?.priceTier ? { priceTier: meta.priceTier } : {}),
       }
-      return dialect.enrichModel ? dialect.enrichModel(model, unique, modelMeta) : model
+      const enriched = dialect.enrichModel ? dialect.enrichModel(model, unique, modelMeta) : model
+      if (enriched.efforts.length === 0 && enriched.defaultEffort !== undefined) {
+        const { defaultEffort: _drop, ...rest } = enriched
+        return rest
+      }
+      return enriched
     })
   }
 
@@ -1839,7 +2132,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     try {
       ctx.signal.addEventListener("abort", cancel, { once: true })
       const reportedImages = acpAcceptsImages(conn.init)
-      const acceptsImages = dialect.modelAcceptsImages ? dialect.modelAcceptsImages(ctx.model ?? "", reportedImages) : reportedImages
+      const acceptsImages = dialect.modelAcceptsImages ? dialect.modelAcceptsImages(currentModel(session) ?? ctx.model ?? "", reportedImages) : reportedImages
       const text = ctx.forkFrom && !ctx.nativeId && !session.forked ? withCarryOver(userText, ctx.carryOver) : userText
       const blocks = ctx.continuation ? [] : await acpPrompt(text, ctx.images ?? [], acceptsImages)
       if (!ctx.continuation) {
@@ -1847,6 +2140,8 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
         instance?.onPromptStart?.(session)
         foldWake(session, conn.sessions)
       }
+      // Emit once at turn start so health.transport reflects a live channel without clobbering later "writing" stage.
+      ctx.emit({ type: "lifecycle", phase: "working", transport: "open", pendingFinalization: false })
       prompt = ctx.continuation
         ? replayWake(session, turn, conn)
         : Promise.resolve().then(() => {
@@ -1903,7 +2198,17 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (usage) ctx.emit({ type: "usage", usage })
     if (ctx.signal.aborted && !turn.wrote) ctx.emit({ type: "text", id: crypto.randomUUID(), text: "Cancelled.", notice: true })
     const stopReason = str(result?.stopReason)
-    instance?.validateTurnResult?.(stopReason, turn, label)
+    try {
+      instance?.validateTurnResult?.(stopReason, turn, label)
+    } catch (error) {
+      const message = errorMessage(error)
+      noteLimit(message)
+      if (classifyAgentFailure(spec.id, message)?.code === "auth_required") {
+        signedOutAt = Date.now()
+        authFailure = { reason: message.trim(), at: signedOutAt }
+      }
+      throw error
+    }
     if (STOP_FAILURES[stopReason] && !ctx.signal.aborted) {
       const reason = str(obj(result?.error).message)
       const message = `${label} ${STOP_FAILURES[stopReason]}${reason ? `: ${reason}` : ""} (stopReason ${stopReason})`
@@ -1976,9 +2281,10 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       if (!executable || !found) return unavailable(phoneCopy.commandMissing(executable ?? ""))
       const missing = await missingRequiredAsync()
       if (missing) return unavailable(phoneCopy.commandMissing(missing))
+      await refreshCredentialMtimeAsync(true)
       if (authFailure && credentialsChangedAt() > authFailure.at) authFailure = undefined
       if (authFailure && Date.now() - authFailure.at < authRetryMs) return { available: false, reason: authFailure.reason }
-      const lock = options.permissionLock?.()
+      const lock = await options.permissionLock?.()
       const ok = lock ? { available: true, permissionLock: lock } : { available: true }
       if (!options.expectAgent || options.workspaceProcess) return ok
       try {
@@ -1996,6 +2302,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       return shown.length ? withModeNotes(acpModeInfo(shown, askModeIds), options.modeNotes) : undefined
     },
     async listModels() {
+      if (resolvedExecutablePath || catalogStamp) resetCatalogIfStale()
       if (!lastConfig.length && !modelMeta.size && !options.workspaceProcess && !options.sessionModelCatalog) {
         const conn = await connect()
         if (!maybeCloseDraining(conn) && !busy(conn)) scheduleProcessIdle(conn)
@@ -2007,10 +2314,28 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
         const conn = await connect(poolName(ctx.permissionMode, ctx.cwd, ctx.sessionId), ctx.cwd)
         const session = await openSession(conn, ctx)
         authFailure = undefined
-        settleIdleSession(conn, session)
-        return { nativeId: session.id, models: modelsFrom(session.config) }
+        const models = modelsFrom(session.config)
+        if (isDegradedModelSession(session) && !busy(conn)) {
+          conn.poisoned = true
+          await retireConnection(conn, "process_exited", "degraded model catalog in prepareModels", { force: true })
+        } else {
+          settleIdleSession(conn, session)
+        }
+        return { nativeId: session.id, models: models.length ? models : modelsFrom(lastConfig) }
       },
     } : {}),
+    ...(dialect.sanitizeSavedCatalog ? { sanitizeSavedCatalog: dialect.sanitizeSavedCatalog } : {}),
+    ...(dialect.normalizeModelSelection ? {
+      normalizeModelSelection(model: string, effort: string | undefined, catalog?: readonly AgentModel[]) {
+        const active = catalog && catalog.length > 0 ? catalog : modelsFrom(lastConfig)
+        return dialect.normalizeModelSelection!(model, effort, active)
+      },
+    } : {}),
+    forgetDetect() {
+      authFailure = undefined
+      clearCatalogState()
+      catalogStamp = ""
+    },
     ...(instance?.limits ? { limits: instance.limits } : {}),
     credentialsChangedAt,
     async setMode(sessionId, mode) {
@@ -2206,8 +2531,8 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
         throw Object.assign(new Error(`${label} session ${nativeId} is open in Rudder`), { code: "in_use" })
       }
       const name = `history:${crypto.randomUUID()}` as const
-      const frames: ReplayFrame[] = []
-      captures.set(nativeId, frames)
+      const capture: ReplayCapture = { frames: [], bytes: 0 }
+      captures.set(nativeId, capture)
       let conn: Connection | undefined
       try {
         conn = await connect(name, cwd)
@@ -2236,9 +2561,9 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
         const permissionMode = nativeMode ? acpRudderMode(nativeMode, askModeIds) : undefined
         const contextWindow = obj(loaded._meta).context_window_selection
         return {
-          entries: acpReplayEntries(spec.id, nativeId, frames, dialect),
+          entries: acpReplayEntries(spec.id, nativeId, capture.frames, dialect),
           settings: {
-            model: selected("model") ?? (str(obj(loaded.models).currentModelId) || undefined),
+            model: selected("model") ?? (dialect.modelOptionsAuthoritative ? undefined : (str(obj(loaded.models).currentModelId) || undefined)),
             effort: selected("thought_level"),
             contextWindow: typeof contextWindow === "number" && contextWindow > 0 ? contextWindow : undefined,
             permissionMode: permissionMode === "native" ? undefined : permissionMode,

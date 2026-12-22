@@ -15,11 +15,88 @@ export function parseWhoamiSid(stdout: string): string | null {
   return match ? match[1]! : null
 }
 
+let cachedProcessUserSid: string | undefined
+
 export function currentUserSid(run: SyncRunner = runSync): string {
+  if (run === runSync && cachedProcessUserSid) return cachedProcessUserSid
   const argv = ["whoami.exe", "/user", "/fo", "csv", "/nh"]
   const result = run(argv)
   const sid = result.exitCode === 0 ? parseWhoamiSid(result.stdout) : null
   if (!sid) throw new AclError(`could not read this user's SID: ${describeFailure(argv, result)}`)
+  if (run === runSync) cachedProcessUserSid = sid
+  return sid
+}
+
+const DEFAULT_ASYNC_TIMEOUT_MS = 15_000
+const MAX_ASYNC_OUTPUT_BYTES = 1024 * 1024
+
+async function readStreamCapped(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (total < maxBytes) {
+        const take = Math.min(value.byteLength, maxBytes - total)
+        chunks.push(take === value.byteLength ? value : value.subarray(0, take))
+        total += take
+      }
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => {})
+        break
+      }
+    }
+  } catch {
+    // Subprocess killed on timeout or pipe closed.
+  } finally {
+    reader.releaseLock()
+  }
+  if (chunks.length === 0) return ""
+  if (chunks.length === 1) return Buffer.from(chunks[0]!.buffer, chunks[0]!.byteOffset, chunks[0]!.byteLength).toString("utf8")
+  return Buffer.concat(chunks).toString("utf8")
+}
+
+export async function runAsyncDefault(
+  argv: string[],
+  options?: { env?: Record<string, string | undefined>; timeoutMs?: number },
+): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_ASYNC_TIMEOUT_MS
+  const proc = Bun.spawn(argv, {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    windowsHide: true,
+    ...(options?.env ? { env: options.env } : {}),
+  })
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    try {
+      proc.kill("SIGKILL")
+    } catch {}
+  }, timeoutMs)
+  timer.unref?.()
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      readStreamCapped(proc.stdout, MAX_ASYNC_OUTPUT_BYTES),
+      readStreamCapped(proc.stderr, MAX_ASYNC_OUTPUT_BYTES),
+      proc.exited,
+    ])
+    return { exitCode: timedOut ? null : exitCode, stdout, stderr, timedOut }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function currentUserSidAsync(run: typeof runAsyncDefault = runAsyncDefault): Promise<string> {
+  if (run === runAsyncDefault && cachedProcessUserSid) return cachedProcessUserSid
+  const argv = ["whoami.exe", "/user", "/fo", "csv", "/nh"]
+  const result = await run(argv)
+  const sid = result.exitCode === 0 ? parseWhoamiSid(result.stdout) : null
+  if (!sid) throw new AclError(`could not read this user's SID: ${describeFailure(argv, result)}`)
+  if (run === runAsyncDefault) cachedProcessUserSid = sid
   return sid
 }
 
@@ -87,6 +164,24 @@ export function readAcl(path: string, run: SyncRunner = runSync, env: Record<str
 /** Throws unless only this user (plus SYSTEM / Administrators) can read or change `path`. */
 export function checkOwnerOnly(path: string, userSid: string, run: SyncRunner = runSync): void {
   const problem = aclProblem(readAcl(path, run), userSid)
+  if (problem) throw new AclError(`refusing ${path}: ${problem}`)
+}
+
+export async function readAclAsync(path: string, run: typeof runAsyncDefault = runAsyncDefault, env: Record<string, string | undefined> = process.env): Promise<Acl> {
+  const argv = readAclArgv()
+  const result = await run(argv, { env: { ...env, RUDDER_ACL_PATH: path } })
+  if (result.exitCode !== 0) throw new AclError(`could not read the permissions of ${path}: ${describeFailure(argv, result)}`)
+  return parseAcl(result.stdout)
+}
+
+/** Async counterpart to `restrictToUser` using `Bun.spawn` so runtime account key writes never block the event loop. */
+export async function restrictToUserAsync(path: string, options: { directory: boolean; userSid?: string; run?: typeof runAsyncDefault }): Promise<void> {
+  const run = options.run ?? runAsyncDefault
+  const userSid = options.userSid ?? (await currentUserSidAsync(run))
+  const argv = restrictArgv(path, userSid, options.directory)
+  const result = await run(argv)
+  if (result.exitCode !== 0) throw new AclError(`could not make ${path} private to you: ${describeFailure(argv, result)}`)
+  const problem = aclProblem(await readAclAsync(path, run), userSid)
   if (problem) throw new AclError(`refusing ${path}: ${problem}`)
 }
 

@@ -510,7 +510,7 @@ describe("live turn outline", () => {
     expect(messageOutline(toolRow(5, "pending", "t-wait"), 1, { liveOutline: true, newestSeq: 6 }).trimmed).toBeUndefined()
   })
 
-  test("the live turn outlines only what a folded card draws the same", () => {
+  test("the live turn outlines settled tools and keeps active or trailing-failure newest rows full", () => {
     const ask = { liveOutline: true, newestSeq: 9 }
     const tool = (status: string, extra: Record<string, unknown> = {}) =>
       row({
@@ -519,20 +519,47 @@ describe("live turn outline", () => {
         text: "bash: run",
         payload: JSON.stringify({ id: `t-${status}`, tool: "bash", title: "run", detail: "ls", status, output: "o".repeat(8192), ...extra }),
       })
-    // A completed Bash (and a legacy `done` row) is outlined.
-    expect(messageOutline(tool("completed"), 1, ask).trimmed).toBe(true)
-    expect(messageOutline(tool("done"), 1, ask).trimmed).toBe(true)
-    // Failed, cancelled and declined tools open by default: they stay whole.
-    for (const status of ["failed", "cancelled", "declined", "running", "pending"]) {
+    // All settled earlier tools in the live turn outline so folded process runs stay compact.
+    for (const status of ["completed", "done", "failed", "cancelled", "declined"]) {
+      expect(messageOutline(tool(status), 1, ask).trimmed, status).toBe(true)
+    }
+    const failed = messageOutline(tool("failed", { output: "boom\nmore" }), 1, ask)
+    expect(failed.tool?.error).toBe("boom")
+    expect(failed.tool).not.toHaveProperty("output")
+    // In-flight and pending tools stay whole.
+    for (const status of ["running", "pending"]) {
       expect(messageOutline(tool(status), 1, ask).trimmed, status).toBeUndefined()
     }
-    // An edit keeps its patch, so the folded "+a −b" subtitle stays.
-    const edit = tool("completed", { kind: "edit", diffs: [{ path: "a.ts", oldText: "a", newText: "b" }] })
-    expect(messageOutline(edit, 1, ask).trimmed).toBeUndefined()
-    // A detail the outline would clip stays whole.
-    expect(messageOutline(tool("completed", { detail: "x".repeat(201) }), 1, ask).trimmed).toBeUndefined()
-    // The newest row stays whole; older turns are unchanged.
+    // Earlier edit diffs and long details outline too; `diffs` keeps `{ path }` and `text` clips to 80 code points.
+    const edit = row({
+      seq: 5,
+      kind: "tool",
+      text: "edit: " + "a/".repeat(60) + "file.ts",
+      payload: JSON.stringify({
+        id: "t-edit",
+        tool: "edit",
+        title: "edit",
+        detail: "a.ts",
+        status: "completed",
+        kind: "edit",
+        diffs: [{ path: "a.ts", oldText: "a", newText: "b" }],
+      }),
+    })
+    const outlinedEdit = messageOutline(edit, 1, ask)
+    expect(outlinedEdit.trimmed).toBe(true)
+    expect(outlinedEdit.tool?.diffs).toEqual([{ path: "a.ts" }])
+    expect(Array.from(outlinedEdit.text)).toHaveLength(80)
+    const longDetail = messageOutline(tool("completed", { detail: "x".repeat(201) }), 1, ask)
+    expect(longDetail.trimmed).toBe(true)
+    expect(Array.from(longDetail.tool?.detail ?? "")).toHaveLength(200)
+    // Newest row stays full while active; once idle, completed/done outlines while trailing failure stays full.
     expect(messageOutline(tool("completed"), 1, { liveOutline: true, newestSeq: 5 }).trimmed).toBeUndefined()
+    expect(messageOutline(tool("completed"), 1, { liveOutline: true, newestSeq: 5, sessionIdle: true }).trimmed).toBe(true)
+    expect(messageOutline(tool("done"), 1, { liveOutline: true, newestSeq: 5, sessionIdle: true }).trimmed).toBe(true)
+    for (const status of ["failed", "cancelled", "declined"]) {
+      expect(messageOutline(tool(status), 1, { liveOutline: true, newestSeq: 5, sessionIdle: true }).trimmed, status).toBeUndefined()
+    }
+    // Older turns still outline every settled status.
     expect(messageOutline(tool("failed"), 9, ask).trimmed).toBe(true)
     expect(messageOutline(edit, 9, ask).trimmed).toBe(true)
   })
@@ -765,5 +792,65 @@ describe("card-aware paging (v229)", () => {
     expect(res.messages.length).toBeGreaterThan(0)
     expect(res.messages.length).toBeLessThan(60)
     expect(bytes(res.messages)).toBeLessThanOrEqual(CARD_PAGE_MAX_BYTES)
+  })
+
+  test("skips empty assistant text rows without counting phantom cards or splitting process runs", () => {
+    const emptyGap = (seq: number): MessageRow => ({
+      id: `empty-${seq}`,
+      session_id: "s",
+      seq,
+      kind: "text",
+      role: "assistant",
+      text: "",
+      payload: JSON.stringify({ turnId: "t1", nativeTaskId: `call_${seq}` }),
+      turn_id: "t1",
+      created_at: seq,
+    })
+    const cardlessOnly = [emptyGap(1), { ...emptyGap(2), text: "   \n" }]
+    expect(countVisibleCards(cardlessOnly)).toBe(0)
+
+    const structuredEmpty: MessageRow = {
+      id: "struct-empty",
+      session_id: "s",
+      seq: 1,
+      kind: "text",
+      role: "assistant",
+      text: "",
+      payload: JSON.stringify({
+        replyCard: {
+          version: 1,
+          id: "rc-1",
+          origin: "protocol",
+          kind: "confirm",
+          status: "pending",
+          items: [{ id: "it-1", options: [{ id: "opt-1", label: "Yes" }] }],
+        },
+      }),
+      turn_id: "t1",
+      created_at: 1,
+    }
+    expect(countVisibleCards([messagePublic(structuredEmpty)])).toBe(1)
+
+    const rows: MessageRow[] = [
+      { id: "u1", session_id: "s", seq: 1, kind: "text", role: "user", text: "q1", payload: null, turn_id: "t0", created_at: 1 },
+      { id: "a1", session_id: "s", seq: 2, kind: "text", role: "assistant", text: "r1", payload: null, turn_id: "t0", created_at: 2 },
+      { id: "u2", session_id: "s", seq: 3, kind: "text", role: "user", text: "q2", payload: null, turn_id: "t1", created_at: 3 },
+      { id: "p1", session_id: "s", seq: 4, kind: "tool", role: "assistant", text: "read", payload: toolPayload("tp1"), turn_id: "t1", created_at: 4 },
+      emptyGap(5),
+      { id: "p2", session_id: "s", seq: 6, kind: "tool", role: "assistant", text: "read", payload: toolPayload("tp2"), turn_id: "t1", created_at: 6 },
+      emptyGap(7),
+      { id: "p3", session_id: "s", seq: 8, kind: "tool", role: "assistant", text: "read", payload: toolPayload("tp3"), turn_id: "t1", created_at: 8 },
+      { id: "a2", session_id: "s", seq: 9, kind: "text", role: "assistant", text: "final", payload: null, turn_id: "t1", created_at: 9 },
+    ]
+    // u1, a1, u2, (p1+p2+p3 merged through empty gaps), a2 = 5 visible cards
+    expect(countVisibleCards(rows.map(messagePublic))).toBe(5)
+
+    const read = (before: number | undefined, limit: number) => {
+      const pool = before === undefined ? rows : rows.filter((r) => r.seq < before)
+      return pool.slice(Math.max(0, pool.length - limit))
+    }
+    const res = readOutlineMessagesCardAware(read, 3, { minCards: 4 })
+    expect(res.cardsLoaded).toBe(4)
+    expect(res.messages[0]?.seq).toBe(2)
   })
 })

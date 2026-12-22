@@ -1,5 +1,5 @@
 {
-  "$comment": "Shared vectors for the interest protocol. `client`: what a client sends in interest.set for a UI state. focus = (focused && chatOnScreen != null && chatOnScreen == openSession) ? openSession : null; visible = dedupe(visible) minus focus, first 5 (WATCH_LIMIT). `hub`: rudderd routing; a socket negotiates interest and tailPush, optional `profile` (default full); `interest` steps call interest.set, `publish` steps send a frame (message.* go to the focused socket, session.tail to watchers); delivered lists the frames the socket received as name@session.",
+  "$comment": "Shared vectors for the interest protocol. `client`: what a client sends in interest.set for a UI state. focus = (focused && chatOnScreen != null && chatOnScreen == openSession) ? openSession : null; visible = dedupe(visible) minus focus, first 10 (WATCH_LIMIT). `hub`: rudderd routing; a socket negotiates interest and tailPush, optional `profile` (default full); `interest` steps call interest.set, `publish` steps send a frame (message.* go to the focused socket, session.tail to watchers); delivered lists the frames the socket received as name@session.",
   "client": [
     {
       "name": "focused with the chat on screen",
@@ -22,9 +22,9 @@
       "expect": { "focus": "s1", "visible": ["a", "b"] }
     },
     {
-      "name": "more than five visible ids, with duplicates",
-      "state": { "focused": false, "chatOnScreen": null, "openSession": null, "visible": ["a", "b", "a", "c", "d", "e", "f", "g"] },
-      "expect": { "focus": null, "visible": ["a", "b", "c", "d", "e"] }
+      "name": "more than ten visible ids, with duplicates",
+      "state": { "focused": false, "chatOnScreen": null, "openSession": null, "visible": ["a", "b", "a", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"] },
+      "expect": { "focus": null, "visible": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] }
     },
     {
       "name": "no open session",
@@ -54,15 +54,15 @@
       "expect": { "delivered": ["message.append@s1"] }
     },
     {
-      "name": "visible ids feed tail push, capped at five and never the focus",
+      "name": "visible ids feed tail push, capped at ten and never the focus",
       "steps": [
-        { "interest": { "seq": 1, "focus": "s1", "visible": ["s1", "a", "b", "c", "d", "e", "f"] } },
+        { "interest": { "seq": 1, "focus": "s1", "visible": ["s1", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] } },
         { "publish": { "name": "session.tail", "session": "s1" } },
         { "publish": { "name": "session.tail", "session": "a" } },
-        { "publish": { "name": "session.tail", "session": "e" } },
-        { "publish": { "name": "session.tail", "session": "f" } }
+        { "publish": { "name": "session.tail", "session": "j" } },
+        { "publish": { "name": "session.tail", "session": "k" } }
       ],
-      "expect": { "delivered": ["session.tail@a", "session.tail@e"] }
+      "expect": { "delivered": ["session.tail@a", "session.tail@j"] }
     },
     {
       "name": "a glance profile never takes a focus",

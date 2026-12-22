@@ -255,9 +255,15 @@ function modelId(selection: unknown): string | undefined {
 
 function modelSelection(value: string | undefined, effort: string | undefined): Json | undefined {
   if (!value) return
-  const [providerId, modelId] = arr(JSON.parse(value))
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    throw Object.assign(new Error(`Invalid ZCode model selection: "${value}"`), { code: "invalid" })
+  }
+  const [providerId, modelId] = arr(parsed)
   if (typeof providerId !== "string" || typeof modelId !== "string" || !providerId || !modelId) {
-    throw new Error("Invalid ZCode model selection")
+    throw Object.assign(new Error(`Invalid ZCode model selection: "${value}"`), { code: "invalid" })
   }
   return { providerId, modelId, ...(effort ? { options: { reasoningLevel: effort } } : {}) }
 }
@@ -461,25 +467,32 @@ class ZCodeSession {
       })
     }
     for (const [id, controller] of turn.permissions) {
-      if (!found.has(id)) controller.abort()
+      if (!found.has(id)) {
+        turn.permissions.delete(id)
+        controller.abort()
+      }
     }
   }
 
   private async approve(turn: Turn, interactionId: string, payload: Json, controller: AbortController) {
-    const options: PermissionOption[] = arr(payload.options).map(obj).flatMap((option) => {
-      const id = str(option.optionId)
-      const kind = OPTION_KIND[str(option.kind)]
-      return id && kind ? [{ id, kind, label: str(option.label) || id }] : []
-    })
-    const tool = str(payload.toolName)
-    const selection = await turn.ctx.askPermission({
-      tool, title: str(payload.summary) || tool, detail: summarize(payload.detail),
-      kind: toolKind(tool), options, toolId: str(payload.toolCallId) || undefined,
-    }, controller.signal)
-    if (controller.signal.aborted || turn.ctx.signal.aborted || this.turn !== turn) return
-    const answer = options.find((option) => option.id === selection)
-    const optionId = answer?.id ?? options.find((option) => option.kind === "reject_once")?.id ?? "deny"
-    await this.connection.command("resolveInteraction", this.nativeId, { interactionId, answer: { optionId } })
+    try {
+      const options: PermissionOption[] = arr(payload.options).map(obj).flatMap((option) => {
+        const id = str(option.optionId)
+        const kind = OPTION_KIND[str(option.kind)]
+        return id && kind ? [{ id, kind, label: str(option.label) || id }] : []
+      })
+      const tool = str(payload.toolName)
+      const selection = await turn.ctx.askPermission({
+        tool, title: str(payload.summary) || tool, detail: summarize(payload.detail),
+        kind: toolKind(tool), options, toolId: str(payload.toolCallId) || undefined,
+      }, controller.signal)
+      if (controller.signal.aborted || turn.ctx.signal.aborted || this.turn !== turn) return
+      const answer = options.find((option) => option.id === selection)
+      const optionId = answer?.id ?? options.find((option) => option.kind === "reject_once")?.id ?? "deny"
+      await this.connection.command("resolveInteraction", this.nativeId, { interactionId, answer: { optionId } })
+    } finally {
+      if (turn.permissions.get(interactionId) === controller) turn.permissions.delete(interactionId)
+    }
   }
 
   // Reverse `interaction/requestUserInput`: AskUserQuestion becomes a question card, ExitPlanMode a plan approval.
@@ -721,38 +734,51 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
       },
     )
 
-  const catalog = async (): Promise<AgentModel[]> => {
-    const tmp = await mkdtemp(join(tmpdir(), "rudder-zcode-probe-"))
-    let connection: ZCodeConnection | undefined
-    try {
-      const cwd = await realpath(tmp)
-      connection = new ZCodeConnection(command, cwd, { requestTimeoutMs })
-      await connection.handshake()
-      // A deferred draft exposes the CLI's filtered provider catalog without calling a model.
-      const draft = await connection.request("session/create", {
-        workspace: { workspacePath: cwd, workspaceKey: cwd }, mode: "build", persistence: "deferred",
-      })
-      if (obj(draft.protocol).name !== "ZCode Protocol" || obj(draft.protocol).version !== 1) {
-        throw new Error("Unsupported ZCode model catalog protocol")
+  let catalogGeneration = 0
+  let catalogFlight: { generation: number; promise: Promise<AgentModel[]> } | undefined
+
+  const catalog = (): Promise<AgentModel[]> => {
+    if (catalogFlight && catalogFlight.generation === catalogGeneration) return catalogFlight.promise
+    const generation = catalogGeneration
+    const promise = (async () => {
+      const tmp = await mkdtemp(join(tmpdir(), "rudder-zcode-probe-"))
+      let connection: ZCodeConnection | undefined
+      try {
+        const cwd = await realpath(tmp)
+        connection = new ZCodeConnection(command, cwd, { requestTimeoutMs })
+        await connection.handshake()
+        // A deferred draft exposes the CLI's filtered provider catalog without calling a model.
+        const draft = await connection.request("session/create", {
+          workspace: { workspacePath: cwd, workspaceKey: cwd }, mode: "build", persistence: "deferred",
+        })
+        if (obj(draft.protocol).name !== "ZCode Protocol" || obj(draft.protocol).version !== 1) {
+          throw new Error("Unsupported ZCode model catalog protocol")
+        }
+        const models = obj(obj(draft.settings).model)
+        const current = modelId(models.current)
+        return arr(models.available).map(obj).flatMap((model) => {
+          const id = modelId(model.ref)
+          if (!id) return []
+          const reasoning = obj(model.reasoning)
+          const window = num(model.contextWindow)
+          return [{
+            id, label: str(model.label) || str(obj(model.ref).modelId), vendor: str(model.providerLabel) || undefined,
+            efforts: arr(reasoning.levels).map(obj).map((entry) => str(entry.value)).filter(Boolean),
+            defaultEffort: str(reasoning.defaultLevel) || undefined, isDefault: id === current,
+            contextWindows: window ? [window] : undefined,
+          }]
+        })
+      } finally {
+        await connection?.close()
+        await rm(tmp, { recursive: true, force: true })
       }
-      const models = obj(obj(draft.settings).model)
-      const current = modelId(models.current)
-      return arr(models.available).map(obj).flatMap((model) => {
-        const id = modelId(model.ref)
-        if (!id) return []
-        const reasoning = obj(model.reasoning)
-        const window = num(model.contextWindow)
-        return [{
-          id, label: str(model.label) || str(obj(model.ref).modelId), vendor: str(model.providerLabel) || undefined,
-          efforts: arr(reasoning.levels).map(obj).map((entry) => str(entry.value)).filter(Boolean),
-          defaultEffort: str(reasoning.defaultLevel) || undefined, isDefault: id === current,
-          contextWindows: window ? [window] : undefined,
-        }]
-      })
-    } finally {
-      await connection?.close()
-      await rm(tmp, { recursive: true, force: true })
-    }
+    })()
+    const entry = { generation, promise }
+    catalogFlight = entry
+    void promise.finally(() => {
+      if (catalogFlight === entry) catalogFlight = undefined
+    }).catch(() => undefined)
+    return promise
   }
 
   return {
@@ -769,6 +795,10 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
       }
     },
     listModels: catalog,
+    forgetDetect() {
+      catalogGeneration += 1
+      catalogFlight = undefined
+    },
     // isDefault / defaultEffort come from zcode's own `current` model and its reasoning.defaultLevel.
     catalogDefaultSource: "agent",
     externalReadInWorkspace: true,

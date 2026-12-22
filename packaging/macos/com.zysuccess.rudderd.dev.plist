@@ -18,6 +18,8 @@
 		<string>com.zysuccess.rudderd.dev</string>
 		<key>RUDDER_DEV</key>
 		<string>1</string>
+		<key>RUDDER_BUNDLED_APP</key>
+		<string>1</string>
 	</dict>
 </dict>
 </plist>

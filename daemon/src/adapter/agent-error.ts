@@ -46,18 +46,46 @@ export function stderrTail(stderr: string): string | undefined {
   return lines.length > 0 ? lines.slice(-STDERR_LINES).join("\n") : undefined
 }
 
-const USAGE_LIMIT = /usage limit|usageLimitExceeded|limit reached|rate limit(?:ed| exceeded)|quota (?:exceeded|reached)|insufficient_quota/i
-const AUTH = /\b401\b|unauthori[sz]ed|not (?:logged|signed) in|please run \/login|invalid api key|authentication (?:failed|required)|requiresOpenaiAuth|未登录/i
+const USAGE_LIMIT = /usage limit|usageLimitExceeded|limit reached|rate limit(?:ed|(?: has been)? exceeded)|quota (?:has been )?(?:exceeded|reached)|insufficient_quota/i
+const AUTH = /\b401\b|unauthori[sz]ed|unauthenticated|not (?:logged|signed) in|please run \/login|invalid api key|authentication (?:failed|required)|requiresOpenaiAuth|未登录/i
 const EXITED = /exited(?:\s+early)?\s+(?:with code|\(code)\s*(-?\d+)\)?(?:[^:]*:\s*([\s\S]*))?/i
+const RESET_IN_RE = /\bresets\s+in\s+(\d+\s*[dhms](?:\s*\d+\s*[dhms]){0,3})(?!\s*\d+\s*[a-z])(?=$|[^a-z0-9])/i
+const DURATION_PART_RE = /(\d+)\s*([dhms])/gi
+const MAX_RESET_IN_MS = 365 * 86_400_000
+const DURATION_UNIT_MS: Readonly<Record<string, number>> = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+}
+
+/** Parses relative reset countdowns like "Resets in 20h31m42s." into milliseconds. */
+export function parseResetInDurationMs(message: string): number | undefined {
+  const match = RESET_IN_RE.exec(message)
+  if (!match?.[1]) return undefined
+  const seenUnits = new Set<string>()
+  let totalMs = 0
+  for (const part of match[1].matchAll(DURATION_PART_RE)) {
+    const value = Number(part[1])
+    const unit = part[2]!.toLowerCase()
+    const unitMs = DURATION_UNIT_MS[unit]
+    if (seenUnits.has(unit) || !Number.isFinite(value) || value < 0 || !unitMs) return undefined
+    seenUnits.add(unit)
+    totalMs += value * unitMs
+  }
+  return Number.isFinite(totalMs) && totalMs > 0 && totalMs <= MAX_RESET_IN_MS ? totalMs : undefined
+}
 
 /** Reads a failure's text. Undefined: an ordinary error with no card of its own. */
-export function classifyAgentFailure(agent: string, message: string): AgentErrorInfo | undefined {
+export function classifyAgentFailure(agent: string, message: string, now = Date.now()): AgentErrorInfo | undefined {
   if (USAGE_LIMIT.test(message)) {
     // Claude CLI: "Claude AI usage limit reached|1761944400" (unix seconds).
     const stamp = Number(message.match(/limit reached\|(\d{9,13})/i)?.[1])
-    return Number.isFinite(stamp) && stamp > 0
-      ? { code: "usage_limit", resetsAt: stamp > 1e12 ? stamp : stamp * 1000 }
-      : { code: "usage_limit" }
+    if (Number.isFinite(stamp) && stamp > 0) {
+      return { code: "usage_limit", resetsAt: stamp > 1e12 ? stamp : stamp * 1000 }
+    }
+    const resetInMs = parseResetInDurationMs(message)
+    return resetInMs !== undefined ? { code: "usage_limit", resetsAt: now + resetInMs } : { code: "usage_limit" }
   }
   if (AUTH.test(message)) {
     const command = loginCommand(agent, message)

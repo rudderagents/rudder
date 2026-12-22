@@ -69,6 +69,7 @@ export function removeRule(this: SessionServiceHost, id: string) {
 
 export function revokeFileTransfers(this: SessionServiceHost, deviceKey: string) {
   this.relayUploads.revoke(deviceKey)
+  this.preview.dropOwner(deviceKey)
 }
 
 export function requirePairedCaller(this: SessionServiceHost, deviceKey: string | undefined, message: string): DeviceRow {

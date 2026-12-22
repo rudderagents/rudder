@@ -21,6 +21,16 @@ export type DaemonAgentSessionSummary = {
   hooks?: { state: DiagnosticState; enabled: number; errors: number; pendingTrust?: number }
 }
 
+export type TurnActivitySummary = {
+  agent: string
+  turns: number
+  stalledTurns: number
+  recoveredTurns: number
+  recoveryRate: number
+  writingP95Ms: number
+  thinkingP95Ms: number
+}
+
 export type DaemonDiagnosticsSnapshot = {
   schemaVersion: 1
   rudderdVersion: string
@@ -34,6 +44,7 @@ export type DaemonDiagnosticsSnapshot = {
   agents: Array<{ id: string; available: boolean; version?: string; reason?: string }>
   processHealth: ProcessHealthSnapshot
   agentSession?: DaemonAgentSessionSummary
+  turnActivity?: TurnActivitySummary[]
   events: DaemonDiagnosticEvent[]
 }
 

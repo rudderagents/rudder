@@ -110,6 +110,7 @@ import {
   searchSession as _searchSession,
   readAttachment as _readAttachment,
   readTurnPreview as _readTurnPreview,
+  resetTurnPreviewCacheForTests as _resetTurnPreviewCache,
 } from "./session/history-rpc"
 import {
   startScheduler as _startScheduler,
@@ -449,6 +450,7 @@ export class SessionService {
       relayUploads: new RelayUploadBoard(),
       turnTools: new Map<string, TurnToolTrack>(),
       runningTurns: new Map<string, RunningTurn>(),
+      lastLiveTailAt: new Map<string, number>(),
       toolClaims: [],
       steps: new Map<string, { id: string; step: SessionStep }>(),
       replyDispositions: new Map<string, Extract<AgentEvent, { type: "replyDisposition" }>>(),
@@ -1016,6 +1018,8 @@ export class SessionService {
   async shutdown(graceMs = 2000) {
     this.ctx.shuttingDown = true
     this.ctx.relayUploads.close()
+    this.ctx.preview.dispose()
+    _resetTurnPreviewCache()
     if (this.ctx.drainLease) clearTimeout(this.ctx.drainLease.timer)
     const handoffStopped = this.handoff?.stop()
     const directoryStopped = this.directorySync?.close()
@@ -1071,11 +1075,12 @@ export class SessionService {
   refreshAgents(): Promise<void> { return this.ctx.refreshAgents() }
   private retitleFromAgent(sessionId: string, title: string) { _retitleFromAgent.call(this.ctx, sessionId, title) }
   revokeFileTransfers(deviceKey: string): void { this.ctx.revokeFileTransfers(deviceKey) }
+  revokePreviewOwner(deviceKey: string): void { this.ctx.preview.dropOwner(deviceKey) }
   startScheduler(): void { this.ctx.startScheduler() }
   stopScheduler(): void { this.ctx.stopScheduler() }
   private storeImage(sessionId: string, event: Extract<AgentEvent, { type: "image" }>, identity?: TurnExecutionIdentity) { return _storeImage.call(this.ctx, sessionId, event, identity) }
   private streamText(...args: Parameters<OmitThisParameter<typeof _streamText>>): void { _streamText.apply(this.ctx, args) }
-  tailFrame(sessionId: string): Frame | null { return this.ctx.tailFrame(sessionId) }
+  tailFrame(sessionId: string, options?: { compact?: boolean }): Frame | null { return this.ctx.tailFrame(sessionId, options) }
   tickScheduled(): Promise<void> { return _tickScheduled.call(this.ctx) }
   turnSettled(sessionId: string, turnId?: string): Promise<void> { return _turnSettled.call(this.ctx, sessionId, turnId) }
   uploadAttachment(sessionId: string, name: string, data: Uint8Array, access?: FileAccess) { return _uploadAttachment.call(this.ctx, sessionId, name, data, access) }

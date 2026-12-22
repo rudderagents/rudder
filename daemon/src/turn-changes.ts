@@ -15,7 +15,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ToolDiff } from "./adapter/types"
 import { sniffImage } from "./image-bytes"
-import { sharedGitQueue } from "./worker-pool"
+import { mapConcurrent, sharedGitQueue } from "./worker-pool"
 import { asGitOperation, hardenedGit, repoView, resolveSafeAsync, spelledUnder, WORKSPACE_ROOT } from "./workspace"
 
 export type TurnFileStatus = "M" | "A" | "D"
@@ -946,8 +946,45 @@ export function editsInTurn(diff: string, files: { binary: boolean }[]) {
 /** `paths` (repository-relative) limits the count to those files; absent counts the whole difference. */
 export async function countTreeEdits(top: string, base: string, head: string, files: TurnFile[], paths?: string[]) {
   const spec = paths ? ["--", ...paths] : []
-  const { stdout } = await git(["-C", top, "diff", "--no-color", "--no-ext-diff", base, head, ...spec])
-  return editsInTurn(stdout, files)
+  const argv = await hardenedGit(["-C", top, "diff", "--no-color", "--no-ext-diff", base, head, ...spec])
+  const hunks = await sharedGitQueue().run(async (queueSignal) => {
+    const proc = Bun.spawn(argv, {
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+      signal: queueSignal,
+    })
+    let count = 0
+    // "\n@@ " is 4 ASCII bytes; carry the last 3 bytes across chunks so split markers are counted once.
+    const needle = [0x0a, 0x40, 0x40, 0x20]
+    let tail = new Uint8Array(0)
+    const stderrTask = readCapped(proc.stderr, STDERR_LIMIT, () => {})
+    for await (const chunk of proc.stdout) {
+      const combined = tail.byteLength > 0 ? Buffer.concat([tail, chunk]) : chunk
+      for (let i = 0; i + 4 <= combined.byteLength; i += 1) {
+        if (
+          combined[i] === needle[0]
+          && combined[i + 1] === needle[1]
+          && combined[i + 2] === needle[2]
+          && combined[i + 3] === needle[3]
+        ) {
+          count += 1
+          i += 3
+        }
+      }
+      const keep = Math.min(3, combined.byteLength)
+      tail = combined.subarray(combined.byteLength - keep).slice()
+    }
+    const [err, code] = await Promise.all([stderrTask, proc.exited])
+    queueSignal.throwIfAborted()
+    if (code !== 0) {
+      throw Object.assign(new Error(err.text.trim() || "git diff failed"), { code: "git" })
+    }
+    return count
+  })
+  let binaries = 0
+  for (const file of files) if (file.binary) binaries += 1
+  return hunks + binaries
 }
 
 /** A span when one of a turn's tools ran; `end` is absent while it still runs. */
@@ -977,26 +1014,18 @@ export async function ownFiles(
   snapshot: TurnSnapshot,
   turn: { windows: ToolWindow[]; named: Set<string>; others: Set<string>; shell: boolean; endedAt: number },
 ): Promise<TurnFile[]> {
-  const kept: TurnFile[] = []
-  for (const file of files) {
+  const flags = await mapConcurrent(files, 12, async (file) => {
     const path = join(snapshot.top, snapshot.scope, file.path)
-    if (turn.named.has(path)) {
-      kept.push(file)
-      continue
-    }
-    if (turn.others.has(path)) continue
-    if (file.status === "D") {
-      if (turn.shell) kept.push(file)
-      continue
-    }
+    if (turn.named.has(path)) return true
+    if (turn.others.has(path)) return false
+    if (file.status === "D") return turn.shell
     const mtime = await lstat(path).then((info) => info.mtimeMs, () => undefined)
-    if (mtime === undefined) continue
-    const inside = turn.windows.some(
+    if (mtime === undefined) return false
+    return turn.windows.some(
       (window) => mtime >= window.start - TOOL_WINDOW_SLACK_MS && mtime <= (window.end ?? turn.endedAt) + TOOL_WINDOW_SLACK_MS,
     )
-    if (inside) kept.push(file)
-  }
-  return kept
+  })
+  return files.filter((_, idx) => flags[idx])
 }
 
 export function changesTotals(files: TurnFile[]) {
@@ -1155,10 +1184,13 @@ async function currentStatesOnce(
   const states = new Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string }>()
   if (changes.source !== "git") return states
   const files = changes.files.slice(offset, offset + TURN_FILE_LIMIT)
-  const present: { file: TurnFile; abs: string; mtime: number }[] = []
-  for (const file of files) {
+  const probed = await mapConcurrent(files, 12, async (file) => {
     const abs = resolve(changes.root, file.path)
     const info = await stat(abs).catch(() => null)
+    return { file, abs, info }
+  })
+  const present: { file: TurnFile; abs: string; mtime: number }[] = []
+  for (const { file, abs, info } of probed) {
     if (!info?.isFile()) {
       states.set(file.path, file.status === "D" ? { current: "same" } : file.before ? { current: "changed" } : { current: "reverted" })
       continue

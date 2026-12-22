@@ -191,6 +191,7 @@ export interface SessionServiceHost {
   files: FileService
   turnTools: Map<string, TurnToolTrack>
   runningTurns: Map<string, RunningTurn>
+  lastLiveTailAt: Map<string, number>
   toolClaims: ToolClaim[]
   steps: Map<string, { id: string; step: SessionStep }>
   replyDispositions: Map<string, Extract<AgentEvent, { type: "replyDisposition" }>>
@@ -524,12 +525,14 @@ export type ServiceHooks = {
   gitPrRunner?: GitPrRunner
   /** Called when a phone registers or updates its push ticket so `push_endpoint` dedup resolves asynchronously. */
   onPushRegistered?: (device: DeviceRow) => void
+  /** Optional predicate so running turns only build throttled compact tails when a socket is watching. */
+  isWatched?: (sessionId: string) => boolean
   /**
    * A session's newest rows changed in a way a watching phone should see before it opens the chat: a turn ended, an
    * approval or question is waiting, or the transcript was cleared / rewound. The transport reads `tailFrame` and
    * sends it to the sockets watching that session.
    */
-  tail?: (sessionId: string) => void
+  tail?: (sessionId: string, options?: { compact?: boolean }) => void
   /** In-memory redacted diagnostic log and server telemetry hooks for `diagnostics.snapshot`. */
   diagnostics?: {
     log?: DaemonDiagnosticLog
@@ -571,12 +574,24 @@ export const OPEN_CHANGES_DEFAULT = 200
 /** `session.tail`: at most this many outline rows, newest last, and at most this many JSON bytes (oldest dropped first). */
 export const TAIL_ROWS = 40
 export const TAIL_BYTES = 48 * 1024
+/** Viewport-first `session.open { mode: "viewport" }` Stage 1 bounds (`viewportOpen`). */
+export const VIEWPORT_OPEN_MAX_ROWS = 24
+/** Backward scan cap in `viewport` mode so collapsed process runs still satisfy `minCards` within `VIEWPORT_OPEN_MAX_BYTES`. */
+export const VIEWPORT_OPEN_SCAN_MAX_ROWS = 600
+export const VIEWPORT_OPEN_MIN_CARDS = 6
+export const VIEWPORT_OPEN_MAX_BYTES = 64 * 1024
+export const VIEWPORT_INLINE_CHANGES_MAX_BYTES = 4 * 1024
+/** Throttled compact tail pushes for watched running turns. */
+export const LIVE_TAIL_THROTTLE_MS = 2_500
+export const LIVE_TAIL_ROWS = 12
+export const LIVE_TAIL_BYTES = 16 * 1024
 
 export type OpenParams = {
   id: string
   outline: boolean
   limit: unknown
   minCards?: number
+  mode?: "viewport"
   peek: boolean
   markRead: boolean
   generation?: number
@@ -632,6 +647,7 @@ export function readOpenParams(params: Record<string, unknown>): OpenParams {
     outline: params.outline === true,
     limit: params.limit,
     minCards: minCardsParam(params),
+    mode: params.mode === "viewport" ? "viewport" : undefined,
     peek,
     // A peek implies no read mark (spec D8): it is a prefetch, not an open.
     markRead: !peek && params.markRead !== false,
@@ -809,6 +825,7 @@ export type SessionStream = {
   blocks: Map<string, StreamBlock>
   lastFlush: number
   lastPersist: number
+  lastPreviewPersist?: number
   timer: ReturnType<typeof setTimeout> | null
   persistTimer: ReturnType<typeof setTimeout> | null
 }

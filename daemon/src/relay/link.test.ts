@@ -499,7 +499,7 @@ describe("relay link watch lane", () => {
       },
     })
     relay.start()
-    expect(seen).toEqual([{ "x-rudder-slot-sig": "s", "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch" }])
+    expect(seen).toEqual([{ "x-rudder-slot-sig": "s", "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch,meta" }])
     relay.stop()
   })
 
@@ -651,15 +651,18 @@ describe("relay link watch lane", () => {
       socket.dispatchEvent(new Event("open"))
       expect(relay.state).toBe("connected")
 
-      // Idle (0 connections): advancing 30s does not fire a ping.
+      // One initial RTT probe ping fires immediately on open.
+      expect(socket.pings).toBe(1)
+
+      // Idle (0 connections): advancing 30s does not fire another ping.
       monoMs += 30_000
       jest.advanceTimersByTime(30_000)
-      expect(socket.pings).toBe(0)
+      expect(socket.pings).toBe(1)
 
       // Idle 45s deadline fires 1 ping.
       monoMs += 15_000
       jest.advanceTimersByTime(15_000)
-      expect(socket.pings).toBe(1)
+      expect(socket.pings).toBe(2)
 
       // Opening a session switches pinger to 6s cadence immediately.
       socket.dispatchEvent(new MessageEvent("message", {
@@ -667,7 +670,7 @@ describe("relay link watch lane", () => {
       }))
       monoMs += 6_000
       jest.advanceTimersByTime(6_000)
-      expect(socket.pings).toBe(2)
+      expect(socket.pings).toBe(3)
 
       // Closing the last session relaxes back to idle 45s backoff.
       socket.dispatchEvent(new MessageEvent("message", { data: muxAb(encodeMux("close", 1, Buffer.alloc(0))) }))

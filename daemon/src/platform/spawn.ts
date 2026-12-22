@@ -15,9 +15,13 @@ export type ResolvedCommand = { path: string; kind: CommandKind }
 
 const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
 const RUNNABLE: Record<string, CommandKind> = { ".exe": "exe", ".com": "exe", ".bat": "batch", ".cmd": "batch" }
+const WIN_CMD_CACHE_TTL_MS = 15_000
+const WIN_CMD_CACHE_MAX = 64
+const winCmdCache = new Map<string, { at: number; resolved: ResolvedCommand | null }>()
 
 function isFile(path: string): boolean {
   try {
+    // hotpath-lint: allow(no-sync-fs-hotpath) sync planSpawn() path probe behind 15 s TTL winCmdCache
     return statSync(path).isFile()
   } catch {
     return false
@@ -29,10 +33,29 @@ function isFile(path: string): boolean {
  * (only .exe, .com, .bat, .cmd count), and a PowerShell `.ps1` shim last, since PATHEXT does not list it.
  */
 export function resolveWindowsCommand(name: string, env: Env, exists: (path: string) => boolean = isFile): ResolvedCommand | null {
+  const useCache = exists === isFile
+  const pathEnv = envValue(env, "PATH", "win32") ?? ""
+  const pathextEnv = envValue(env, "PATHEXT", "win32") || DEFAULT_PATHEXT
+  const cacheKey = `${name}\0${pathEnv}\0${pathextEnv}`
+  if (useCache) {
+    const hit = winCmdCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < WIN_CMD_CACHE_TTL_MS) return hit.resolved
+  }
+  const cacheAndReturn = (resolved: ResolvedCommand | null) => {
+    if (useCache) {
+      winCmdCache.delete(cacheKey)
+      winCmdCache.set(cacheKey, { at: Date.now(), resolved })
+      if (winCmdCache.size > WIN_CMD_CACHE_MAX) {
+        const oldest = winCmdCache.keys().next().value
+        if (oldest !== undefined) winCmdCache.delete(oldest)
+      }
+    }
+    return resolved
+  }
   const ext = win32.extname(name).toLowerCase()
   const candidatesFor = (base: string): string[] => {
     if (RUNNABLE[ext] || ext === ".ps1") return [base]
-    const pathext = (envValue(env, "PATHEXT", "win32") || DEFAULT_PATHEXT)
+    const pathext = pathextEnv
       .split(";")
       .map((entry) => entry.trim().toLowerCase())
       .filter((entry) => RUNNABLE[entry])
@@ -45,11 +68,11 @@ export function resolveWindowsCommand(name: string, env: Env, exists: (path: str
   if (name.includes("\\") || name.includes("/")) {
     for (const candidate of candidatesFor(name)) {
       const hit = pick(candidate)
-      if (hit) return hit
+      if (hit) return cacheAndReturn(hit)
     }
-    return null
+    return cacheAndReturn(null)
   }
-  const dirs = (envValue(env, "PATH", "win32") ?? "")
+  const dirs = pathEnv
     .split(";")
     .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
     .filter((dir) => dir && win32.isAbsolute(dir))
@@ -57,14 +80,14 @@ export function resolveWindowsCommand(name: string, env: Env, exists: (path: str
   for (const dir of dirs) {
     for (const candidate of candidatesFor(win32.join(dir, name)).filter((path) => !path.endsWith(".ps1") || ext === ".ps1")) {
       const hit = pick(candidate)
-      if (hit) return hit
+      if (hit) return cacheAndReturn(hit)
     }
   }
   for (const dir of dirs) {
     const hit = pick(win32.join(dir, ext === ".ps1" ? name : `${name}.ps1`))
-    if (hit) return hit
+    if (hit) return cacheAndReturn(hit)
   }
-  return null
+  return cacheAndReturn(null)
 }
 
 // cmd.exe metacharacters; each gets a caret, twice for arguments, because a shim's `%*` line is parsed again.

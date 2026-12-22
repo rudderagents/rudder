@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { readClaudeDiagnostics } from "./diagnostics"
@@ -23,7 +24,7 @@ import { waitForProcessRelease, evaluateProcessReuse, lastTurnProgress, trackTur
 import { spawnLines, type LineProcess } from "./stdio"
 import { BackgroundListSkipped, unavailable, unlessAborted } from "./types"
 import type { UpstreamAttachment, UpstreamInteractionProvider, UpstreamToolResult } from "./upstream-interaction"
-import { binaryFingerprint, binaryStamp, resolvedBinary } from "./version"
+import { binaryFingerprint, binaryStampCached, invalidateBinaryCache, resolvedBinaryCached } from "./version"
 import type {
   AdapterContext,
   AgentAdapter,
@@ -74,6 +75,7 @@ export type ClaudeAdapterOptions = {
   requestTimeoutMs?: number
   usageTimeoutMs?: number
   now?: () => number
+  credentialStamp?: () => Promise<number> | number
   upstreamInteraction?: UpstreamInteractionProvider
 }
 
@@ -92,6 +94,7 @@ const CONTINUATION_DEADLINE_MS = 120_000
 const REQUEST_TIMEOUT_MS = 10_000
 const CONTEXT_TIMEOUT_MS = 2_000
 const MODELS_TIMEOUT_MS = 20_000
+const MODELS_CACHE_TTL_MS = 10 * 60_000
 const USAGE_TIMEOUT_MS = 20_000
 const USAGE_TTL_MS = 60_000
 const USAGE_RETRY_MS = 10 * 60_000
@@ -330,10 +333,36 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
   }
   const probePools = new Map<string, ProbeEntry>()
   const probeCreates = new Map<string, Promise<ProbeEntry>>()
+  const PROBE_WAITER_TIMEOUT_MS = 30_000
+  const probeWaiters: Array<{ resolve: () => void; timer: ReturnType<typeof setTimeout> }> = []
+  const probingSessions = new Set<ClaudeSession>()
+  const wakeProbeWaiters = () => {
+    while (probeWaiters.length > 0) {
+      const waiter = probeWaiters.shift()!
+      clearTimeout(waiter.timer)
+      waiter.resolve()
+    }
+  }
+  const waitForProbeSlot = () =>
+    new Promise<void>((resolve, reject) => {
+      const entry: { resolve: () => void; timer: ReturnType<typeof setTimeout> } = {
+        resolve,
+        timer: setTimeout(() => {
+          const index = probeWaiters.indexOf(entry)
+          if (index >= 0) probeWaiters.splice(index, 1)
+          reject(new Error(`Timed out waiting for a Claude probe process slot after ${PROBE_WAITER_TIMEOUT_MS} ms`))
+        }, PROBE_WAITER_TIMEOUT_MS),
+      }
+      entry.timer.unref?.()
+      probeWaiters.push(entry)
+    })
   const stopProbeEntry = async (cwd: string, entry: ProbeEntry) => {
     clearTimeout(entry.timer)
     entry.timer = undefined
-    if (probePools.get(cwd) === entry) probePools.delete(cwd)
+    if (probePools.get(cwd) === entry) {
+      probePools.delete(cwd)
+      wakeProbeWaiters()
+    }
     await entry.proc.stop().catch(() => undefined)
   }
   const hasWarmProbe = (cwd = tmpdir()) => {
@@ -341,7 +370,16 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     return Boolean(entry?.proc.usable && entry.stamp === currentFingerprint())
   }
   const findLiveIdleSession = (cwd?: string) =>
-    [...sessions.values()].find((s) => (!cwd || s.cwd === cwd) && !s.turn && !s.closing && s.proc.usable)
+    [...sessions.values()].find((s) => (!cwd || s.cwd === cwd) && !s.turn && !s.closing && !probingSessions.has(s) && s.proc.usable)
+  const evictIdleProbeSlot = () => {
+    for (const [oldCwd, oldEntry] of probePools) {
+      if (oldEntry.inflight === 0) {
+        void stopProbeEntry(oldCwd, oldEntry)
+        if (probePools.size < PROBE_POOL_MAX) return true
+      }
+    }
+    return probePools.size < PROBE_POOL_MAX
+  }
   const ensureProbeEntry = async (cwd: string, timeoutMs: number, stamp: string): Promise<ProbeEntry> => {
     const pendingCreate = probeCreates.get(cwd)
     if (pendingCreate) return pendingCreate
@@ -353,14 +391,13 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       }
       if (current) return current
       if (disposing) throw new Error("Claude adapter disposed")
-      if (probePools.size >= PROBE_POOL_MAX) {
-        for (const [oldCwd, oldEntry] of probePools) {
-          if (oldEntry.inflight === 0) {
-            void stopProbeEntry(oldCwd, oldEntry)
-            if (probePools.size < PROBE_POOL_MAX) break
-          }
-        }
+      while (probePools.size >= PROBE_POOL_MAX && !evictIdleProbeSlot()) {
+        if (disposing) throw new Error("Claude adapter disposed")
+        await waitForProbeSlot()
+        current = probePools.get(cwd)
+        if (current && current.proc.usable && current.stamp === stamp) return current
       }
+      if (disposing) throw new Error("Claude adapter disposed")
       const proc = new ClaudeProcess(argv(PROBE_FLAGS), cwd, () => undefined, PROBE_ENV, timeoutMs)
       const created: ProbeEntry = { proc, stamp, inflight: 0 }
       probePools.set(cwd, created)
@@ -368,6 +405,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
         if (probePools.get(cwd) === created) {
           clearTimeout(created.timer)
           probePools.delete(cwd)
+          wakeProbeWaiters()
         }
       })
       return created
@@ -417,6 +455,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
           clearTimeout(entry.timer)
           entry.timer = undefined
           probePools.delete(cwd)
+          wakeProbeWaiters()
         } else {
           await stopProbeEntry(cwd, entry)
         }
@@ -424,6 +463,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       throw error
     } finally {
       entry.inflight -= 1
+      if (entry.inflight === 0) wakeProbeWaiters()
       if (!entry.proc.usable || disposing || probePools.get(cwd) !== entry) {
         if (entry.inflight === 0) void stopProbeEntry(cwd, entry)
       } else if (probePools.get(cwd) === entry && entry.inflight === 0) {
@@ -449,7 +489,9 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
   const warmed = new Set<string>()
   // Last cumulative cost seen per Rudder session; survives respawns (see turnCost).
   const costMarks = new Map<string, CostMark>()
-  let models: Promise<AgentModel[]> | undefined
+  let modelsChecking: Promise<AgentModel[]> | undefined
+  let modelsCache: { stamp: string; at: number; promise: Promise<AgentModel[]> } | undefined
+  let modelsGeneration = 0
   // list_models `resolvedModel` → the list's own entry (alias first), so a reported full id names a row of the list.
   const aliases = new Map<string, { id: string; label: string }>()
   // The latest rate_limit_event per rateLimitType, from any session's process.
@@ -462,7 +504,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
   const resumeAt = new Map<string, { nativeId: string; uuid: string }>()
 
   function currentFingerprint(): string {
-    const resolved = resolvedBinary(command) ?? command
+    const resolved = resolvedBinaryCached(command) ?? command
     return resolved ? binaryFingerprint(resolved, options.watchedBinaryFiles?.()) : ""
   }
 
@@ -750,6 +792,9 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
         session.sessionId === ctx.sessionId || (ctx.nativeId && session.nativeId === ctx.nativeId)), ctx.signal)
     }
     let session = sessions.get(ctx.sessionId)
+    if (session && probingSessions.has(session)) {
+      await waitForProcessRelease(() => !session || !probingSessions.has(session), ctx.signal)
+    }
     if (session?.turn) throw new Error(`Claude session ${ctx.sessionId} already has a running turn`)
     if (session) clearTimeout(session.idle)
     unpark(ctx.sessionId)
@@ -925,18 +970,18 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     ctx.emit({ type: "lifecycle", phase: "terminal", terminalStatus: turn.interrupted ? "interrupted" : "completed", confirmedResult: turn.confirmedResult, pendingFinalization: false })
   }
 
-  async function fetchModels(): Promise<AgentModel[]> {
+  async function fetchModels(): Promise<{ models: AgentModel[]; aliases: Map<string, { id: string; label: string }> }> {
     const requestModels = async (proc: ClaudeProcess) => {
       const response = await proc.request({ subtype: "list_models" }, MODELS_TIMEOUT_MS)
-      const list = Array.isArray(response.models) ? response.models : []
-      recordAliases(list.filter(isObject))
-      return list.filter(isObject).flatMap((entry) => {
+      const objects = (Array.isArray(response.models) ? response.models : []).filter(isObject)
+      const models = objects.flatMap((entry) => {
         const id = str(entry.value)
         if (!id) return []
         const efforts = Array.isArray(entry.supportedEffortLevels) ? entry.supportedEffortLevels.filter(isString) : []
         const speeds = entry.supportsFastMode === true ? CLAUDE_FAST_SPEEDS : undefined
         return [{ id, label: str(entry.displayName) || id, efforts, ...(speeds ? { speeds, defaultSpeed: "off" } : {}) }]
       })
+      return { models, aliases: buildAliases(objects) }
     }
     const live = findLiveIdleSession()
     if (live) {
@@ -949,15 +994,17 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     return withProbeProcess(tmpdir(), requestTimeoutMs, requestModels)
   }
 
-  function recordAliases(list: Json[]) {
+  function buildAliases(list: Json[]): Map<string, { id: string; label: string }> {
+    const next = new Map<string, { id: string; label: string }>()
     for (const entry of list) {
       const id = str(entry.value)
       const resolved = str(entry.resolvedModel)
       if (!id || !resolved || id === "default") continue
-      const known = aliases.get(resolved)
+      const known = next.get(resolved)
       // An alias (opus) names the row the picker ticks; the full id's own row (claude-opus-5-5) only when no alias does.
-      if (!known || (known.id === resolved && id !== resolved)) aliases.set(resolved, { id, label: str(entry.displayName) || id })
+      if (!known || (known.id === resolved && id !== resolved)) next.set(resolved, { id, label: str(entry.displayName) || id })
     }
+    return next
   }
 
   /** `applied` as an `effective` event: the list's id for the model, and the 1M window in its name. */
@@ -990,12 +1037,57 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     void ctx.emit(effectiveEvent(applied))
   }
 
+  async function modelsStamp(generation: number): Promise<string> {
+    const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")
+    const [cred, kc] = await Promise.all([
+      stat(join(dir, ".credentials.json")).then(
+        (st) => `${st.ino}:${st.mtimeMs}:${st.size}`,
+        () => "",
+      ),
+      options.credentialStamp ? Promise.resolve().then(() => options.credentialStamp!()).catch(() => 0) : 0,
+    ])
+    return `${currentFingerprint()}|${cred}|${kc}|${generation}`
+  }
+
   function ensureModels(): Promise<AgentModel[]> {
-    models ??= fetchModels().catch((error: unknown) => {
-      models = undefined
-      throw error
+    if (modelsChecking) return modelsChecking
+    const generation = modelsGeneration
+    const checking = (async () => {
+      const stamp = await modelsStamp(generation)
+      const now = nowFn()
+      if (modelsCache && modelsCache.stamp === stamp && now - modelsCache.at < MODELS_CACHE_TTL_MS) {
+        return modelsCache.promise
+      }
+      if (generation !== modelsGeneration) return ensureModels()
+      const entry = {
+        stamp,
+        at: now,
+        promise: undefined as unknown as Promise<AgentModel[]>,
+      }
+      entry.promise = fetchModels().then(
+        (fetched) => {
+          if (modelsCache === entry) {
+            if (fetched.models.length === 0) {
+              modelsCache = undefined
+            } else {
+              aliases.clear()
+              for (const [resolved, alias] of fetched.aliases) aliases.set(resolved, alias)
+            }
+          }
+          return fetched.models
+        },
+        (error: unknown) => {
+          if (modelsCache === entry) modelsCache = undefined
+          throw error
+        },
+      )
+      modelsCache = entry
+      return entry.promise
+    })().finally(() => {
+      if (modelsChecking === checking) modelsChecking = undefined
     })
-    return models
+    modelsChecking = checking
+    return checking
   }
 
   // get_usage, at most once a minute (a new rate_limit_event reads again sooner). Real protocol "unsupported"
@@ -1111,11 +1203,12 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     async listCommands(cwd) {
       const warm = [...sessions.values()].find(session => session.cwd === cwd && session.commands && session.proc.usable)
       if (warm?.commands) return nativeClaudeCommands(warm.commands)
+      // Do not re-send `initialize` to a live session whose constructor already initializes it; fall through to probe pool.
       const now = Date.now()
       for (const [oldKey, oldEntry] of commandCache) {
         if (now - oldEntry.at >= COMMANDS_CACHE_MS) commandCache.delete(oldKey)
       }
-      const key = `${binaryStamp(command)}\0${cwd}`
+      const key = `${binaryStampCached(command)}\0${cwd}`
       const hit = commandCache.get(key)
       if (hit) {
         commandCache.delete(key)
@@ -1145,8 +1238,19 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     // A probe in the folder, answered before any user message: what a session started there with no model or effort
     // chosen runs with (user and project settings, modelSettings per model). An older CLI has nothing to say.
     async effectiveSettings({ cwd }) {
-      if (!Bun.which(command)) return undefined
-      const applied = await withProbeProcess(cwd, requestTimeoutMs, (proc) => readClaudeApplied(proc, MODELS_TIMEOUT_MS))
+      if (!resolvedBinaryCached(command)) return undefined
+      const idle = findLiveIdleSession(cwd)
+      let applied: ClaudeApplied | "unsupported" | undefined
+      if (idle) {
+        probingSessions.add(idle)
+        try {
+          applied = await readClaudeApplied(idle.proc, MODELS_TIMEOUT_MS).catch(() => undefined)
+        } finally {
+          probingSessions.delete(idle)
+        }
+      } else {
+        applied = await withProbeProcess(cwd, requestTimeoutMs, (proc) => readClaudeApplied(proc, MODELS_TIMEOUT_MS))
+      }
       if (applied === "unsupported") return undefined
       // A probe that did not answer is a failed read: the cache keeps no empty answer for it.
       if (!applied) throw new Error("Claude get_settings probe did not answer")
@@ -1154,6 +1258,13 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       await ensureModels().catch(() => undefined)
       const { model, modelLabel, effort } = effectiveEvent(applied)
       return { ...(model ? { model } : {}), ...(modelLabel ? { modelLabel } : {}), ...(effort ? { effort } : {}), source: "config" as const }
+    },
+    forgetDetect() {
+      invalidateBinaryCache(command)
+      modelsGeneration += 1
+      modelsCache = undefined
+      modelsChecking = undefined
+      aliases.clear()
     },
     listModels() {
       return ensureModels()
@@ -1312,13 +1423,19 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     },
     processes() {
       const live = [...sessions.values(), ...drainingSessions]
-      return live
+      const list = live
         .filter((session) => session.proc.alive)
         .map((session) => ({ agent: options.spec.id, pid: session.proc.pid, sessionIds: [session.sessionId], shared: false }))
+      for (const entry of probePools.values()) {
+        if (entry.proc.alive) {
+          list.push({ agent: options.spec.id, pid: entry.proc.pid, sessionIds: [], shared: true })
+        }
+      }
+      return list
     },
     processStats(): ManagedProcessStats[] {
       const all = [...sessions.values(), ...drainingSessions]
-      return all
+      const list: ManagedProcessStats[] = all
         .filter((session) => session.proc.alive)
         .map((session) => ({
           agent: options.spec.id,
@@ -1333,6 +1450,22 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
           controlTimeouts: session.controlTimeouts,
           activeSessions: 1,
         }))
+      const now = Date.now()
+      for (const entry of probePools.values()) {
+        if (!entry.proc.alive) continue
+        list.push({
+          agent: options.spec.id,
+          pid: entry.proc.pid,
+          startedAt: now,
+          lastActivityAt: now,
+          busy: entry.inflight > 0,
+          draining: false,
+          poisoned: false,
+          controlTimeouts: 0,
+          activeSessions: 0,
+        })
+      }
+      return list
     },
     async recycleProcess(pid, reason, info) {
       const target = [...sessions.values(), ...drainingSessions].find((session) => session.proc.pid === pid)
@@ -1393,6 +1526,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       await Promise.all(pendingProbeCreates)
       const probes = [...probePools.entries()]
       probePools.clear()
+      wakeProbeWaiters()
       const live = [...sessions.values(), ...drainingSessions]
       sessions.clear()
       drainingSessions.clear()

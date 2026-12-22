@@ -160,10 +160,10 @@ describe("legacy per-session live activity scavenger", () => {
   test("hello says whether this machine holds the phone's ticket", async () => {
     const h = harness()
     const hello = async () =>
-      ((await h.service.invoke("hello", {}, "h", { deviceKey: SESSION_KEY })).result as { push: { registered: boolean } }).push
-    expect(await hello()).toEqual({ registered: true })
+      ((await h.service.invoke("hello", {}, "h", { deviceKey: SESSION_KEY })).result as { push: { registered: boolean; liveStartRegistered: boolean } }).push
+    expect(await hello()).toEqual({ registered: true, liveStartRegistered: false })
     h.store.clearDevicePushToken("phone", TICKET)
-    expect(await hello()).toEqual({ registered: false })
+    expect(await hello()).toEqual({ registered: false, liveStartRegistered: false })
   })
 
   test("store.deleteSession removes any leftover live activity row with the session", async () => {

@@ -10,6 +10,7 @@ import type {
   AgentSpec,
   ExternalSession,
   HistoryEntry,
+  NormalizedModelSelection,
   PermissionOption,
   QuotaReadOptions,
   RudderPermissionMode,
@@ -36,6 +37,7 @@ export type AcpDialectHost = {
   dispatchUpdate(sessions: Map<string, LiveSession>, params: Json, meta?: Json): void
   emitTool(turn: Turn, entry: ToolEntry, callId: string): void
   findLiveConnection(): Connection | undefined
+  poisonConnection?(conn: Connection, detail: string): void
   credentialsChangedAt?: () => number
 }
 
@@ -100,6 +102,12 @@ export type AcpDialect = {
   initializeParams?(): Json
   parseModelMeta?(model: Json): Partial<ModelMeta>
   enrichModel?(model: AgentModel, allModels: readonly { id: string }[], meta: Map<string, ModelMeta>): AgentModel
+  /** True when `models.availableModels` uses a different id scheme (e.g. `<model>-<effort>`) and only `configOptions[category="model"]` lists selectable model ids. */
+  modelOptionsAuthoritative?: boolean
+  /** Rejects or cleans poisoned entries previously persisted in `model_catalog:<agent>`. */
+  sanitizeSavedCatalog?(models: AgentModel[]): AgentModel[]
+  /** Rewrites legacy/flattened model ids into canonical `{ model, effort }` using the active catalog. */
+  normalizeModelSelection?(model: string, effort: string | undefined, catalog: readonly AgentModel[]): NormalizedModelSelection | undefined
   modelAcceptsImages?(model: string, agentReported: boolean): boolean
   isSubagentMeta?(meta: Json): boolean
   classifyMessageChunk?(update: Json, text: string, ctx?: { session?: LiveSession; turn?: Turn }): "normal" | "ignore" | "notice"

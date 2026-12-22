@@ -1,7 +1,7 @@
-import { existsSync, rmSync } from "node:fs"
+import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, AccountClaimError, base64UrlDecode, COMPUTER_SECRET_HEADER, type ComputerKey, loadComputerKey, readAccountId, readComputerKey, writeAccountFile } from "./claim"
+import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, AccountClaimError, base64UrlDecode, COMPUTER_SECRET_HEADER, type ComputerKey, invalidateAccountFileCache, loadComputerKey, readAccountIdAsync, readComputerKeyAsync, writeAccountFileAsync } from "./claim"
 import { keyIdFor, openLetter } from "./letter"
 
 export { AccountClaimError }
@@ -184,8 +184,8 @@ export async function watchClaim(
             if (answer.maskedEmail !== undefined && answer.maskedEmail !== null && typeof answer.maskedEmail !== "string") {
               throw new AccountClaimError("the account service sent an invalid claim answer", "failed")
             }
-            const previousAccountId = readAccountId(deps.dataDir)
-            writeAccountFile(deps.dataDir, answer.accountId, now())
+            const previousAccountId = await readAccountIdAsync(deps.dataDir)
+            await writeAccountFileAsync(deps.dataDir, answer.accountId, now())
             deps.onJoined?.(previousAccountId, answer.accountId)
             onState("accepted")
             return { accountId: answer.accountId, maskedEmail: (answer.maskedEmail as string | null | undefined) ?? null }
@@ -275,7 +275,8 @@ export async function leaveAccount(deps: ClaimDeps): Promise<{ left: boolean }> 
     if (body?.error !== "not_member") throw new AccountClaimError(`the account service answered ${response.status} for leaving the account`)
     left = false
   }
-  rmSync(join(deps.dataDir, ACCOUNT_FILE), { force: true })
+  await rm(join(deps.dataDir, ACCOUNT_FILE), { force: true })
+  invalidateAccountFileCache(deps.dataDir)
   return { left }
 }
 
@@ -284,8 +285,8 @@ export async function leaveAccount(deps: ClaimDeps): Promise<{ left: boolean }> 
  * this computer joined an account. Reads only: a computer that never ran `rudder login` gets no account key.
  */
 export async function accountMemberId(dataDir: string): Promise<{ memberId: string; publicKey: string } | null> {
-  if (!existsSync(join(dataDir, ACCOUNT_FILE))) return null
-  const key = readComputerKey(join(dataDir, ACCOUNT_KEY_FILE))
+  if (!(await readAccountIdAsync(dataDir))) return null
+  const key = await readComputerKeyAsync(join(dataDir, ACCOUNT_KEY_FILE))
   if (!key) return null
   return { memberId: await keyIdFor(key.publicKey), publicKey: key.publicKey }
 }

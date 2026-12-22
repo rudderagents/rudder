@@ -333,6 +333,7 @@ describe("rudderd over the relay", () => {
       base: relay!.url,
       bases: [relay!.url],
       pass: expect.any(String),
+      linkHealth: expect.objectContaining({ base: relay!.url, tunnelActive: expect.any(Boolean) }),
     })
     // A device pass for this phone, good for about 7 days.
     const now = Math.floor(Date.now() / 1000)
@@ -395,7 +396,13 @@ describe("rudderd over the relay", () => {
     const device = phone({ relayUrl: relay.url, slotId: id.slotId, deviceId: paired.deviceId, sessionKey: paired.sessionKey })
     await device.ready
     const hello = await device.call("hello", {})
-    expect((hello.result as { relay: unknown }).relay).toEqual({ slot: id.slotId, deviceId: paired.deviceId, bases: [relay.url], pass: expect.any(String) })
+    expect((hello.result as { relay: unknown }).relay).toEqual({
+      slot: id.slotId,
+      deviceId: paired.deviceId,
+      bases: [relay.url],
+      pass: expect.any(String),
+      linkHealth: expect.objectContaining({ base: relay.url, tunnelActive: expect.any(Boolean) }),
+    })
   })
 })
 

@@ -3,13 +3,45 @@ import type { AgentEvent } from "../adapter/types"
 import { eventFrame } from "../protocol"
 import { type SendIdentity, type TurnOutcome, turnPublic } from "../store"
 import {
-  type ActivityLimits, type ActivityStage, excuseSilence, hasOpenGate, judgeActivity, type JudgedActivity, noteProgress, noteRetry, noteSpell, publicActivity, sameActivity,
+  type ActivityLimits, type ActivityStage, excuseSilence, hasOpenGate, judgeActivity, type JudgedActivity, noteProgress, noteRetry, noteSpell, publicActivity, quietSince, sameActivity, writingLimitMs,
 } from "../turn-activity"
 import type { TurnHealth } from "../turn-health"
 import type { TurnTermination } from "../turn-termination"
 import { RESUME_PROMPT, type SessionServiceHost, STOP_GRACE_MS } from "./service-types"
 
 const PROBE_TIMEOUT_MS = 2_000
+const recheckTimers = new WeakMap<TurnHealth, ReturnType<typeof setTimeout>>()
+
+export function clearActivityTimers(health: TurnHealth | undefined): void {
+  if (!health) return
+  const existing = recheckTimers.get(health)
+  if (existing !== undefined) {
+    clearTimeout(existing)
+    recheckTimers.delete(health)
+  }
+}
+
+function scheduleMidSentenceRecheck(
+  host: SessionServiceHost,
+  sessionId: string,
+  health: TurnHealth,
+  limits: ActivityLimits,
+  now: number,
+): void {
+  clearActivityTimers(health)
+  const { activity } = health
+  if (activity.stage !== "writing" || activity.midSentence !== true || hasOpenGate(health) || activity.published) return
+  const remaining = limits.writingMs - (now - quietSince(activity))
+  if (remaining < 0 || remaining >= host.guard.checkMs) return
+  const delay = Math.max(10, Math.min(remaining + 50, host.guard.checkMs))
+  const timer = setTimeout(() => {
+    recheckTimers.delete(health)
+    if (host.health.get(sessionId) !== health || host.aborts.get(sessionId)?.signal.aborted) return
+    host.checkStuck(sessionId)
+  }, delay)
+  timer.unref?.()
+  recheckTimers.set(health, timer)
+}
 
 /** The stage an event proves, or undefined for one that is not progress (usage, quota, status, notices). */
 export function progressStage(event: AgentEvent): ActivityStage | undefined {
@@ -29,14 +61,16 @@ export function progressStage(event: AgentEvent): ActivityStage | undefined {
   }
 }
 
-export function progressed(host: SessionServiceHost, sessionId: string, health: TurnHealth, stage: ActivityStage): void {
+export function progressed(host: SessionServiceHost, sessionId: string, health: TurnHealth, stage: ActivityStage, midSentence?: boolean): void {
+  clearActivityTimers(health)
   // Only the agent moving again is a recovery; a wake, a retry or a question that clears the note is not.
   if (health.activity.published?.state === "stalled") health.activity.recoveries += 1
-  noteProgress(health.activity, stage, Date.now())
+  noteProgress(health.activity, stage, Date.now(), midSentence)
   if (health.activity.published) publish(host, sessionId, health, undefined)
 }
 
 export function retrying(host: SessionServiceHost, sessionId: string, health: TurnHealth, attempt: number, delayMs: number): void {
+  clearActivityTimers(health)
   noteRetry(health.activity, attempt, delayMs, Date.now())
   publish(host, sessionId, health, { state: "retrying", attempt })
 }
@@ -45,33 +79,45 @@ export function retrying(host: SessionServiceHost, sessionId: string, health: Tu
 export function waitsForReader(host: SessionServiceHost, sessionId: string): void {
   const health = host.health.get(sessionId)
   if (!health) return
+  clearActivityTimers(health)
   health.activity.stage = "thinking"
+  health.activity.midSentence = undefined
   excuseSilence(health.activity, Date.now())
   publish(host, sessionId, health, undefined)
 }
 
 /**
- * Only an agent that proves it is at work while it writes a tool call can be told from a stuck one in the short limit.
- * Antigravity cannot, and its own record stands still as well: 60 s for a 2500-word file (2026-12-17).
+ * Only an agent that proves it is at work while it writes a tool call can be held to the short limit at all times.
+ * Blind agents get a tighter mid-sentence limit (90s) and a longer clean-boundary limit (150s) for large tool calls.
  */
-function limitsOf(host: SessionServiceHost, agentId: string): ActivityLimits {
-  return host.adapters.get(agentId)?.reportsProgress ? host.guard : { ...host.guard, writingMs: host.guard.blindWritingMs }
+function limitsOf(host: SessionServiceHost, agentId: string, activity: TurnHealth["activity"]): ActivityLimits {
+  const reportsProgress = host.adapters.get(agentId)?.reportsProgress === true
+  const writingMs = writingLimitMs(activity, host.guard, reportsProgress)
+  return writingMs === host.guard.writingMs ? host.guard : { ...host.guard, writingMs }
 }
 
 /** Runs on the turn guard's timer with the gates already refreshed. `gap`: how long since the last check. */
 export function checkActivity(host: SessionServiceHost, sessionId: string, health: TurnHealth, gap: number, now: number): void {
   const { activity } = health
-  if (host.aborts.get(sessionId)?.signal.aborted) return
+  if (host.aborts.get(sessionId)?.signal.aborted) {
+    clearActivityTimers(health)
+    return
+  }
   // What follows a tool or an answer starts with the model's thinking.
-  if (hasOpenGate(health)) activity.stage = "thinking"
+  if (hasOpenGate(health)) {
+    clearActivityTimers(health)
+    activity.stage = "thinking"
+    activity.midSentence = undefined
+  }
   if (hasOpenGate(health) || gap > host.guard.checkMs * 2) excuseSilence(activity, now)
-  const limits = limitsOf(host, health.identity.agentId)
+  const limits = limitsOf(host, health.identity.agentId, activity)
   const judged = judgeActivity(activity, health, now, limits)
   // Asked on every quiet check, not only at the limit: the agent's record tells a change only against an earlier look.
   const quiet = !hasOpenGate(health) && judged?.state !== "retrying" && now - activity.progressAt >= host.guard.checkMs
   const probe = quiet ? host.adapters.get(health.identity.agentId)?.progressedAt : undefined
   if (!probe) {
     publish(host, sessionId, health, judged)
+    scheduleMidSentenceRecheck(host, sessionId, health, limits, now)
     return
   }
   if (activity.probing) return
@@ -84,20 +130,26 @@ export function checkActivity(host: SessionServiceHost, sessionId: string, healt
     })
     .then((at) => {
       activity.probing = false
-      if (host.health.get(sessionId) !== health || host.aborts.get(sessionId)?.signal.aborted) return
+      if (host.health.get(sessionId) !== health || host.aborts.get(sessionId)?.signal.aborted) {
+        clearActivityTimers(health)
+        return
+      }
       const current = Date.now()
       const looked = activity.probed === activity.progressAt
       if (looked && at !== undefined && at > activity.progressAt) {
         if (activity.published?.state === "stalled") activity.recoveries += 1
-        noteProgress(activity, activity.stage, Math.min(at, current))
+        noteProgress(activity, activity.stage, Math.min(at, current), activity.midSentence)
       }
       activity.probed = activity.progressAt
-      publish(host, sessionId, health, judgeActivity(activity, health, current, limits))
+      const currentLimits = limitsOf(host, health.identity.agentId, activity)
+      publish(host, sessionId, health, judgeActivity(activity, health, current, currentLimits))
+      scheduleMidSentenceRecheck(host, sessionId, health, currentLimits, current)
     })
 }
 
 function publish(host: SessionServiceHost, sessionId: string, health: TurnHealth, next: JudgedActivity | undefined): void {
   const { activity, identity } = health
+  if (next?.state === "stalled") clearActivityTimers(health)
   if (sameActivity(activity.published, next)) return
   if (next?.state === "stalled") {
     activity.stalls += 1
@@ -123,15 +175,28 @@ export function isStalled(host: SessionServiceHost, sessionId: string): boolean 
   return host.health.get(sessionId)?.activity.published?.state === "stalled"
 }
 
-/** One line per turn, durations only: what the stall limits are tuned from. */
-export function logActivity(host: SessionServiceHost, sessionId: string): void {
+/** One line per turn, durations only: what the stall limits are tuned from (also persisted in SQLite). */
+export function logActivity(host: SessionServiceHost, sessionId: string, endedBy = "unknown"): void {
   const health = host.health.get(sessionId)
   if (!health) return
+  clearActivityTimers(health)
+  const now = Date.now()
   // The quiet a stall ended in counts as well: it is the one the limits are for.
-  if (isStalled(host, sessionId)) noteSpell(health.activity, Date.now())
+  if (isStalled(host, sessionId)) noteSpell(health.activity, now)
   const { longest, stalls, recoveries } = health.activity
   const spells = Object.entries(longest).map(([stage, ms]) => `${stage}=${Math.round(ms / 1000)}s`).join(" ")
   host.diagnosticLog.record("turn", "info", `turn quiet spells: agent=${health.identity.agentId} ${spells} stalls=${stalls} recovered=${recoveries}`)
+  try {
+    host.store.recordTurnActivity({
+      at: now,
+      agent: health.identity.agentId,
+      writingMs: Math.round(longest.writing ?? 0),
+      thinkingMs: Math.round(longest.thinking ?? 0),
+      stalled: stalls,
+      recovered: recoveries,
+      endedBy,
+    })
+  } catch {}
 }
 
 const STALL_DEVICE = "daemon:stall"

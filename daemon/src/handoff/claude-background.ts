@@ -28,6 +28,7 @@ export type BackgroundTracker = {
 /** How much of the transcript's end is read on cold seed. A process older than that undercounts. */
 export const BACKGROUND_TAIL_BYTES = 16 * 1024 * 1024
 const SEED_CHUNK_BYTES = 512 * 1024
+const FOLLOW_LINE_MAX_BYTES = 1024 * 1024
 const LINE_BUDGET_MS = 4
 
 const time = (value: unknown): number => {
@@ -47,6 +48,7 @@ const notifiedTask = (record: Json): string | undefined => {
   return /<task-id>([^<]+)<\/task-id>/.exec(text)?.[1]?.trim() ?? ""
 }
 
+// `\\u` stays enabled to catch JSON-escaped ASCII marker characters; FOLLOW_LINE_MAX_BYTES (1 MiB) already bounds line size.
 const hasBackgroundMarker = (line: string): boolean =>
   line.includes("async_launched") ||
   line.includes("backgroundTaskId") ||
@@ -172,35 +174,106 @@ export async function readBackgroundAgentsIncremental(
       let cursor = startOffset
       let dropLeadingPartial = !canResume && startOffset > 0
       const scratch = Buffer.allocUnsafe(Math.min(SEED_CHUNK_BYTES, Math.max(1, info.size - cursor)))
-      // Buffer incomplete trailing bytes until `\n` completes so UTF-8 codepoints never split across reads.
-      let carry = Buffer.alloc(0)
+      // Collect incomplete trailing chunks in an array until `\n` arrives; drop lines past 1 MiB.
+      let carryParts: Buffer[] = []
+      let carryBytes = 0
+      let skippingOversize = false
 
       while (cursor < info.size) {
         const want = Math.min(scratch.length, info.size - cursor)
         const { bytesRead } = await handle.read(scratch, 0, want, cursor)
         if (bytesRead <= 0) break
         cursor += bytesRead
-        const view = carry.length > 0 ? Buffer.concat([carry, scratch.subarray(0, bytesRead)]) : scratch.subarray(0, bytesRead)
-        const lastNl = view.lastIndexOf(10)
-        if (lastNl < 0) {
-          carry = Buffer.from(view)
+        const chunk = scratch.subarray(0, bytesRead)
+        if (skippingOversize) {
+          const nl = chunk.indexOf(10)
+          if (nl < 0) {
+            tracker.offset = cursor
+            continue
+          }
+          skippingOversize = false
+          const afterNl = chunk.subarray(nl + 1)
+          const lastNl = afterNl.lastIndexOf(10)
+          if (lastNl < 0) {
+            if (afterNl.length > FOLLOW_LINE_MAX_BYTES) {
+              skippingOversize = true
+              tracker.offset = cursor
+            } else if (afterNl.length > 0) {
+              carryParts = [Buffer.from(afterNl)]
+              carryBytes = afterNl.length
+              tracker.offset = cursor - afterNl.length
+            } else {
+              tracker.offset = cursor
+            }
+            continue
+          }
+          const complete = afterNl.subarray(0, lastNl + 1)
+          const remainder = afterNl.subarray(lastNl + 1)
+          tracker.offset = cursor - remainder.length
+          if (remainder.length > FOLLOW_LINE_MAX_BYTES) {
+            skippingOversize = true
+            carryParts = []
+            carryBytes = 0
+          } else if (remainder.length > 0) {
+            carryParts = [Buffer.from(remainder)]
+            carryBytes = remainder.length
+          }
+          if (complete.length > 0) await feedLinesChunked(tracker, complete.toString("utf8"))
           continue
         }
-        const complete = view.subarray(0, lastNl + 1)
-        const remainder = view.subarray(lastNl + 1)
+        const lastNl = chunk.lastIndexOf(10)
+        if (lastNl < 0) {
+          carryBytes += chunk.length
+          if (carryBytes > FOLLOW_LINE_MAX_BYTES) {
+            carryParts = []
+            carryBytes = 0
+            skippingOversize = true
+            dropLeadingPartial = false
+            tracker.offset = cursor
+          } else {
+            carryParts.push(Buffer.from(chunk))
+          }
+          continue
+        }
+        const firstPart = chunk.subarray(0, lastNl + 1)
+        const remainder = chunk.subarray(lastNl + 1)
+        let complete: Buffer
+        if (carryBytes > 0) {
+          if (carryBytes + firstPart.length > FOLLOW_LINE_MAX_BYTES) {
+            // Skip just the oversized leading line and keep any complete lines after its first `\n`.
+            const firstNl = firstPart.indexOf(10)
+            complete = firstNl >= 0 && firstNl + 1 < firstPart.length ? firstPart.subarray(firstNl + 1) : Buffer.alloc(0)
+            dropLeadingPartial = false
+          } else {
+            carryParts.push(firstPart)
+            complete = Buffer.concat(carryParts)
+          }
+          carryParts = []
+          carryBytes = 0
+        } else {
+          complete = firstPart
+        }
         // Advance persisted offset only through complete newline-terminated records (unless EOF has no trailing LF).
         tracker.offset = cursor - remainder.length
-        let lineSlice = complete.toString("utf8")
+        let lineSlice = complete.length > 0 ? complete.toString("utf8") : ""
         if (dropLeadingPartial) {
           const firstNl = lineSlice.indexOf("\n")
           lineSlice = firstNl >= 0 ? lineSlice.slice(firstNl + 1) : ""
           dropLeadingPartial = false
         }
-        carry = remainder.length > 0 ? Buffer.from(remainder) : Buffer.alloc(0)
+        if (remainder.length > FOLLOW_LINE_MAX_BYTES) {
+          skippingOversize = true
+          carryParts = []
+          carryBytes = 0
+        } else if (remainder.length > 0) {
+          carryParts = [Buffer.from(remainder)]
+          carryBytes = remainder.length
+        }
         if (lineSlice) await feedLinesChunked(tracker, lineSlice)
       }
       // At EOF without a trailing newline on a cold read, still process the final complete JSON line if present.
-      if (carry.length > 0 && cursor === info.size) {
+      if (!skippingOversize && carryBytes > 0 && cursor === info.size) {
+        const carry = carryParts.length === 1 ? carryParts[0]! : Buffer.concat(carryParts)
         let finalText = carry.toString("utf8")
         if (dropLeadingPartial) {
           const firstNl = finalText.indexOf("\n")

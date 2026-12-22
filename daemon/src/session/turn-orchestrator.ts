@@ -1,4 +1,4 @@
-import { beginActivity } from "../turn-activity"
+import { beginActivity, isMidSentenceTail } from "../turn-activity"
 import { logActivity, progressed, progressStage, retrying } from "./activity"
 import { markHandled } from "./background-handled"
 import {
@@ -61,6 +61,7 @@ import { pruneAgentImages as pruneStoredAgentImages } from "../agent-image-reten
 import { extractReplyCard } from "../cards/reply-choice-extractor"
 import { collectTurnImages, TurnImageScan } from "../turn-images"
 import { imagePreview } from "../image-preview"
+import { mapConcurrent } from "../worker-pool"
 import { resolveSafe, WORKSPACE_ROOT } from "../workspace"
 import {
   canonicalPath,
@@ -196,7 +197,7 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     }
     // Settings can change while probes run. From this read to adapter.reply there is no asynchronous gap.
     signal.throwIfAborted()
-    const session = this.store.getSession(sessionId)
+    let session = this.store.getSession(sessionId)
     if (!session || session.generation !== preparing.generation || session.agent !== preparing.agent) {
       throw new Error("Session changed while preparing the agent turn")
     }
@@ -233,6 +234,37 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     if (turnRow && running) {
       this.runningTurns.set(sessionId, { turnId: turnRow.id, startedAt, cwd, snapshot, late: () => snapshotLate, track: running, epoch: 0 })
     }
+    const recoveryId = turnRow?.client_message_id?.startsWith("limit-recovery/") ? turnRow.client_message_id : undefined
+    if (!recoveryId) {
+      const liveCatalog = this.modelCatalogs.get(session.agent)?.models
+      const normalizationCatalog = liveCatalog ?? this.savedModelCatalog(session.agent)
+      let candidateModel = session.model
+      let candidateEffort = session.effort
+      if (candidateModel && adapter.normalizeModelSelection) {
+        const normalized = adapter.normalizeModelSelection(candidateModel, candidateEffort || undefined, normalizationCatalog)
+        if (normalized?.changed) {
+          candidateModel = normalized.model
+          if (normalized.effort !== undefined) candidateEffort = normalized.effort
+        }
+      }
+      // Only strip cross-model efforts from a fresh in-memory catalog; never erase effort using stale SQLite snapshots.
+      if (liveCatalog && candidateModel && candidateEffort) {
+        const entry = liveCatalog.find((item) => item.id === candidateModel)
+        if (entry && !entry.efforts.includes(candidateEffort)) candidateEffort = ""
+      }
+      if (candidateModel !== session.model || candidateEffort !== session.effort) {
+        const patched = this.store.patchSession(sessionId, {
+          ...(candidateModel !== session.model ? { model: candidateModel } : {}),
+          ...(candidateEffort !== session.effort ? { effort: candidateEffort } : {}),
+        })
+        if (patched) {
+          session = patched
+          this.notifySession(sessionId)
+        }
+      }
+    }
+    let expectedModel = session.model
+    let expectedEffort = session.effort
     // default_model is a Claude model id; other agents fall back to their own default.
     const fallbackModel = this.agentFlags(session.agent)?.usesLegacyDefaultModel ? this.store.getMeta("default_model") : null
     const model = session.model || fallbackModel || undefined
@@ -251,7 +283,6 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     const identity = turnRow ? JSON.parse(this.store.getTurn(turnRow.id)?.execution ?? "null") as TurnExecutionIdentity | null : null
     const ownsExecution = () => live && (!identity || this.executionIsCurrent(identity))
     const launchPermission = launch.persist ? launch.mode : session.permission_mode
-    const recoveryId = turnRow?.client_message_id?.startsWith("limit-recovery/") ? turnRow.client_message_id : undefined
     const receipt = recoveryId && this.store.getSend({ sessionId, deviceId: "daemon:limit", clientMessageId: recoveryId, requestHash: "" })
     const accepted = receipt ? JSON.parse(receipt.result).recovery as { agent: string; model: string } | undefined : undefined
     const requireRecoveryOwner = (current: SessionRow | null) => {
@@ -277,9 +308,9 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
         const latest = this.store.getSession(sessionId)
         requireRecoveryOwner(latest)
         if (!latest || !ownsExecution() || latest.agent !== session.agent || latest.generation !== session.generation
-          || latest.permission_mode !== launchPermission || latest.cwd !== session.cwd || latest.model !== session.model
-          || latest.effort !== session.effort || latest.speed !== session.speed || latest.context_window !== session.context_window
-          || (this.agentFlags(session.agent)?.usesLegacyDefaultModel && !session.model && this.store.getMeta("default_model") !== fallbackModel)) {
+          || latest.permission_mode !== launchPermission || latest.cwd !== session.cwd || latest.model !== expectedModel
+          || latest.effort !== expectedEffort || latest.speed !== session.speed || latest.context_window !== session.context_window
+          || (this.agentFlags(session.agent)?.usesLegacyDefaultModel && !expectedModel && this.store.getMeta("default_model") !== fallbackModel)) {
           throw Object.assign(new Error("Session settings changed while the agent was starting; resend with the current settings"), { code: "conflict" })
         }
         if (!generationClaimed && turnRow?.generation_delivery === "pending") {
@@ -291,9 +322,31 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
       ...(continuation ? { continuation: { key: continuation.key, delivery: continuation.delivery } } : {}),
       emit: (event) => {
         if (!ownsExecution()) return undefined
+        if (event.type === "selectionNormalized") {
+          if (!recoveryId) {
+            const latest = this.store.getSession(sessionId)
+            if (latest && latest.model === expectedModel && latest.effort === expectedEffort) {
+              const nextModel = event.model ?? expectedModel
+              const nextEffort = event.effort ?? expectedEffort
+              if (nextModel !== expectedModel || nextEffort !== expectedEffort) {
+                const patched = this.store.patchSession(sessionId, {
+                  ...(nextModel !== expectedModel ? { model: nextModel } : {}),
+                  ...(nextEffort !== expectedEffort ? { effort: nextEffort } : {}),
+                })
+                if (patched) {
+                  expectedModel = patched.model
+                  expectedEffort = patched.effort
+                  turn.model = patched.model || fallbackModel || ""
+                  this.notifySession(sessionId)
+                }
+              }
+            }
+          }
+          return undefined
+        }
         if (event.type === "tool" && !snapshotDone) snapshotLate = true
         // A report arriving after the user changed model / effort belongs to the choice this turn started with.
-        if (event.type === "effective") event = { ...event, choice: { agent: session.agent, model: session.model, effort: session.effort } }
+        if (event.type === "effective") event = { ...event, choice: { agent: session.agent, model: expectedModel, effort: expectedEffort } }
         return this.handleEvent(sessionId, turn, event, openReasoning, identity ?? undefined)
       },
       askPermission: (request, withdraw) =>
@@ -458,6 +511,7 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     })
     survive("flushing the stream", () => this.flushStream(sessionId))
     survive("dropping the stream", () => this.dropStream(sessionId))
+    this.preview.clearSessionScanOffsets(sessionId)
     if (scan && turnCwd && !scan.isEmpty) await this.attachTurnImages(sessionId, turnRow?.id ?? crypto.randomUUID(), scan, turnCwd)
     survive("cancelling open approvals", () => this.rejectPendingFor(sessionId))
     if (this.aborts.get(sessionId) === abort) {
@@ -476,7 +530,17 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
       })
     }
     this.terminalReceipts.delete(sessionId)
-    logActivity(this, sessionId)
+    let endedBy: string = signal.aborted ? "interrupted" : settled ? outcome.phase : "done"
+    if (turnRow) {
+      try {
+        const rawTerm = this.store.getTurn(turnRow.id)?.termination
+        if (rawTerm) {
+          const parsed = JSON.parse(rawTerm) as { cause?: string }
+          if (parsed.cause) endedBy = parsed.cause
+        }
+      } catch {}
+    }
+    logActivity(this, sessionId, endedBy)
     this.health.delete(sessionId)
     if (!signal.aborted && !settled) outcome = { phase: "done", result: this.assistantSentence(sessionId) }
     if (turnRow && !signal.aborted && outcome.phase === "done") {
@@ -509,7 +573,8 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     this.steps.delete(sessionId)
     // The lock screen waits for the changes: the card and the notice both show them.
     this.emitStatus(sessionId, "idle", { holdLive: true })
-    // The turn's rows are flushed; read before a queued message adds the next prompt.
+    // The turn's rows are flushed; clear live-tail throttle so the final turn-end tail fires immediately.
+    this.lastLiveTailAt.delete(sessionId)
     this.pushTail(sessionId)
     this.agentSpoke.delete(sessionId)
     this.followUpDue.delete(sessionId)
@@ -642,17 +707,24 @@ export async function toolOwnership(this: SessionServiceHost, sessionId: string,
   const paths = [...new Set([...ownPaths, ...otherPaths])]
   const canonical = new Map<string, string>()
   let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
   // This runs after settlement. Bound the whole lookup; unresolved paths keep their lexical form.
-  const resolvePaths = (async () => {
-    for (const path of paths) {
-      const result = await canonicalPath(path)
-      if (!timer) break
-      canonical.set(path, result)
-    }
-  })()
-  await Promise.race([resolvePaths, new Promise<void>((done) => { timer = setTimeout(done, 1000) })])
+  const resolvePaths = mapConcurrent(paths, 12, async (path) => {
+    if (timedOut) return
+    const result = await canonicalPath(path)
+    if (!timedOut) canonical.set(path, result)
+  })
+  await Promise.race([
+    resolvePaths,
+    new Promise<void>((done) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        done()
+      }, 1000)
+    }),
+  ])
   clearTimeout(timer)
-  timer = undefined
+  timedOut = true
   const resolved = (entries: ReadonlySet<string>) => new Set([...entries].map((path) => canonical.get(path) ?? path))
   return { windows: [...track.windows.values()], named: resolved(ownPaths), others: resolved(otherPaths), shell: track.shell }
 }
@@ -1077,7 +1149,10 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
   if (handled) this.backgroundTasks.set(sessionId, handled)
   const health = this.health.get(sessionId)
   const stage = progressStage(event)
-  if (health && stage) progressed(this, sessionId, health, stage)
+  if (health && stage) {
+    const midSentence = event.type === "text" && stage === "writing" ? isMidSentenceTail(event.text) : undefined
+    progressed(this, sessionId, health, stage, midSentence)
+  }
   if (health && (event.type === "text" || event.type === "reasoning" || event.type === "tool" || event.type === "plan")) {
     if (!health.pendingFinalization) {
       health.terminalStatus = undefined
@@ -1146,6 +1221,8 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
     case "effective":
       recordEffective(this, sessionId, event)
       return
+    case "selectionNormalized":
+      return
     case "steer": {
       const session = this.store.getSession(sessionId)
       if (!session) return
@@ -1169,7 +1246,7 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
     case "text":
       if (event.notice !== true) {
         this.turnTools.get(sessionId)?.images.noteText(event.id, event.text)
-        this.preview.noteSessionOutput(sessionId, event.text)
+        this.preview.noteSessionOutput(sessionId, event.text, event.id)
       }
       this.streamText(sessionId, event.id, event.text, event.notice === true, event.copy, event.replyChoices, event.phase, event.replyGroupId, event.replyQuestion, event.replyQuestions)
       return
@@ -1196,7 +1273,10 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
         status: normalized.status,
       }
       if (normalized.output !== undefined) {
-        this.preview.noteSessionOutput(sessionId, normalized.output)
+        const previewSample = normalized.output.length > 32_768
+          ? `${normalized.output.slice(0, 16_384)}\n${normalized.output.slice(-16_384)}`
+          : normalized.output
+        this.preview.noteSessionOutput(sessionId, previewSample)
         tool.output = truncateUtf8(normalized.output, TOOL_OUTPUT_LIMIT)
         if (tool.output !== normalized.output) tool.outputTruncated = true
       }
@@ -1350,8 +1430,8 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
       })
       const session = this.store.getSession(sessionId)
       if (!session || !event.nativeId) return
-      // The session that just opened named its models: keep them.
-      if (this.adapters.get(session.agent)?.prepareModels) void this.agentModels(session.agent).catch(() => undefined)
+      // The session that just opened named its models: keep them immediately (bypass 60s TTL).
+      if (this.adapters.get(session.agent)?.prepareModels) void this.agentModels(session.agent, true).catch(() => undefined)
       if (session.native_id === event.nativeId) {
         if (event.rewindApplied) this.store.clearNativeResumeAt(sessionId, event.nativeId, event.rewindApplied)
         return

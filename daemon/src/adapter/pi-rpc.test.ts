@@ -614,3 +614,58 @@ test("a quiet approval wait survives repeated hard-memory samples", async () => 
   }
   expect(terminals(events).at(-1)?.terminalStatus).toBe("completed")
 })
+
+test("listModels coalesces overlapping probes and forgetDetect resets in-flight coalescing", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-pi-coalesce-")))
+  const countFile = join(dir, "count.txt")
+  const gateFile = join(dir, "gate.txt")
+  writeFileSync(countFile, "0")
+  const script = join(dir, "slow-pi.ts")
+  writeFileSync(
+    script,
+    `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const gateFile = ${JSON.stringify(gateFile)};
+const n = Number(readFileSync(countFile, "utf8")) + 1;
+writeFileSync(countFile, String(n));
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "get_state") {
+      while (!existsSync(gateFile)) await Bun.sleep(5);
+      send({ id: msg.id, type: "response", command: "get_state", success: true, data: { model: { provider: "p", id: "m-" + n }, thinkingLevel: "high" } });
+    } else if (msg.type === "get_available_models") {
+      send({ id: msg.id, type: "response", command: "get_available_models", success: true, data: { models: [{ provider: "p", id: "m-" + n, name: "M " + n, reasoning: true }] } });
+    }
+  }
+}
+`,
+  )
+  const adapter = createPiAdapter({ spec, command: [process.execPath, script] })
+  cleanup.push(async () => {
+    await adapter.dispose?.()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const first = adapter.listModels!()
+  const second = adapter.listModels!()
+  while (Number(readFileSync(countFile, "utf8")) < 1) await Bun.sleep(5)
+  expect(Number(readFileSync(countFile, "utf8"))).toBe(1)
+
+  adapter.forgetDetect!()
+  const afterForget = adapter.listModels!()
+  while (Number(readFileSync(countFile, "utf8")) < 2) await Bun.sleep(5)
+  writeFileSync(gateFile, "go")
+  const [a, b, c] = await Promise.all([first, second, afterForget])
+  expect(a.map((m) => m.id)).toEqual(["p/m-1"])
+  expect(b.map((m) => m.id)).toEqual(["p/m-1"])
+  expect(c.map((m) => m.id)).toEqual(["p/m-2"])
+  expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+})

@@ -29,6 +29,33 @@ export function imageMagic(bytes: Uint8Array): ImageMediaType | null {
 }
 
 /** `result` on a completed imageGeneration item: a base64 string or a base64 data URL. Anything else is not pixels. */
+function validateBase64Payload(payload: string): string | null {
+  let hasWhitespace = false
+  let nonWs = 0
+  let padCount = 0
+  let seenPad = false
+  for (let i = 0; i < payload.length; i += 1) {
+    const c = payload.charCodeAt(i)
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
+      hasWhitespace = true
+      continue
+    }
+    if (c === 61) {
+      seenPad = true
+      padCount += 1
+      if (padCount > 2) return null
+      nonWs += 1
+      continue
+    }
+    if (seenPad) return null
+    const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 47
+    if (!ok) return null
+    nonWs += 1
+  }
+  if (nonWs < 8 || nonWs % 4 !== 0) return null
+  return hasWhitespace ? payload.replace(/\s+/g, "") : payload
+}
+
 export function bytesFromImageResult(result: unknown): Uint8Array | null {
   if (typeof result !== "string") return null
   const trimmed = result.trim()
@@ -39,10 +66,9 @@ export function bytesFromImageResult(result: unknown): Uint8Array | null {
     if (!marker || !/^data:[^,]*;base64,/i.test(trimmed)) return null
     payload = trimmed.slice(marker[0].length)
   }
-  const compact = payload.replace(/\s+/g, "")
-  if (compact.length < 8 || compact.length % 4 !== 0) return null
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null
-  const decoded = Buffer.from(compact, "base64")
+  const valid = validateBase64Payload(payload)
+  if (!valid) return null
+  const decoded = Buffer.from(valid, "base64")
   return decoded.length > 0 ? new Uint8Array(decoded) : null
 }
 

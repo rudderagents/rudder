@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
-import { classifyAgentFailure, loginCommand, stderrTail, unavailableCode } from "./adapter/agent-error"
+import { classifyAgentFailure, loginCommand, parseResetInDurationMs, stderrTail, unavailableCode } from "./adapter/agent-error"
 import { codexErrorInfo } from "./adapter/codex"
 import { createFakeAdapter } from "./adapter/fake"
 import type { Frame } from "./protocol"
@@ -25,6 +25,58 @@ describe("classifyAgentFailure", () => {
       resetsAt: 1761944400_000,
     })
     expect(classifyAgentFailure("codex", "You've hit your usage limit.")).toEqual({ code: "usage_limit" })
+  })
+
+  test("relative 'Resets in' durations resolve to resetsAt without false positives", () => {
+    const now = 1_800_000_000_000
+    expect(
+      classifyAgentFailure(
+        "antigravity",
+        "Antigravity: Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 20h31m42s.",
+        now,
+      ),
+    ).toEqual({
+      code: "usage_limit",
+      resetsAt: now + (20 * 3600 + 31 * 60 + 42) * 1000,
+    })
+    expect(
+      classifyAgentFailure(
+        "antigravity",
+        "Antigravity: 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h36m51s.",
+        now,
+      ),
+    ).toEqual({
+      code: "usage_limit",
+      resetsAt: now + (3600 + 36 * 60 + 51) * 1000,
+    })
+    expect(classifyAgentFailure("antigravity", "Individual quota reached. Resets in 73h", now)).toEqual({
+      code: "usage_limit",
+      resetsAt: now + 73 * 3_600_000,
+    })
+    expect(classifyAgentFailure("antigravity", "Quota exceeded. Resets in 2d 3h 15m.", now)).toEqual({
+      code: "usage_limit",
+      resetsAt: now + (2 * 86_400 + 3 * 3600 + 15 * 60) * 1000,
+    })
+    expect(parseResetInDurationMs("Quota reached. Resets in 0s.")).toBeUndefined()
+    expect(classifyAgentFailure("antigravity", "Quota reached. Resets in 0s.", now)).toEqual({ code: "usage_limit" })
+    expect(parseResetInDurationMs("Quota reached. Resets in 5 minutes")).toBeUndefined()
+    expect(classifyAgentFailure("antigravity", "Quota reached. Resets in 5 minutes", now)).toEqual({ code: "usage_limit" })
+    expect(parseResetInDurationMs("Quota reached. Resets in 1h 5minutes.")).toBeUndefined()
+    expect(parseResetInDurationMs("Quota reached. Resets in 1h 2h.")).toBeUndefined()
+    expect(parseResetInDurationMs("Quota reached. Resets in 400d.")).toBeUndefined()
+    expect(parseResetInDurationMs(`Quota reached. Resets in ${"9".repeat(30)}h.`)).toBeUndefined()
+    expect(parseResetInDurationMs("Quota reached. Resets in -5m.")).toBeUndefined()
+    expect(parseResetInDurationMs("Quota reached. Resets in 5ms.")).toBeUndefined()
+    expect(parseResetInDurationMs("Quota reached. Resets in 2H 15M.")).toBe((2 * 3600 + 15 * 60) * 1000)
+    expect(classifyAgentFailure("antigravity", "Your quota has been reached. Resets in 2h.", now)).toEqual({
+      code: "usage_limit",
+      resetsAt: now + 2 * 3_600_000,
+    })
+    expect(classifyAgentFailure("antigravity", "Rate limit has been exceeded.", now)).toEqual({ code: "usage_limit" })
+    expect(classifyAgentFailure("antigravity", "Antigravity: Unauthenticated")).toEqual({
+      code: "auth_required",
+      command: "agy acp --login",
+    })
   })
 
   test("a signed-out agent names its login command when it is certain", () => {

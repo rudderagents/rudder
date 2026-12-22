@@ -351,10 +351,13 @@ export class ProcessWatchdog {
   private readonly sampleHostPressure: () => Promise<HostMemoryPressure>
   private readonly totalMemoryBytes: () => number
   private readonly intervalMs: number
+  private readonly idleIntervalMs: number
+  private readonly hasExplicitInterval: boolean
   private readonly now: () => number
   private readonly onTickError?: (error: unknown) => void
   private readonly hardBreaches = new Map<number, number>()
-  private timer: ReturnType<typeof setInterval> | undefined
+  private timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval> | undefined
+  private timerDelayMs = 0
   private ticking = false
   private stopped = false
 
@@ -363,25 +366,71 @@ export class ProcessWatchdog {
     this.samplePs = options.samplePs ?? (() => sampleSystemPs())
     this.sampleHostPressure = options.sampleHostPressure ?? (() => sampleHostMemoryPressure())
     this.totalMemoryBytes = options.totalMemoryBytes ?? totalmem
+    this.hasExplicitInterval = options.intervalMs !== undefined
     this.intervalMs = options.intervalMs ?? DEFAULT_RUNTIME_POLICY.watchdogIntervalMs
+    this.idleIntervalMs = this.hasExplicitInterval ? this.intervalMs : 5 * 60_000
     this.now = options.now ?? Date.now
     this.onTickError = options.onTickError
   }
 
-  start() {
-    if (this.timer || this.stopped) return
-    this.timer = setInterval(() => {
+  private hasLiveProcesses(): boolean {
+    for (const adapter of this.adapters()) {
+      if ((adapter.processStats?.()?.length ?? 0) > 0) return true
+      if ((adapter.processes?.()?.length ?? 0) > 0) return true
+    }
+    return false
+  }
+
+  private clearTimer() {
+    if (!this.timer) return
+    if (this.hasExplicitInterval) clearInterval(this.timer)
+    else clearTimeout(this.timer)
+    this.timer = undefined
+    this.timerDelayMs = 0
+  }
+
+  private scheduleNext(delayMs: number) {
+    if (this.stopped || this.hasExplicitInterval) return
+    if (this.timer && this.timerDelayMs === delayMs) return
+    this.clearTimer()
+    this.timerDelayMs = delayMs
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      this.timerDelayMs = 0
       void this.tick().catch((error) => {
         this.onTickError?.(error)
       })
-    }, this.intervalMs)
+    }, delayMs)
     this.timer.unref?.()
+  }
+
+  /** Lazily wakes the watchdog when a live process starts or activity resumes. */
+  wake() {
+    if (this.stopped || this.hasExplicitInterval) return
+    if (!this.timer || this.timerDelayMs > this.intervalMs) {
+      this.scheduleNext(this.intervalMs)
+    }
+  }
+
+  start() {
+    if (this.timer || this.stopped) return
+    if (this.hasExplicitInterval) {
+      this.timer = setInterval(() => {
+        void this.tick().catch((error) => {
+          this.onTickError?.(error)
+        })
+      }, this.intervalMs)
+      this.timerDelayMs = this.intervalMs
+      this.timer.unref?.()
+      return
+    }
+    // Production mode stays dormant until a live process exists (avoiding empty 60 s wakeups).
+    if (this.hasLiveProcesses()) this.scheduleNext(this.intervalMs)
   }
 
   stop() {
     this.stopped = true
-    if (this.timer) clearInterval(this.timer)
-    this.timer = undefined
+    this.clearTimer()
   }
 
   async tick(): Promise<void> {
@@ -413,6 +462,7 @@ export class ProcessWatchdog {
       }
       if (entries.length === 0) {
         this.hardBreaches.clear()
+        if (!this.hasExplicitInterval) this.clearTimer()
         return
       }
       for (const pid of this.hardBreaches.keys()) {
@@ -524,6 +574,15 @@ export class ProcessWatchdog {
           if (outcome === "closed" || outcome === "missing" || outcome === undefined) {
             totalRssBytes = Math.max(0, totalRssBytes - candidate.rssBytes)
           }
+        }
+      }
+      if (!this.hasExplicitInterval && !this.stopped) {
+        const allIdle = tracked.length > 0 && tracked.every((item) => item.recycled || (!item.stat.busy && !item.stat.draining))
+        const remainingLive = tracked.some((item) => !item.recycled)
+        if (!remainingLive && entries.every((e) => tracked.some((t) => t.stat.pid === e.stat.pid && t.recycled))) {
+          this.clearTimer()
+        } else {
+          this.scheduleNext(allIdle && hostPressure === "normal" && this.hardBreaches.size === 0 ? this.idleIntervalMs : this.intervalMs)
         }
       }
     } finally {

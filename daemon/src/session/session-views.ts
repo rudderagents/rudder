@@ -35,6 +35,7 @@ export async function hello(this: SessionServiceHost, deviceKey?: string) {
   const agents = await this.agentList("prefer-cache")
   this.publishedAgents = JSON.stringify(agents)
   void this.refreshAgents()
+  const device = deviceKey ? this.store.deviceByKey(deviceKey) : null
   return {
     ok: true,
     agent: "claude",
@@ -51,8 +52,11 @@ export async function hello(this: SessionServiceHost, deviceKey?: string) {
     questionAnswerSpec: 1,
     sendEpoch: this.sendEpoch,
     senderId: this.senderId(deviceKey),
-    // r68 0-2: whether this machine still holds the phone's push ticket; the phone registers again when it does not.
-    push: { registered: Boolean(deviceKey && this.store.deviceByKey(deviceKey)?.push_token) },
+    // r68 0-2: whether this machine still holds the phone's push ticket and push-to-start token.
+    push: {
+      registered: Boolean(device?.push_token),
+      liveStartRegistered: Boolean(device?.live_start),
+    },
     // takes `liveActivity.register {scope: "computer"}`. An older rudderd omits it and the phone keeps one card
     // per session.
     ...(this.hooks.card ? { liveCard: true } : {}),
@@ -94,7 +98,7 @@ export function machine(this: SessionServiceHost) {
     turnLimitHandoff: true,
     autoResumeLimits: this.settingOn("auto_resume_limits"),
     continueAfterRestart: this.settingOn("continue_after_restart"),
-    localPreviewEnabled: this.store.getMeta("local_preview_enabled") !== "0",
+    localPreviewEnabled: this.preview.isEnabled(),
   }
 }
 

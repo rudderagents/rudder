@@ -155,6 +155,8 @@ export type AgentEvent =
   | { type: "steer"; result: "ok" | "missing" }
   // The agent refused a reasoning effort for this model (Copilot claude-sonnet-5.5); the daemon remembers it.
   | { type: "effortRefused"; model: string }
+  // The adapter normalized a legacy/flattened model id or incompatible cross-model effort before running the turn.
+  | { type: "selectionNormalized"; model?: string; effort?: string }
   // What the session really runs with, as the agent reported it (Claude get_settings, Codex thread replies, ACP config
   // options). `model` is an id of the agent's own list when the adapter can map it; `modelLabel` its display name when
   // the adapter knows one the list does not. effective-settings.ts persists it beside the user's choice.
@@ -340,6 +342,12 @@ export type AgentSpec = {
   minimumVersion?: string
   monogram?: string
   brandColorHint?: AgentBrandColorHint
+}
+
+export type NormalizedModelSelection = {
+  model: string
+  effort?: string
+  changed: boolean
 }
 
 export type AgentModel = {
@@ -533,6 +541,16 @@ export type AgentAdapter = {
   upgradeCommand?(): string | undefined
   prepareModels?(ctx: WarmContext): Promise<{ nativeId: string; models: AgentModel[] }>
   listModels?(): Promise<AgentModel[]>
+  /** Drops or rejects poisoned entries persisted in `model_catalog:<agent>` before restoring them. */
+  sanitizeSavedCatalog?(models: AgentModel[]): AgentModel[]
+  /** True when an empty `listModels()` array reflects an authoritative empty configuration (e.g. zero connected providers). */
+  emptyCatalogIsAuthoritative?: boolean
+  /** Rewrites legacy/flattened model ids (e.g. Antigravity `<model>-<effort>`) into canonical `{ model, effort }`. */
+  normalizeModelSelection?(
+    model: string,
+    effort: string | undefined,
+    catalog?: readonly AgentModel[],
+  ): NormalizedModelSelection | undefined
   // What a new session in `cwd` would run with when the user leaves model and effort unset, read from the agent's own
   // configuration (Codex config/read, Claude get_settings on a probe). Undefined: the agent has nothing to say beyond
   // its model list. effective-settings.ts caches it by (agent, cwd, effectiveConfigPaths mtimes).

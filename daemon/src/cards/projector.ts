@@ -512,19 +512,27 @@ export function fitPushPayload(payload: PushPayload): Buffer {
   if (current.q) current.q = capPushQuestion(current.q)
   if (current.command !== undefined) current.command = clipPushText(current.command, PUSH_MAX_TITLE_CHARS)
   if (current.sessions) current.sessions = current.sessions.map((entry) => ({ ...entry, title: clipPushText(entry.title, PUSH_MAX_TITLE_CHARS) }))
-  const size = () => Buffer.byteLength(JSON.stringify(current), "utf8")
+  let cachedJson = JSON.stringify(current)
+  let cachedBytes = Buffer.byteLength(cachedJson, "utf8")
+  if (cachedBytes <= PUSH_MAX_PLAINTEXT_BYTES) return Buffer.from(cachedJson, "utf8")
+  const setCurrent = (next: PushPayload) => {
+    if (next === current) return
+    current = next
+    cachedJson = JSON.stringify(current)
+    cachedBytes = Buffer.byteLength(cachedJson, "utf8")
+  }
   const step = (apply: () => PushPayload) => {
-    if (size() > PUSH_MAX_PLAINTEXT_BYTES) current = apply()
+    if (cachedBytes > PUSH_MAX_PLAINTEXT_BYTES) setCurrent(apply())
   }
   // The copy repeats the body in parts; past the limit the body alone says it.
-  if (size() > PUSH_MAX_PLAINTEXT_BYTES && current.copy !== undefined) {
+  if (cachedBytes > PUSH_MAX_PLAINTEXT_BYTES && current.copy !== undefined) {
     const { copy: _dropped, ...rest } = current
-    current = rest
+    setCurrent(rest)
   }
-  while (size() > PUSH_MAX_PLAINTEXT_BYTES) {
+  while (cachedBytes > PUSH_MAX_PLAINTEXT_BYTES) {
     const count = countCodePoints(current.body)
     if (count <= 1) break
-    current = { ...current, body: clipPushText(current.body, Math.floor(count * 0.8)) }
+    setCurrent({ ...current, body: clipPushText(current.body, Math.floor(count * 0.8)) })
   }
   step(() => {
     if (current.firstPrompt === undefined) return current
@@ -539,16 +547,16 @@ export function fitPushPayload(payload: PushPayload): Buffer {
   if (current.q) {
     let q = current.q
     for (const qStep of PUSH_QUESTION_BACKOFF_STEPS) {
-      if (size() <= PUSH_MAX_PLAINTEXT_BYTES) break
+      if (cachedBytes <= PUSH_MAX_PLAINTEXT_BYTES) break
       q = qStep(q)
-      current = { ...current, q }
+      setCurrent({ ...current, q })
     }
   }
   // A doneBatch lists up to five session titles: long ones are cut further rather than the whole notice lost.
-  for (let chars = 60; current.sessions && size() > PUSH_MAX_PLAINTEXT_BYTES && chars >= 8; chars = Math.floor(chars / 2)) {
-    current = { ...current, sessions: current.sessions.map((entry) => ({ ...entry, title: clipPushText(entry.title, chars) })) }
+  for (let chars = 60; current.sessions && cachedBytes > PUSH_MAX_PLAINTEXT_BYTES && chars >= 8; chars = Math.floor(chars / 2)) {
+    setCurrent({ ...current, sessions: current.sessions.map((entry) => ({ ...entry, title: clipPushText(entry.title, chars) })) })
   }
-  if (current.command !== undefined && size() > PUSH_MAX_PLAINTEXT_BYTES) current = { ...current, command: clipPushText(current.command, 60) }
+  if (current.command !== undefined && cachedBytes > PUSH_MAX_PLAINTEXT_BYTES) setCurrent({ ...current, command: clipPushText(current.command, 60) })
 
   for (const limit of [40, 16]) {
     step(() => ({ ...current, title: clipPushText(current.title, limit) }))
@@ -596,10 +604,10 @@ export function fitPushPayload(payload: PushPayload): Buffer {
       return value === undefined ? current : { ...current, [field]: clipPushText(value, limit) }
     })
   }
-  while (current.sessions && current.sessions.length > 0 && size() > PUSH_MAX_PLAINTEXT_BYTES) {
-    current = { ...current, sessions: current.sessions.slice(0, current.sessions.length - 1) }
+  while (current.sessions && current.sessions.length > 0 && cachedBytes > PUSH_MAX_PLAINTEXT_BYTES) {
+    setCurrent({ ...current, sessions: current.sessions.slice(0, current.sessions.length - 1) })
   }
-  const encoded = Buffer.from(JSON.stringify(current), "utf8")
+  const encoded = Buffer.from(cachedJson, "utf8")
   if (encoded.byteLength > PUSH_MAX_PLAINTEXT_BYTES) throw new Error(`push payload is ${encoded.byteLength} bytes even without a body`)
   return encoded
 }

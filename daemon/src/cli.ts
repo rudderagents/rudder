@@ -621,7 +621,9 @@ function failed(deps: LocalDeps, name: string, error: unknown): number {
 
 type RelayReport = { mode?: unknown; bases?: unknown; links?: unknown }
 
-/** One status line per relay node: `host  state  96 ms`, or `host  state  last close 1006 reason` when it has no round trip. */
+const NEAR_APAC_COUNTRIES = new Set(["CN", "HK", "MO", "TW", "JP", "KR", "SG", "MY", "TH", "VN", "PH"])
+
+/** One status line per relay node: `host  state  96 ms`, with egress country and detour hint when applicable. */
 function relayLinkLines(links: unknown): string[] {
   if (!Array.isArray(links)) return []
   const lines: string[] = []
@@ -629,13 +631,27 @@ function relayLinkLines(links: unknown): string[] {
     if (typeof item?.base !== "string" || typeof item.state !== "string") continue
     const host = item.base.replace(/^wss?:\/\//, "").replace(/\/+$/, "")
     const close = item.lastClose as { code?: unknown; reason?: unknown } | null | undefined
+    const rtt = typeof item.rttMs === "number" ? Math.round(item.rttMs) : null
+    const country = typeof item.peerCountry === "string" && /^[A-Z]{2}$/.test(item.peerCountry) ? item.peerCountry : null
+    const region = typeof item.nodeRegion === "string" ? item.nodeRegion.toUpperCase() : null
     const detail =
-      typeof item.rttMs === "number"
-        ? `${Math.round(item.rttMs)} ms`
+      rtt !== null
+        ? `${rtt} ms${country ? ` (egress ${country})` : ""}`
         : close && typeof close.code === "number"
           ? `last close ${close.code}${typeof close.reason === "string" && close.reason ? ` ${close.reason}` : ""}`
-          : ""
+          : country
+            ? `egress ${country}`
+            : ""
     lines.push(`${host}  ${item.state}${detail ? `  ${detail}` : ""}`)
+    if (
+      rtt !== null &&
+      rtt >= 180 &&
+      country &&
+      (region === "HK" || region === "APAC") &&
+      !NEAR_APAC_COUNTRIES.has(country)
+    ) {
+      lines.push(`  hint: detour via ${country} detected; bypass ${host} in proxy/VPN: DOMAIN,${host},DIRECT`)
+    }
   }
   return lines
 }

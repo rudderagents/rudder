@@ -3,6 +3,7 @@ import { isBinaryFrame } from "../binary-frame"
 import { DEFLATE, SecureChannel } from "./frame"
 import { closePayload, encodeMux, type OpenInfo, RelayClose } from "./mux"
 import { NoiseHandshake, pairingPsk, relayPrologue, relayPsk } from "./noise"
+import type { Lane, SocketPriorityQueue } from "./priority-queue"
 import type { WatchHttpFrame, WatchHttpResult, WatchPairFrame, WatchPairResult } from "../watch/relay-envelope"
 
 /**
@@ -28,6 +29,8 @@ export type ClientData = {
   deflate?: boolean
   /** The phone negotiated `binaryFrames` over a relay or chunked direct socket (`binary-frame.ts`). */
   binaryFrames?: boolean
+  /** The phone negotiated `muxLanes` over a relay connection (`priority-queue.ts`). */
+  muxLanes?: boolean
 }
 
 /** What a relay connection needs from the server. */
@@ -84,6 +87,7 @@ export class RelayConn {
   readonly replayResumeBytes: number
   private handshake: NoiseHandshake | null = null
   private channel: SecureChannel | null = null
+  private muxQueue: SocketPriorityQueue | null = null
   /** The phone's first transport message decrypted; until then this is a handshake anyone could have replayed. */
   private confirmed = false
   private confirmTimer: ReturnType<typeof setTimeout> | null = null
@@ -233,6 +237,36 @@ export class RelayConn {
     return this.sealAndSend(bytes, DEFLATE)
   }
 
+  /** Attaches the 3-lane priority queue once `hello` negotiates `muxLanes`. */
+  attachMuxQueue(queue: SocketPriorityQueue | null): void {
+    this.muxQueue = queue
+  }
+
+  /** Enqueues plaintext bytes on a negotiated `muxLanes` queue without pre-encrypting. */
+  sendMux(bytes: Buffer, flags: number, lane: Lane): boolean {
+    if (!this.isReady || !this.muxQueue || this.muxQueue.isDropped) return false
+    void this.muxQueue.enqueue(bytes, flags, lane)
+    return !this.muxQueue.isDropped
+  }
+
+  /** Seals and emits one pre-flagged plaintext chunk strictly in nonce order (`SocketPriorityQueue`). */
+  sendPlaintextChunk(chunk: Buffer): boolean {
+    if (!this.isReady) return false
+    let accepted: boolean
+    try {
+      const message = this.channel!.sealChunk(chunk)
+      accepted = this.out(encodeMux("data", this.connId, message))
+    } catch {
+      this.close(RelayClose.backpressure, "send failed")
+      return false
+    }
+    if (accepted === false) {
+      this.close(RelayClose.backpressure, "send buffer full")
+      return false
+    }
+    return true
+  }
+
   private sealAndSend(frame: string | Buffer, flags: number): number {
     if (!this.isReady) return 0
     let sent = 0
@@ -288,6 +322,8 @@ export class RelayConn {
     if (this.confirmTimer) clearTimeout(this.confirmTimer)
     this.confirmTimer = null
     this.finished = true
+    this.muxQueue?.drop()
+    this.muxQueue = null
     this.channel?.close()
     this.channel = null
     this.handshake?.close()

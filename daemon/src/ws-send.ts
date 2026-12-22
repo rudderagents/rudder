@@ -3,6 +3,7 @@ import { deflateRaw, deflateRawSync } from "node:zlib"
 import { isRustWireEnabled, rustDeflateRaw } from "./native/rust-bridge"
 import type { Frame } from "./protocol"
 import { CHUNK_BYTES, chunkFrame, DEFLATE, MAX_FRAME_BYTES } from "./relay/frame"
+import type { Lane } from "./relay/priority-queue"
 
 const deflateRawAsync = promisify(deflateRaw)
 const DEFLATE_LEVEL = 1
@@ -136,6 +137,8 @@ export type GuardedSocket = {
   sendDeflated?(bytes: Buffer): unknown
   /** A relayed connection: seals a complete `\0RB1` binary attachment frame with flag 0. */
   sendBinaryFrame?(bytes: Buffer): unknown
+  /** A relayed connection with `muxLanes`: enqueues plaintext bytes onto a priority lane. */
+  sendMux?(bytes: Buffer, flags: number, lane: Lane): boolean
   close?(code?: number, reason?: string): void
   getBufferedAmount?(): number
   /**
@@ -151,7 +154,7 @@ export type GuardedSocket = {
    * `chunked`: the phone sent `X-Rudder-Chunks: 1` when it opened the socket. `deflate`: its hello negotiated
    * `deflate`, so it inflates frames flagged DEFLATE.
    */
-  readonly data?: { readonly chunked?: boolean; readonly deflate?: boolean; readonly binaryFrames?: boolean }
+  readonly data?: { readonly chunked?: boolean; readonly deflate?: boolean; readonly binaryFrames?: boolean; readonly muxLanes?: boolean }
 }
 
 const backlogged = new WeakMap<object, number>()
@@ -202,6 +205,7 @@ export function replayNeedsDrain(socket: GuardedSocket, raw: string | number, al
 export type ReplaySendOptions = {
   /** An allowlisted frame (`compressibleEvent`) to a socket that negotiated deflate goes DEFLATE-flagged. */
   compress?: boolean
+  lane?: Lane
   sleep?: (ms: number) => Promise<void>
   now?: () => number
   maxWaitMs?: number
@@ -254,8 +258,8 @@ function binaryMessagesFor(socket: GuardedSocket, bytes: Buffer): Array<Uint8Arr
   return null
 }
 
-export function trySend(socket: GuardedSocket, raw: string, compress = false): SendAttempt {
-  return sendWireMessages(socket, messagesFor(socket, raw, compress))
+export function trySend(socket: GuardedSocket, raw: string, compress = false, lane: Lane = 1): SendAttempt {
+  return trySendPrepared(socket, raw, compress, undefined, lane)
 }
 
 export function trySendPrepared(
@@ -263,12 +267,24 @@ export function trySendPrepared(
   raw: string,
   compress: boolean,
   preparedDeflated: Buffer | null | undefined,
+  lane: Lane = 1,
 ): SendAttempt {
+  if (closing.has(socket)) return { status: "closed" }
+  if (socket.data?.muxLanes && socket.sendMux) {
+    if (compress && socket.data.deflate) {
+      const deflated = preparedDeflated === undefined ? deflateFrame(raw, SYNC_COMPRESS_MAX_BYTES) : preparedDeflated
+      if (deflated) return socket.sendMux(deflated, DEFLATE, lane) ? { status: "ok" } : { status: "closed" }
+    }
+    return socket.sendMux(Buffer.from(raw, "utf8"), 0, lane) ? { status: "ok" } : { status: "closed" }
+  }
   return sendWireMessages(socket, messagesForPrepared(socket, raw, compress, preparedDeflated))
 }
 
-export function trySendBinary(socket: GuardedSocket, bytes: Buffer): SendAttempt {
+export function trySendBinary(socket: GuardedSocket, bytes: Buffer, lane: Lane = 2): SendAttempt {
   if (closing.has(socket)) return { status: "closed" }
+  if (socket.data?.muxLanes && socket.sendMux) {
+    return socket.sendMux(bytes, 0, lane) ? { status: "ok" } : { status: "closed" }
+  }
   const messages = binaryMessagesFor(socket, bytes)
   if (!messages) return { status: "dropped" }
   return sendWireMessages(socket, messages)
@@ -281,8 +297,8 @@ function applyGuardedAttempt(socket: GuardedSocket, attempt: SendAttempt): boole
   return shut(socket, `${attempt.bytes} bytes waiting to be sent`)
 }
 
-export function sendGuarded(socket: GuardedSocket, raw: string, options: { compress?: boolean } = {}): boolean {
-  return applyGuardedAttempt(socket, trySend(socket, raw, options.compress === true))
+export function sendGuarded(socket: GuardedSocket, raw: string, options: { compress?: boolean; lane?: Lane } = {}): boolean {
+  return applyGuardedAttempt(socket, trySend(socket, raw, options.compress === true, options.lane ?? 1))
 }
 
 export function sendPreparedGuarded(
@@ -290,12 +306,13 @@ export function sendPreparedGuarded(
   raw: string,
   compress: boolean,
   preparedDeflated: Buffer | null | undefined,
+  lane: Lane = 1,
 ): boolean {
-  return applyGuardedAttempt(socket, trySendPrepared(socket, raw, compress, preparedDeflated))
+  return applyGuardedAttempt(socket, trySendPrepared(socket, raw, compress, preparedDeflated, lane))
 }
 
-export function sendBinaryGuarded(socket: GuardedSocket, bytes: Buffer): boolean {
-  return applyGuardedAttempt(socket, trySendBinary(socket, bytes))
+export function sendBinaryGuarded(socket: GuardedSocket, bytes: Buffer, lane: Lane = 2): boolean {
+  return applyGuardedAttempt(socket, trySendBinary(socket, bytes, lane))
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
@@ -344,13 +361,14 @@ async function drainAndSend(
  */
 export async function sendReplaying(socket: GuardedSocket, raw: string, options: ReplaySendOptions = {}): Promise<boolean> {
   const compress = options.compress === true
+  const lane = options.lane ?? 1
   const byteLength = Buffer.byteLength(raw, "utf8")
   const preparedDeflated = compress && shouldDeflateAsync(socket, raw) ? await deflateFrameAsync(raw) : undefined
-  return drainAndSend(socket, byteLength, () => trySendPrepared(socket, raw, compress, preparedDeflated), options)
+  return drainAndSend(socket, byteLength, () => trySendPrepared(socket, raw, compress, preparedDeflated, lane), options)
 }
 
 export function sendReplayingBinary(socket: GuardedSocket, bytes: Buffer, options: ReplaySendOptions = {}): Promise<boolean> {
-  return drainAndSend(socket, bytes.byteLength, () => trySendBinary(socket, bytes), options)
+  return drainAndSend(socket, bytes.byteLength, () => trySendBinary(socket, bytes, options.lane ?? 2), options)
 }
 
 /** A whole deflated frame for a relayed socket, which seals and chunks it itself. */

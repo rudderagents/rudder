@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test"
-import { ACTIVITY_LIMITS, beginActivity, judgeActivity, noteProgress, noteRetry, type ActivityGates } from "./turn-activity"
+import {
+  ACTIVITY_LIMITS, beginActivity, isMidSentenceTail, judgeActivity, noteProgress, noteRetry, writingLimitMs, type ActivityGates,
+} from "./turn-activity"
 
 const clear: ActivityGates = { waiting: false, openTools: 0, openBackground: 0, pendingFinalization: false }
-const { writingMs, thinkingMs, retryGraceMs } = ACTIVITY_LIMITS
+const { writingMs, blindMidWritingMs, blindWritingMs, thinkingMs, retryGraceMs } = ACTIVITY_LIMITS
 
 test("a reply that stops mid-text is stalled after the short limit", () => {
   const activity = beginActivity(0)
-  noteProgress(activity, "writing", 1_000)
+  noteProgress(activity, "writing", 1_000, true)
   expect(judgeActivity(activity, clear, 1_000 + writingMs, ACTIVITY_LIMITS)).toBeUndefined()
   expect(judgeActivity(activity, clear, 1_001 + writingMs, ACTIVITY_LIMITS)).toEqual({ state: "stalled" })
 })
@@ -44,7 +46,39 @@ test("a retry shows until progress or its grace passes, then silence counts from
 test("the longest quiet spell of each stage is kept for calibration", () => {
   const activity = beginActivity(0)
   noteProgress(activity, "thinking", 4_000)
-  noteProgress(activity, "writing", 9_000)
-  noteProgress(activity, "writing", 10_000)
+  noteProgress(activity, "writing", 9_000, true)
+  noteProgress(activity, "writing", 10_000, false)
   expect(activity.longest).toEqual({ starting: 4_000, thinking: 5_000, writing: 1_000 })
+  expect(activity.midSentence).toBe(false)
+})
+
+test("isMidSentenceTail classifies prose boundaries in O(1)", () => {
+  expect(isMidSentenceTail("……上的")).toBe(true)
+  expect(isMidSentenceTail("树脂比尼龙脆。底")).toBe(true)
+  expect(isMidSentenceTail("我来写入文件：")).toBe(false)
+  expect(isMidSentenceTail("测试通过。**")).toBe(false)
+  expect(isMidSentenceTail("完成后汇报。\n")).toBe(false)
+  expect(isMidSentenceTail("Done.")).toBe(false)
+  expect(isMidSentenceTail("Working on the")).toBe(true)
+  expect(isMidSentenceTail("   \t ")).toBeUndefined()
+  expect(isMidSentenceTail(`${"x".repeat(100)}。`)).toBe(false)
+  expect(isMidSentenceTail(`${"x".repeat(100)}的`)).toBe(true)
+})
+
+test("mid-sentence whitespace chunks preserve prior midSentence flag and non-writing clears it", () => {
+  const activity = beginActivity(0)
+  noteProgress(activity, "writing", 100, isMidSentenceTail("……上的"))
+  expect(activity.midSentence).toBe(true)
+  expect(writingLimitMs(activity, ACTIVITY_LIMITS, false)).toBe(blindMidWritingMs)
+  expect(writingLimitMs(activity, ACTIVITY_LIMITS, true)).toBe(writingMs)
+
+  noteProgress(activity, "writing", 200, isMidSentenceTail("   "))
+  expect(activity.midSentence).toBe(true)
+
+  noteProgress(activity, "writing", 300, isMidSentenceTail("已完成。"))
+  expect(activity.midSentence).toBe(false)
+  expect(writingLimitMs(activity, ACTIVITY_LIMITS, false)).toBe(blindWritingMs)
+
+  noteProgress(activity, "thinking", 400)
+  expect(activity.midSentence).toBeUndefined()
 })

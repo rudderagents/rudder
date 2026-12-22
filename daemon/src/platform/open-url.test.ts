@@ -8,6 +8,7 @@ test("browser URLs are literal arguments, never interpolated shell commands", ()
   const windows = browserLaunch(url, "win32")
   expect(windows.argv.join(" ")).not.toContain(url)
   expect(windows.environment?.RUDDER_OPEN_URL).toBe(url)
+  expect(browserLaunch("  https://example.test/auth  ", "darwin").argv).toEqual(["open", "https://example.test/auth"])
 })
 
 test("unsupported schemes and embedded credentials never reach a browser", () => {

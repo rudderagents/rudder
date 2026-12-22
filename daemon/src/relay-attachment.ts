@@ -1,5 +1,6 @@
 import { ATTACHMENT_LIMIT_BYTES, tooLarge } from "./attachments"
 import { attachBinaryPayload } from "./binary-frame"
+import { isWorkerPoolEnabled, sharedCpuPool } from "./worker-pool"
 
 /** Largest raw piece the daemon accepts or a phone may ask for. Base64 stays under the 16 MB relay frame. 1.0 apps send 6 MB. */
 export const RELAY_ATTACHMENT_CHUNK_BYTES = 6 * 1024 * 1024
@@ -97,7 +98,7 @@ export class RelayUploadBoard {
     if (name.length > 1024) throw fail("upload name exceeds 1024 characters", "invalid")
     const total = declaredTotal(params.total)
     const offset = integer(params.offset, 0, total, "offset")
-    const chunk = binaryPayload !== undefined ? checkBinaryChunk(binaryPayload, total === 0) : decodeChunk(params.data, total === 0)
+    const chunk = binaryPayload !== undefined ? checkBinaryChunk(binaryPayload, total === 0) : await decodeChunkAsync(params.data, total === 0)
     if (offset + chunk.byteLength > total) throw fail("chunk passes the end of the file", "invalid")
     if (chunk.byteLength > RELAY_ATTACHMENT_CHUNK_BYTES) throw fail("chunk exceeds 6 MB", "invalid")
     const key = `${deviceKey}\n${uploadId}`
@@ -270,21 +271,55 @@ function base64Sextet(code: number): number {
   return code === 43 ? 62 : 63
 }
 
-function decodeChunk(value: unknown, emptyAllowed: boolean): Uint8Array {
-  if (typeof value === "string" && value.length > MAX_CHUNK_TEXT) throw fail("chunk exceeds 6 MB", "invalid")
-  if (typeof value !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length % 4 !== 0) {
-    throw fail("data must be base64", "invalid")
+const WORKER_BASE64_THRESHOLD = 256 * 1024
+
+function isBase64DataChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || (code >= 48 && code <= 57)
+    || code === 43
+    || code === 47
+  )
+}
+
+export function isValidCanonicalBase64(value: string): boolean {
+  const len = value.length
+  if (len === 0) return true
+  if (len % 4 !== 0) return false
+  let pad = 0
+  if (value.charCodeAt(len - 1) === 61) {
+    pad = 1
+    if (value.charCodeAt(len - 2) === 61) pad = 2
   }
+  const bodyEnd = len - pad
+  for (let i = 0; i < bodyEnd; i += 1) {
+    if (!isBase64DataChar(value.charCodeAt(i))) return false
+  }
+  if (pad === 2) return (base64Sextet(value.charCodeAt(len - 3)) & 0x0f) === 0
+  if (pad === 1) return (base64Sextet(value.charCodeAt(len - 2)) & 0x03) === 0
+  return true
+}
+
+export function decodeBase64Strict(value: string, emptyAllowed: boolean): Uint8Array {
+  if (value.length > MAX_CHUNK_TEXT) throw fail("chunk exceeds 6 MB", "invalid")
   if (value.length === 0) {
     if (!emptyAllowed) throw fail("data must be base64", "invalid")
     return new Uint8Array()
   }
-  if (value.endsWith("==")) {
-    if ((base64Sextet(value.charCodeAt(value.length - 3)) & 0x0f) !== 0) throw fail("data must be base64", "invalid")
-  } else if (value.endsWith("=")) {
-    if ((base64Sextet(value.charCodeAt(value.length - 2)) & 0x03) !== 0) throw fail("data must be base64", "invalid")
+  if (!isValidCanonicalBase64(value)) {
+    throw fail("data must be base64", "invalid")
   }
   return Buffer.from(value, "base64")
+}
+
+async function decodeChunkAsync(value: unknown, emptyAllowed: boolean): Promise<Uint8Array> {
+  if (typeof value !== "string") throw fail("data must be base64", "invalid")
+  if (value.length > MAX_CHUNK_TEXT) throw fail("chunk exceeds 6 MB", "invalid")
+  if (value.length > WORKER_BASE64_THRESHOLD && isWorkerPoolEnabled()) {
+    return sharedCpuPool().decodeBase64Strict(value, emptyAllowed)
+  }
+  return decodeBase64Strict(value, emptyAllowed)
 }
 
 function stringField(value: unknown, name: string): string {

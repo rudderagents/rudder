@@ -2632,4 +2632,191 @@ for await (const chunk of Bun.stdin.stream()) {
       ["Agent", "completed", "SUBAGENT DONE"],
     ])
   })
+
+  test("listModels does not cache empty results forever, and forgetDetect / binary change refreshes models and aliases", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-models-refresh-"))
+    const script = join(dir, "fake-claude-models.ts")
+    const countFile = join(dir, "count.txt")
+    const makeScript = (tag: string) => `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const next = () => {
+  const n = existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0;
+  writeFileSync(countFile, String(n + 1));
+  return n + 1;
+};
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "list_models") {
+      const n = next();
+      const models = n === 1 ? [] : n === 2
+        ? [{ value: "old-alias", resolvedModel: "claude-old-1", displayName: "Old Alias", supportedEffortLevels: ["high"] }]
+        : [{ value: "new-alias", resolvedModel: "claude-new-2", displayName: "New Alias ${tag}", supportedEffortLevels: ["low", "high"] }];
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { models } } });
+    } else if (msg.type === "control_request" && msg.request?.subtype === "get_settings") {
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { applied: { model: "claude-old-1", effort: "high" } } } });
+    } else if (msg.type === "control_request") {
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });
+    }
+  }
+}
+`
+    writeFileSync(script, makeScript("v1"))
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+      watchedBinaryFiles: () => [script],
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    // First call returns [] and must NOT stick in cache.
+    expect(await adapter.listModels!()).toEqual([])
+    const second = await adapter.listModels!()
+    expect(second.map((m) => m.id)).toEqual(["old-alias"])
+    expect((await adapter.listModels!()).map((m) => m.id)).toEqual(["old-alias"])
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+
+    // forgetDetect forces a refresh and drops the retired alias from `aliases`.
+    adapter.forgetDetect!()
+    const third = await adapter.listModels!()
+    expect(third.map((m) => m.id)).toEqual(["new-alias"])
+    const effective = await adapter.effectiveSettings!({ cwd: dir })
+    expect(effective?.model).toBe("claude-old-1")
+
+    // Changing watched binary fingerprint also invalidates the cached list.
+    writeFileSync(script, makeScript("v2-longer"))
+    const future = new Date(Date.now() + 5000)
+    utimesSync(script, future, future)
+    await adapter.listModels!()
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(4)
+  })
+
+  test("stale in-flight list_models resolving after forgetDetect does not reinstate retired aliases", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-alias-race-"))
+    const script = join(dir, "fake-claude-race.ts")
+    const countFile = join(dir, "count.txt")
+    const gateFile = join(dir, "gate.txt")
+    writeFileSync(
+      script,
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const gateFile = ${JSON.stringify(gateFile)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const next = () => {
+  const n = existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0;
+  writeFileSync(countFile, String(n + 1));
+  return n + 1;
+};
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "list_models") {
+      const n = next();
+      if (n === 1) {
+        (async () => {
+          while (!existsSync(gateFile)) await Bun.sleep(5);
+          send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { models: [{ value: "stale-alias", resolvedModel: "claude-old-1", displayName: "Stale Alias", supportedEffortLevels: ["high"] }] } } });
+        })();
+      } else {
+        send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { models: [{ value: "fresh-alias", resolvedModel: "claude-new-2", displayName: "Fresh Alias", supportedEffortLevels: ["high"] }] } } });
+      }
+    } else if (msg.type === "control_request" && msg.request?.subtype === "get_settings") {
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { applied: { model: "claude-old-1", effort: "high" } } } });
+    } else if (msg.type === "control_request") {
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });
+    }
+  }
+}
+`,
+    )
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const stale = adapter.listModels!()
+    while (!existsSync(countFile)) await Bun.sleep(5)
+    adapter.forgetDetect!()
+    const fresh = await adapter.listModels!()
+    expect(fresh.map((m) => m.id)).toEqual(["fresh-alias"])
+    writeFileSync(gateFile, "go")
+    await stale
+    const effective = await adapter.effectiveSettings!({ cwd: dir })
+    expect(effective?.model).toBe("claude-old-1")
+  })
+
+  test("credentialStamp change invalidates Claude modelsCache and refreshes models", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-cred-stamp-"))
+    const script = join(dir, "fake-claude-cred.ts")
+    const countFile = join(dir, "count.txt")
+    writeFileSync(
+      script,
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const next = () => {
+  const n = existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0;
+  writeFileSync(countFile, String(n + 1));
+  return n + 1;
+};
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "list_models") {
+      const n = next();
+      const models = [{ value: "acct-" + n, resolvedModel: "claude-acct-" + n, displayName: "Acct " + n, supportedEffortLevels: ["high"] }];
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { models } } });
+    } else if (msg.type === "control_request") {
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });
+    }
+  }
+}
+`,
+    )
+    let stamp = 100
+    const adapter = createClaudeAdapter({
+      spec: SPEC,
+      command: process.execPath,
+      args: (base) => [script, ...base],
+      credentialStamp: async () => stamp,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    expect((await adapter.listModels!()).map((m) => m.id)).toEqual(["acct-1"])
+    expect((await adapter.listModels!()).map((m) => m.id)).toEqual(["acct-1"])
+    stamp = 200
+    expect((await adapter.listModels!()).map((m) => m.id)).toEqual(["acct-2"])
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+  })
 })

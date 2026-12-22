@@ -8,6 +8,40 @@ import { type NetworkInterfaceInfo, networkInterfaces } from "node:os"
  */
 const VIRTUAL_INTERFACE = /^(bridge|vmnet|docker|veth|awdl|llw|anpi)/
 const LINK_LOCAL_V6 = /^fe[89ab][0-9a-f]:/i
+const TUNNEL_INTERFACE = /^(utun|tun|tap|ppp|ipsec|wg)/i
+const TAILSCALE_ULA_V6 = /^fd7a:115c:a1e0:/i
+
+function isTailscaleIpv4(address: string): boolean {
+  const parts = address.split(".")
+  if (parts.length !== 4) return false
+  const a = Number(parts[0])
+  const b = Number(parts[1])
+  return a === 100 && b >= 64 && b <= 127
+}
+
+/**
+ * True when any non-internal tunnel interface carries a non-Tailscale routable address (or Fake-IP 198.18.0.0/15).
+ * Called once at startup and inside the `net-watch` callback only — never on the RPC hot path.
+ */
+export function hasNonTailscaleTunnel(interfaces: NodeJS.Dict<NetworkInterfaceInfo[]>): boolean {
+  for (const [name, infos] of Object.entries(interfaces)) {
+    if (!TUNNEL_INTERFACE.test(name)) continue
+    for (const info of infos ?? []) {
+      if (info.internal) continue
+      if (info.family === "IPv4") {
+        if (info.address.startsWith("169.254.")) continue
+        if (isTailscaleIpv4(info.address)) continue
+        return true
+      }
+      if (info.family === "IPv6") {
+        if (LINK_LOCAL_V6.test(info.address)) continue
+        if (TAILSCALE_ULA_V6.test(info.address)) continue
+        return true
+      }
+    }
+  }
+  return false
+}
 
 export type NetWatchReason = "interface" | "wake"
 

@@ -108,6 +108,22 @@ describe("arguments", () => {
     }
   })
 
+  test("relay status prints egress country and detour hint for distant HK egress", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-relay-detour-"))
+    try {
+      const links = [
+        { base: "wss://relay-hk.rudderagents.com", state: "connected", rttMs: 338, node: "hk", nodeRegion: "HK", peerCountry: "US", lastClose: null },
+      ]
+      const { deps, out } = harness([{ status: 200, body: { mode: "on", bases: [links[0]!.base], links } }])
+      deps.dataDir = dir
+      expect(await setRelay(deps, "status")).toBe(0)
+      expect(out).toContain("relay-hk.rudderagents.com  connected  338 ms (egress US)")
+      expect(out.some((line) => line.includes("DOMAIN,relay-hk.rudderagents.com,DIRECT"))).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("help lists the platform's supported service commands in each language", () => {
     for (const locale of ["en", "zh", "zh-Hant"] as const) {
       const linux = usageFor("linux", locale)

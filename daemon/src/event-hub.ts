@@ -1,4 +1,5 @@
 import type { Frame } from "./protocol"
+import { eventPriority } from "./relay/priority-queue"
 import { serializeFrame } from "./rpc-response"
 import type { Store } from "./store"
 import {
@@ -14,11 +15,13 @@ import {
 } from "./ws-send"
 
 /** Features a client may ask for in `hello {features}`. */
-export const HUB_FEATURES = ["delta", "markUnread", "ackCursor", "agentImages", "outline", "sendIdentity", "turnState", "chain", "sync", "bodyPages", "queueResume", "open", "tailPush", "liveOutline", "deflate", "turnScopedStop", "createReceipt", "watch", "directorySync", "directoryDeltaRebase", "turnLimitHandoff", "modelDraft", "gitWorktree", "interest", "steerImages", "binaryFrames", "relayBlob", "turn.activity.v1", "turn.continue.v1", "localPreview", "gitActions", "guideTour"] as const
+export const HUB_FEATURES = ["delta", "markUnread", "ackCursor", "agentImages", "outline", "sendIdentity", "turnState", "chain", "sync", "bodyPages", "queueResume", "open", "tailPush", "liveOutline", "deflate", "turnScopedStop", "createReceipt", "watch", "directorySync", "directoryDeltaRebase", "turnLimitHandoff", "modelDraft", "gitWorktree", "interest", "steerImages", "binaryFrames", "relayBlob", "turn.activity.v1", "turn.continue.v1", "localPreview", "gitActions", "guideTour", "muxLanes", "viewportOpen"] as const
 export type HubFeature = (typeof HUB_FEATURES)[number]
 
 /** Sessions one socket may watch for `session.tail` (`session.watch`). */
-export const WATCH_LIMIT = 5
+export const WATCH_LIMIT = 10
+/** Maximum unique watched session IDs queued for deferred `wantTail` push during replay. */
+export const WANT_TAIL_CAP = 5
 
 /** How long a broadcast event stays replayable by default (`HubOptions.maxAgeMs`). */
 export const REPLAY_MAX_AGE_MS = 30 * 60 * 1000
@@ -81,8 +84,14 @@ type SocketState = {
   interestSeq: number
   // Last (generation:lastRev) session.tail payload pushed per watched session on this socket, pruned with `watching`.
   lastPushedTail: Map<string, string>
+  // Watched session IDs whose `wantTail` arrived while `phase === "replaying"`, flushed on transition to `live`.
+  pendingWantTail: string[]
+  // Callback invoked with `pendingWantTail` once replay completes and the socket enters `live`.
+  onLive?: (pendingWantTail: string[]) => void
   // From hello `profile`. A glance client (watch widget) never takes a focus.
   profile: ClientProfile
+  // Active `events.replay` scope buffering live frames of the same session so yields never interleave out of order.
+  replayingScope: { sessionId: string; buffered: Entry[]; bytes: number; overflowed: boolean } | null
 }
 
 export type ClientProfile = "full" | "companion" | "glance"
@@ -91,7 +100,9 @@ export type ClientProfile = "full" | "companion" | "glance"
 export const RELAY_REPLAY_CAP = { events: 2000, bytes: 1024 * 1024 }
 /** Deflated UTF-16 replay ceiling for relay sockets that negotiated `deflate` (~2 MB JSON, ~400-600 KB on wire). */
 export const RELAY_DEFLATE_REPLAY_BYTES = 4 * 1024 * 1024
-/** Maximum synchronous replay burst pushed onto a backpressured relay socket before yielding for RPCs. */
+/** Maximum replay accepted on direct sockets before asking the client to resync instead of hitting backpressure. */
+export const DIRECT_REPLAY_CAP: ReplayCap = { events: 5000, bytes: 8 * 1024 * 1024 }
+/** Maximum synchronous replay burst pushed onto a backpressured socket before yielding for RPCs. */
 export const RELAY_SYNC_REPLAY_BURST_BYTES = 128 * 1024
 export type ReplayCap = { events: number; bytes: number }
 
@@ -103,9 +114,11 @@ export type AttachOptions = {
   only?: ReadonlySet<string>
   /** May watch sessions for `session.tail`. Direct sockets and the Pro relay; never the free relay line. */
   tails?: boolean
+  /** Called immediately when the socket transitions from `replaying` to `live` with any queued `wantTail` IDs. */
+  onLive?: (pendingWantTail: string[]) => void
 }
 
-export type ResumeRequest = { lastEventId?: unknown; features?: unknown; sessionId?: unknown; profile?: unknown }
+export type ResumeRequest = { lastEventId?: unknown; features?: unknown; sessionId?: unknown; profile?: unknown; visible?: unknown; wantTail?: unknown }
 export type ResumeResult = { eventId: number; resync: boolean; features: HubFeature[] }
 export type ReplayResult = { replayed: boolean; count: number }
 
@@ -187,7 +200,10 @@ export class EventHub<S extends HubSocket = HubSocket> {
       watching: new Set(),
       interestSeq: -1,
       lastPushedTail: new Map(),
+      pendingWantTail: [],
+      onLive: options.onLive,
       profile: "full",
+      replayingScope: null,
     }
     state.holdTimer = setTimeout(() => {
       state.holdTimer = null
@@ -200,6 +216,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
   detach(socket: S) {
     const state = this.sockets.get(socket)
     if (state?.holdTimer) clearTimeout(state.holdTimer)
+    if (state) state.replayingScope = null
     this.sockets.delete(socket)
     markClosed(socket)
   }
@@ -226,6 +243,24 @@ export class EventHub<S extends HubSocket = HubSocket> {
   /** True while this socket's initial/resume event replay is still draining before `live`. */
   isReplaying(socket: S): boolean {
     return this.sockets.get(socket)?.phase === "replaying"
+  }
+
+  /**
+   * Queues explicit `wantTail` IDs that arrive while `phase === "replaying"` (capped at `WANT_TAIL_CAP`).
+   * Returns `true` when queued for deferred flush on entering `live`, `false` if already live or detached.
+   */
+  queueWantTail(socket: S, allowedIds: string[], rawIds: unknown): boolean {
+    const state = this.sockets.get(socket)
+    if (!state || state.phase !== "replaying" || !Array.isArray(rawIds) || allowedIds.length === 0) return false
+    const allowed = new Set(allowedIds)
+    const seen = new Set(state.pendingWantTail)
+    for (const id of rawIds) {
+      if (typeof id !== "string" || !allowed.has(id) || id === state.openSession || seen.has(id)) continue
+      seen.add(id)
+      state.pendingWantTail.push(id)
+      if (state.pendingWantTail.length >= WANT_TAIL_CAP) break
+    }
+    return true
   }
 
   /** The socket hears only some event names (a free relay phone), so `fullOnly` features are withheld from it. */
@@ -285,7 +320,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
       if (!this.takesTail(state, sessionId)) continue
       if (versionKey !== null && state.lastPushedTail.get(sessionId) === versionKey) continue
       raw ??= serializeFrame(frame)
-      if (!sendGuarded(socket, raw, { compress: compressibleEvent(frame.name ?? "") })) continue
+      if (!sendGuarded(socket, raw, { compress: compressibleEvent(frame.name ?? ""), lane: 1 })) continue
       if (versionKey !== null) state.lastPushedTail.set(sessionId, versionKey)
       count += 1
     }
@@ -301,7 +336,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
     const state = this.sockets.get(socket)
     if (!state || !this.takesTail(state, sessionId)) return false
     const versionKey = this.tailVersionKey(frame)
-    if (!sendGuarded(socket, serializeFrame(frame), { compress: compressibleEvent(frame.name ?? "") })) return false
+    if (!sendGuarded(socket, serializeFrame(frame), { compress: compressibleEvent(frame.name ?? ""), lane: 1 })) return false
     if (versionKey !== null) state.lastPushedTail.set(sessionId, versionKey)
     return true
   }
@@ -317,6 +352,9 @@ export class EventHub<S extends HubSocket = HubSocket> {
   private pruneLastPushedTail(state: SocketState) {
     for (const id of state.lastPushedTail.keys()) {
       if (!state.watching.has(id) || id === state.openSession) state.lastPushedTail.delete(id)
+    }
+    if (state.pendingWantTail.length > 0) {
+      state.pendingWantTail = state.pendingWantTail.filter((id) => state.watching.has(id) && id !== state.openSession)
     }
   }
 
@@ -357,7 +395,10 @@ export class EventHub<S extends HubSocket = HubSocket> {
     state.delta = features.includes("delta")
     state.deflate = features.includes("deflate")
     state.tailPush = features.includes("tailPush")
-    if (!state.tailPush) state.watching = new Set()
+    if (!state.tailPush) {
+      state.watching = new Set()
+      state.pendingWantTail = []
+    }
     state.profile = request.profile === "companion" || request.profile === "glance" ? request.profile : "full"
     if (typeof request.sessionId === "string" && request.sessionId && state.profile !== "glance") state.openSession = request.sessionId
     const asked = typeof request.lastEventId === "number" && Number.isInteger(request.lastEventId) ? request.lastEventId : null
@@ -370,6 +411,20 @@ export class EventHub<S extends HubSocket = HubSocket> {
     // is caught up.
     if (state.phase === "live") {
       return { result: { eventId: this.last, resync: garbled || (asked !== null && asked !== this.last), features }, flush: () => {} }
+    }
+    if (state.tails && state.tailPush && Array.isArray(request.visible)) {
+      const visible = request.visible.filter((id): id is string => typeof id === "string" && id !== state.openSession)
+      state.watching = new Set([...new Set(visible)].slice(0, WATCH_LIMIT))
+      this.pruneLastPushedTail(state)
+    }
+    if (state.tails && state.tailPush && Array.isArray(request.wantTail) && state.watching.size > 0) {
+      const seen = new Set(state.pendingWantTail)
+      for (const id of request.wantTail) {
+        if (typeof id !== "string" || !state.watching.has(id) || id === state.openSession || seen.has(id)) continue
+        seen.add(id)
+        state.pendingWantTail.push(id)
+        if (state.pendingWantTail.length >= WANT_TAIL_CAP) break
+      }
     }
     this.evict()
     // No cursor: what happened since the socket opened. That window gets the same checks as a cursor's, since a plain
@@ -456,26 +511,104 @@ export class EventHub<S extends HubSocket = HubSocket> {
    * away. The phone found a hole in that session's `prev` chain. Refused (the phone reloads instead) when the socket
    * is not live on that session, hears only some events, or the ring no longer reaches back to `after`.
    */
-  replayScope(socket: S, sessionId: string, after: unknown): ReplayResult {
-    const state = this.sockets.get(socket)
-    if (!state || state.phase !== "live" || state.openSession !== sessionId || state.only) return { replayed: false, count: 0 }
+  private collectScopeEntries(state: SocketState, sessionId: string, after: unknown): Entry[] | null {
+    if (state.phase !== "live" || state.openSession !== sessionId || state.only) return null
     this.evict()
     if (typeof after !== "number" || !Number.isInteger(after) || after < this.floor || after > this.last) {
-      return { replayed: false, count: 0 }
+      return null
     }
     const matched: Entry[] = []
     let bytes = 0
-    const byteCap = state.replayCap ? (state.deflate ? Math.max(state.replayCap.bytes, RELAY_DEFLATE_REPLAY_BYTES) : state.replayCap.bytes) : 0
+    const cap = state.replayCap ?? DIRECT_REPLAY_CAP
+    const byteCap = state.replayCap && state.deflate ? Math.max(cap.bytes, RELAY_DEFLATE_REPLAY_BYTES) : cap.bytes
     for (let i = this.indexAfter(after); i < this.ring.length; i += 1) {
       const entry = this.ring[i]!
       if (entry.scope !== sessionId) continue
-      if (!this.canServe(state, entry)) return { replayed: false, count: 0 }
+      if (!this.canServe(state, entry)) return null
       matched.push(entry)
       bytes += (this.rawFor(state, entry)?.length ?? 0) * 2
-      if (state.replayCap && (matched.length > state.replayCap.events || bytes > byteCap)) return { replayed: false, count: 0 }
+      if (matched.length > cap.events || bytes > byteCap) return null
     }
+    return matched
+  }
+
+  replayScope(socket: S, sessionId: string, after: unknown): ReplayResult {
+    const state = this.sockets.get(socket)
+    if (!state) return { replayed: false, count: 0 }
+    const matched = this.collectScopeEntries(state, sessionId, after)
+    if (!matched) return { replayed: false, count: 0 }
     for (const entry of matched) this.deliver(socket, state, entry)
     return { replayed: true, count: matched.length }
+  }
+
+  /**
+   * Async paced variant of `replayScope` for `events.replay` RPCs: drains in `RELAY_SYNC_REPLAY_BURST_BYTES`
+   * chunks with backpressure waits so large scope replays never trigger `1013 backpressure`.
+   */
+  async replayScopeAsync(socket: S, sessionId: string, after: unknown): Promise<ReplayResult> {
+    const state = this.sockets.get(socket)
+    if (!state || state.replayingScope) return { replayed: false, count: 0 }
+    const matched = this.collectScopeEntries(state, sessionId, after)
+    if (!matched) return { replayed: false, count: 0 }
+    const epoch = this.ringEpoch
+    const scopeBuffer = { sessionId, buffered: [] as Entry[], bytes: 0, overflowed: false }
+    state.replayingScope = scopeBuffer
+    const options = this.replayOptions()
+    const sleep = options.sleep ?? defaultReplaySleep
+    const now = options.now ?? Date.now
+    const maxWaitMs = options.maxWaitMs ?? REPLAY_DRAIN_MAX_MS
+    const buffered = socket as unknown as { getBufferedAmount?: () => number }
+    const stillValid = () =>
+      this.sockets.has(socket) &&
+      state.phase === "live" &&
+      state.openSession === sessionId &&
+      this.ringEpoch === epoch &&
+      !scopeBuffer.overflowed
+    let burstBytes = 0
+    let sent = 0
+    let lastEventId = typeof after === "number" ? after : 0
+    try {
+      for (const entry of matched) {
+        if (!stillValid()) return { replayed: false, count: sent }
+        const raw = this.rawFor(state, entry)
+        if (raw === undefined) return { replayed: false, count: sent }
+        if (burstBytes >= RELAY_SYNC_REPLAY_BURST_BYTES) {
+          let drainStarted: number | null = null
+          while (true) {
+            const already = typeof buffered.getBufferedAmount === "function" ? buffered.getBufferedAmount() : 0
+            if (already < RELAY_SYNC_REPLAY_BURST_BYTES) break
+            drainStarted ??= now()
+            if (now() - drainStarted >= maxWaitMs) {
+              return { replayed: false, count: sent }
+            }
+            await sleep(20)
+            if (!stillValid()) return { replayed: false, count: sent }
+          }
+          burstBytes = 0
+          await sleep(0)
+          if (!stillValid()) return { replayed: false, count: sent }
+        }
+        if (!this.deliver(socket, state, entry)) {
+          return { replayed: false, count: sent }
+        }
+        lastEventId = entry.eventId
+        burstBytes += raw.length * 2
+        sent += 1
+      }
+      if (!stillValid()) return { replayed: false, count: sent }
+      for (const entry of scopeBuffer.buffered) {
+        if (entry.eventId <= lastEventId) continue
+        if (!stillValid()) return { replayed: false, count: sent }
+        if (!this.deliver(socket, state, entry)) {
+          return { replayed: false, count: sent }
+        }
+        lastEventId = entry.eventId
+        sent += 1
+      }
+      return { replayed: true, count: sent }
+    } finally {
+      if (state.replayingScope === scopeBuffer) state.replayingScope = null
+    }
   }
 
   private retain(entry: Entry) {
@@ -485,7 +618,20 @@ export class EventHub<S extends HubSocket = HubSocket> {
 
   private fanout(entry: Entry) {
     for (const [socket, state] of this.sockets) {
-      if (state.phase === "live") this.deliver(socket, state, entry)
+      if (state.phase !== "live") continue
+      const active = state.replayingScope
+      if (active && entry.scope === active.sessionId) {
+        const cap = state.replayCap ?? DIRECT_REPLAY_CAP
+        const byteCap = state.replayCap && state.deflate ? Math.max(cap.bytes, RELAY_DEFLATE_REPLAY_BYTES) : cap.bytes
+        active.buffered.push(entry)
+        active.bytes += (this.rawFor(state, entry)?.length ?? 0) * 2
+        if (active.buffered.length > cap.events || active.bytes > byteCap) {
+          active.overflowed = true
+          active.buffered.length = 0
+        }
+        continue
+      }
+      this.deliver(socket, state, entry)
     }
   }
 
@@ -535,6 +681,10 @@ export class EventHub<S extends HubSocket = HubSocket> {
       }
     }
     state.phase = "live"
+    if (state.pendingWantTail.length > 0) {
+      const pending = state.pendingWantTail.splice(0)
+      state.onLive?.(pending)
+    }
   }
 
   /**
@@ -601,7 +751,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
           }
         }
       }
-      if (!(await sendReplaying(socket, raw, { ...options, compress: compressibleEvent(entry.name) }))) return
+      if (!(await sendReplaying(socket, raw, { ...options, compress: compressibleEvent(entry.name), lane: eventPriority(entry.name) }))) return
       chunkBytes += raw.length
       cursor = entry.eventId
       if (!this.sockets.has(socket)) return
@@ -643,7 +793,7 @@ export class EventHub<S extends HubSocket = HubSocket> {
     const buffered = socket as unknown as { getBufferedAmount?: () => number }
     const already = typeof buffered.getBufferedAmount === "function" ? buffered.getBufferedAmount() : 0
     if (replayNeedsDrain(socket, raw, already)) return "retry"
-    const attempt = trySend(socket, raw, compressibleEvent(entry.name))
+    const attempt = trySend(socket, raw, compressibleEvent(entry.name), eventPriority(entry.name))
     if (attempt.status === "ok") return "ok"
     if (attempt.status === "closed") return "closed"
     if (attempt.status === "buffered") return "queued"
@@ -692,16 +842,16 @@ export class EventHub<S extends HubSocket = HubSocket> {
     return false
   }
 
-  private deliver(socket: S, state: SocketState, entry: Entry) {
-    if (!this.concerns(state, entry)) return
+  private deliver(socket: S, state: SocketState, entry: Entry): boolean {
+    if (!this.concerns(state, entry)) return true
     const raw = this.rawFor(state, entry)
     if (raw !== undefined) {
-      sendGuarded(socket, raw, { compress: compressibleEvent(entry.name) })
-      return
+      return sendGuarded(socket, raw, { compress: compressibleEvent(entry.name), lane: eventPriority(entry.name) })
     }
     // canServe / hasGap keep replays away from entries without text this socket can read, and a live frame keeps
     // its full text whenever a non-delta socket is attached. Reaching here means the phone silently misses a frame.
     console.warn(`rudderd: event ${entry.eventId} (${entry.name}) has no ${state.delta ? "delta or full" : "full"} text for a socket; skipped`)
+    return true
   }
 
   private dropFront() {

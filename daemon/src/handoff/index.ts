@@ -36,6 +36,7 @@ import {
 import { historyRows } from "./history"
 import { sanitizeHandoffTitle } from "./title"
 import { hasReplyPicture } from "../reply-files"
+import { isWorkerPoolEnabled, sharedCpuPool } from "../worker-pool"
 
 export type HolderKind = "rudder" | "terminal" | "none"
 
@@ -268,9 +269,13 @@ const isImported = (row: MessageRow | null) => {
 export const MAX_HANDOFF_REFS = 2_000
 const MAX_EXTERNAL_CACHE = 64
 
+const WATCH_QUIET_SAFETY_POLL_MS = 5 * 60_000
+const IDLE_TERMINAL_POLL_MS = 20_000
 const QUIET_POLL_MS = 15_000
 const ACTIVE_POLL_MS = 2_000
 const MISSING_DIR_POLL_MS = 60_000
+const READS_TTL_MS = 3 * 60_000
+const READS_WORKER_THRESHOLD_BYTES = 1024 * 1024
 const WATCH_DEBOUNCE_MS = 180
 const WORKSPACE_SCAN_CONCURRENCY = 4
 
@@ -295,8 +300,11 @@ export class Handoff {
   /** Background subagents of the terminal's Claude, counted from its transcript while it sits idle. */
   private readonly background = new Map<string, { pid: number; size: number; mtimeMs: number; tracker: BackgroundTracker; agents: BackgroundAgents }>()
   private readonly published = new Map<string, string>()
-  private readonly reads = new Map<string, { size: number; mtime: number; read: TranscriptRead & { consumed: number } }>()
+  private readonly reads = new Map<string, { at: number; size: number; mtime: number; read: TranscriptRead & { consumed: number } }>()
   private readonly readsInFlight = new Map<string, Promise<TranscriptRead & { consumed: number }>>()
+  private readonly activeInspects = new Map<string, number>()
+  private readonly pendingDeleteReads = new Set<string>()
+  private readsSweepTimer: ReturnType<typeof setTimeout> | undefined
   private snapshot: { at: number; byNative: Map<string, RegistryEntry> } | undefined
   private timer: ReturnType<typeof setInterval> | undefined
   private timerMs: number | undefined
@@ -349,10 +357,24 @@ export class Handoff {
     return !this.hasActiveHandoffWork()
   }
 
+  private hasBusyBoundTerminal(): boolean {
+    if (!this.snapshot?.byNative.size) return false
+    for (const [nativeId, entry] of this.snapshot.byNative) {
+      const row = this.host.store.findByNative("claude", nativeId)
+      if (!row || row.archived) continue
+      if (entry.status !== "idle" || this.runningAgents(row.id, entry) > 0) return true
+    }
+    return false
+  }
+
   private desiredPollMs(): number {
     if (this.options.pollMs !== undefined) return this.options.pollMs
-    if (!this.isQuiet()) return ACTIVE_POLL_MS
-    return this.registryDirMissing && !this.hasActiveHandoffWork() ? MISSING_DIR_POLL_MS : QUIET_POLL_MS
+    if (this.leases.size > 0 || this.pending.size > 0 || this.following.size > 0 || this.hasBusyBoundTerminal()) {
+      return ACTIVE_POLL_MS
+    }
+    if (this.hasBoundTerminal()) return IDLE_TERMINAL_POLL_MS
+    if (this.watcher) return WATCH_QUIET_SAFETY_POLL_MS
+    return this.registryDirMissing ? MISSING_DIR_POLL_MS : QUIET_POLL_MS
   }
 
   private armPollTimer() {
@@ -448,6 +470,9 @@ export class Handoff {
     this.timerMs = undefined
     clearTimeout(this.watchDebounceTimer)
     this.watchDebounceTimer = undefined
+    clearTimeout(this.readsSweepTimer)
+    this.readsSweepTimer = undefined
+    this.reads.clear()
     this.closeWatchers()
     await Promise.allSettled([this.ticking, this.bgRefresh, ...this.following.values(), ...this.turnEndings.values()])
   }
@@ -1156,13 +1181,42 @@ export class Handoff {
    * off the event loop; only the last few files stay cached. The stat comes first, so a write during the read only
    * makes the next call read again.
    */
+  private armReadsSweepTimer() {
+    if (this.stopped || this.reads.size === 0 || this.readsSweepTimer) return
+    this.readsSweepTimer = setTimeout(() => {
+      this.readsSweepTimer = undefined
+      const cutoff = Date.now() - READS_TTL_MS
+      for (const [path, entry] of this.reads) {
+        if (entry.at <= cutoff) this.reads.delete(path)
+      }
+      if (this.reads.size > 0) this.armReadsSweepTimer()
+    }, READS_TTL_MS)
+    this.readsSweepTimer.unref?.()
+  }
+
+  private deleteRead(path: string) {
+    if ((this.activeInspects.get(path) ?? 0) > 0) {
+      this.pendingDeleteReads.add(path)
+      return
+    }
+    this.pendingDeleteReads.delete(path)
+    this.reads.delete(path)
+    if (this.reads.size === 0 && this.readsSweepTimer) {
+      clearTimeout(this.readsSweepTimer)
+      this.readsSweepTimer = undefined
+    }
+  }
+
   private async transcript(path: string): Promise<TranscriptRead & { consumed: number }> {
     const info = await stat(path)
     if (info.size > (this.options.maxTranscriptBytes ?? TRANSCRIPT_MAX_BYTES)) {
       throw new HandoffError("this Claude transcript is larger than 256 MB; Rudder does not import it", "too_large")
     }
     const cached = this.reads.get(path)
-    if (cached && cached.size === info.size && cached.mtime === info.mtimeMs) return cached.read
+    if (cached && cached.size === info.size && cached.mtime === info.mtimeMs) {
+      cached.at = Date.now()
+      return cached.read
+    }
     const key = `${path}\0${info.size}\0${info.mtimeMs}`
     const shared = this.readsInFlight.get(key)
     if (shared) return shared
@@ -1171,13 +1225,17 @@ export class Handoff {
       const end = text.lastIndexOf("\n")
       const complete = end < 0 ? "" : text.slice(0, end + 1)
       const consumed = Buffer.byteLength(complete)
-      const read = { ...(await readTranscriptAsync(complete)), consumed }
+      const parsed = info.size > READS_WORKER_THRESHOLD_BYTES && isWorkerPoolEnabled()
+        ? await sharedCpuPool().parseClaudeTranscript(complete)
+        : await readTranscriptAsync(complete)
+      const read = { ...parsed, consumed }
       this.reads.delete(path)
-      this.reads.set(path, { size: info.size, mtime: info.mtimeMs, read })
+      this.reads.set(path, { at: Date.now(), size: info.size, mtime: info.mtimeMs, read })
       for (const name of this.reads.keys()) {
         if (this.reads.size <= TRANSCRIPT_CACHE_FILES) break
         this.reads.delete(name)
       }
+      this.armReadsSweepTimer()
       return read
     })().finally(() => this.readsInFlight.delete(key))
     this.readsInFlight.set(key, pending)
@@ -1189,8 +1247,21 @@ export class Handoff {
     const target = this.target(params.ref)
     if (target.agent !== "claude") return this.inspectExternal(target)
     const { nativeId, path } = await this.resolveRef(params.ref)
-    const liveRegistry = await this.refreshRegistry()
-    const read = await this.transcript(path)
+    this.activeInspects.set(path, (this.activeInspects.get(path) ?? 0) + 1)
+    let read: TranscriptRead & { consumed: number }
+    let liveRegistry: Map<string, RegistryEntry>
+    try {
+      liveRegistry = await this.refreshRegistry()
+      read = await this.transcript(path)
+    } finally {
+      const next = (this.activeInspects.get(path) ?? 1) - 1
+      if (next <= 0) {
+        this.activeInspects.delete(path)
+        if (this.pendingDeleteReads.has(path)) this.deleteRead(path)
+      } else {
+        this.activeInspects.set(path, next)
+      }
+    }
     if (!read.recognized) throw new HandoffError(`unrecognized Claude transcript format (Claude ${read.version ?? "?"})`, "unsupported_format")
     const start = recentStart(read.rows)
     const live = liveRegistry.get(nativeId)
@@ -1291,6 +1362,7 @@ export class Handoff {
       return session
     })
     if (session.id !== id) return { session: this.host.publicSession(session.id) }
+    this.deleteRead(path)
     console.log(`rudderd: imported terminal Claude session into ${session.id} (${read.rows.length - start} rows, ${start} left on the computer)`)
     this.host.broadcast(eventFrame("session.upsert", this.host.publicSession(session.id)))
     this.host.broadcast(eventFrame("message.invalidate", { sessionId: session.id }))

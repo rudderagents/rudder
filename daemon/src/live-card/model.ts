@@ -267,6 +267,7 @@ export type LiveCardSyncDiagnostics = {
   lastPushAt: number | null
   lastError: string | null
   seq: number
+  liveStartRegistered: boolean
 }
 
 export type LiveCardSyncReply = {

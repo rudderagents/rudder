@@ -516,4 +516,76 @@ for await (const chunk of Bun.stdin.stream()) {
     })
     expect(followUpEvents.filter((event) => event.type === "text").map((event) => event.text)).toEqual(["fixture reply"])
   })
+
+  test("malformed non-JSON model id throws structured invalid error instead of SyntaxError", async () => {
+    const f = fixture()
+    writeFileSync(f.authorized, "ok")
+    await expect(f.adapter.reply("hi", { ...f.ctx, model: "not-json" })).rejects.toMatchObject({
+      code: "invalid",
+      message: expect.stringContaining("Invalid ZCode model selection"),
+    })
+  })
+
+  test("listModels coalesces overlapping probes and forgetDetect resets in-flight coalescing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-zcode-coalesce-"))
+    const countFile = join(dir, "count.txt")
+    const gateFile = join(dir, "gate.txt")
+    writeFileSync(countFile, "0")
+    const script = join(dir, "slow-zcode.ts")
+    writeFileSync(
+      script,
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const gateFile = ${JSON.stringify(gateFile)};
+const n = Number(readFileSync(countFile, "utf8")) + 1;
+writeFileSync(countFile, String(n));
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "runtime/capabilities") {
+      send({ id: msg.id, result: { sessionWorkspaceRouting: true, historyFirst: true } });
+    } else if (msg.method === "session/create") {
+      while (!existsSync(gateFile)) await Bun.sleep(5);
+      send({ id: msg.id, result: {
+        protocol: { name: "ZCode Protocol", version: 1 },
+        settings: { model: {
+          current: { providerId: "prov", modelId: "m-" + n },
+          available: [{ ref: { providerId: "prov", modelId: "m-" + n }, label: "M " + n }],
+        } },
+      } });
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} });
+    }
+  }
+}
+`,
+    )
+    const adapter = createZCodeAdapter({ spec, command: [process.execPath, script] })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const first = adapter.listModels!()
+    const second = adapter.listModels!()
+    while (Number(readFileSync(countFile, "utf8")) < 1) await Bun.sleep(5)
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(1)
+
+    adapter.forgetDetect!()
+    const afterForget = adapter.listModels!()
+    while (Number(readFileSync(countFile, "utf8")) < 2) await Bun.sleep(5)
+    writeFileSync(gateFile, "go")
+    const [a, b, c] = await Promise.all([first, second, afterForget])
+    expect(a.map((m) => m.id)).toEqual([JSON.stringify(["prov", "m-1"])])
+    expect(b.map((m) => m.id)).toEqual([JSON.stringify(["prov", "m-1"])])
+    expect(c.map((m) => m.id)).toEqual([JSON.stringify(["prov", "m-2"])])
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+  })
 })

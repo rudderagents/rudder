@@ -1004,3 +1004,74 @@ test("a quiet approval wait survives repeated hard-memory samples", async () => 
   }
   expect(terminal(events)?.terminalStatus).toBe("completed")
 })
+
+describe("opencode catalog resilience", () => {
+  test("malformed model id rejects with code invalid instead of silently dropping it", async () => {
+    const adapter = adapterFor(recording("turn-ok"))
+    const { ctx } = context({ model: "not-provider-slash-model" })
+    await expect(adapter.reply("hi", ctx)).rejects.toMatchObject({ code: "invalid" })
+  })
+
+  test("GET /config failure preserves last known default model until forgetDetect clears it", async () => {
+    const dir = tempDir()
+    const stateFile = join(dir, "config-mode.txt")
+    const providerHitsFile = join(dir, "provider-hits.txt")
+    writeFileSync(stateFile, "ok")
+    writeFileSync(providerHitsFile, "0")
+    const serverScript = join(dir, "fake-opencode-cfg.ts")
+    writeFileSync(
+      serverScript,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const stateFile = ${JSON.stringify(stateFile)};
+const hitsFile = ${JSON.stringify(providerHitsFile)};
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === "/global/health") return Response.json({ healthy: true, version: "1.14.19" });
+    if (url.pathname === "/event") {
+      return new Response("data: " + JSON.stringify({ type: "server.connected", properties: {} }) + "\\n\\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    if (url.pathname === "/provider") {
+      const hits = Number(readFileSync(hitsFile, "utf8")) + 1;
+      writeFileSync(hitsFile, String(hits));
+      return Response.json({
+        connected: ["deepseek"],
+        all: [{ id: "deepseek", models: {
+          "deepseek-flash": { id: "deepseek-flash", name: "Flash", limit: { input: 128000 } },
+          "deepseek-pro": { id: "deepseek-pro", name: "Pro", limit: { input: 128000 } },
+        } }],
+      });
+    }
+    if (url.pathname === "/config") {
+      if (readFileSync(stateFile, "utf8").trim() === "fail") return new Response("boom", { status: 500 });
+      return Response.json({ model: "deepseek/deepseek-pro" });
+    }
+    if (url.pathname === "/session" && req.method === "POST") return Response.json({ id: "ses_1" });
+    if (url.pathname.endsWith("/prompt_async")) return new Response(null, { status: 204 });
+    return Response.json({});
+  },
+});
+console.log("opencode server listening on http://127.0.0.1:" + server.port);
+await new Promise(() => {});
+`,
+    )
+    const adapter = createOpencodeAdapter({ spec, command: [process.execPath, serverScript] })
+    adapters.push(adapter)
+
+    const first = await adapter.listModels!()
+    expect(first.find((m) => m.id === "deepseek/deepseek-pro")?.isDefault).toBe(true)
+
+    writeFileSync(stateFile, "fail")
+    const preserved = await adapter.listModels!()
+    expect(preserved.find((m) => m.id === "deepseek/deepseek-pro")?.isDefault).toBe(true)
+
+    // After forgetDetect, cached configured default is cleared.
+    adapter.forgetDetect!()
+    const cleared = await adapter.listModels!()
+    expect(cleared.some((m) => m.isDefault)).toBe(false)
+  })
+})

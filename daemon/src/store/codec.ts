@@ -504,22 +504,24 @@ function approxFullBytes(row: Pick<MessageRow, "id" | "session_id" | "kind" | "r
   )
 }
 
-const LIVE_OUTLINE_STATUS = new Set(["completed", "done"])
+const LIVE_OUTLINE_STATUS = new Set(["completed", "done", "failed", "cancelled", "declined"])
+const LIVE_IDLE_NEWEST_OUTLINE_STATUS = new Set(["completed", "done"])
 
-function liveOutlinable(tool: ToolPayload): boolean {
-  return (
-    LIVE_OUTLINE_STATUS.has(tool.status) &&
-    (tool.diffs ?? []).length === 0 &&
-    clipChars(typeof tool.detail === "string" ? tool.detail : "", OUTLINE_DETAIL_CHARS) === (tool.detail ?? "")
-  )
+function shouldOutlineLiveTool(tool: ToolPayload, isNewest: boolean, sessionIdle: boolean): boolean {
+  if (!isNewest) return LIVE_OUTLINE_STATUS.has(tool.status)
+  return sessionIdle && LIVE_IDLE_NEWEST_OUTLINE_STATUS.has(tool.status)
 }
 
 export function messageOutline(row: MessageRow, lastPromptSeq: number | null, options: LiveOutlineOptions = {}): OutlineMessage {
   const full = messagePublic(row)
   if (lastPromptSeq !== null && row.seq > lastPromptSeq) {
-    // On request a finished tool or finished/idle reasoning in the live turn is outlined too; the newest live row stays whole.
-    const settled = options.sessionIdle === true || row.seq !== options.newestSeq
-    if (options.liveOutline && settled && row.kind === "tool" && full.tool && liveOutlinable(full.tool)) return outlineTool(row, full)
+    // Earlier settled tools in a live turn fold into the process pill and expand on demand via `message.bodies`.
+    // The newest row stays full while active; once idle, a finished tool outlines while a trailing failure stays full.
+    const isNewest = row.seq === options.newestSeq
+    const settled = options.sessionIdle === true || !isNewest
+    if (options.liveOutline && row.kind === "tool" && full.tool && shouldOutlineLiveTool(full.tool, isNewest, options.sessionIdle === true)) {
+      return outlineTool(row, full)
+    }
     if (options.liveOutline && settled && row.kind === "reasoning") return outlineReasoning(row, full)
     return full
   }
@@ -533,11 +535,13 @@ function outlineTool(row: MessageRow, full: PublicMessage): OutlineMessage {
   if (!tool) return full
   const detailSource = typeof tool.detail === "string" ? tool.detail : ""
   const detail = clipChars(detailSource, OUTLINE_DETAIL_CHARS)
+  const text = clipChars(full.text, OUTLINE_REASONING_CHARS)
   const diffs = tool.diffs ?? []
   const heavy =
     (typeof tool.output === "string" && tool.output.length > 0) ||
     tool.outputTruncated === true ||
     detail !== detailSource ||
+    text !== full.text ||
     diffs.some((diff) => Boolean(diff.patch || diff.oldText || diff.newText || diff.truncated))
   if (!heavy) return full
   const light: OutlineTool = { id: tool.id, tool: tool.tool, title: tool.title, detail, status: tool.status }
@@ -551,7 +555,7 @@ function outlineTool(row: MessageRow, full: PublicMessage): OutlineMessage {
       .find((item) => item.length > 0)
     if (line) light.error = clipChars(line, OUTLINE_DETAIL_CHARS)
   }
-  return { ...full, tool: light, trimmed: true, fullBytes: approxFullBytes(row) }
+  return { ...full, text, tool: light, trimmed: true, fullBytes: approxFullBytes(row) }
 }
 
 function outlineReasoning(row: MessageRow, full: PublicMessage): OutlineMessage {
@@ -690,9 +694,43 @@ export function readOutlineMessages(
   return kept.reverse()
 }
 
-type CardClass = "card" | "process" | "image" | "unknown" | "divider"
+type CardClass = "card" | "process" | "image" | "unknown" | "divider" | "skip"
 
-function classifyCardRow(row: { kind: string; role: string; payload?: string | null }, outlined?: { agentSwitch?: unknown; staleResume?: unknown }): CardClass {
+type OutlinedCardFields = {
+  text?: string
+  agentSwitch?: unknown
+  staleResume?: unknown
+  replyCard?: unknown
+  replyQuestion?: unknown
+  question?: unknown
+  permission?: unknown
+  plan?: unknown
+  compaction?: unknown
+  image?: unknown
+  limitRecovery?: unknown
+  error?: unknown
+  copy?: unknown
+}
+
+function hasVisibleCardPayload(record: OutlinedCardFields): boolean {
+  return (
+    record.replyCard !== undefined ||
+    record.replyQuestion !== undefined ||
+    record.question !== undefined ||
+    record.permission !== undefined ||
+    record.plan !== undefined ||
+    record.compaction !== undefined ||
+    record.image !== undefined ||
+    record.limitRecovery !== undefined ||
+    record.error !== undefined ||
+    record.copy !== undefined
+  )
+}
+
+function classifyCardRow(
+  row: { kind: string; role: string; text?: string; payload?: string | null },
+  outlined?: OutlinedCardFields,
+): CardClass {
   if (row.kind === "handoff") return "divider"
   if (row.kind === "text" && row.role !== "user") {
     if (outlined) {
@@ -701,6 +739,17 @@ function classifyCardRow(row: { kind: string; role: string; payload?: string | n
       const decoded = decodePayload(row.payload)
       if (decoded.ok && isObject(decoded.value) && decoded.value.notice === true && decoded.value.agentSwitch !== undefined) {
         return "divider"
+      }
+    }
+    const text = outlined?.text ?? row.text
+    if (text !== undefined && text.trim().length === 0) {
+      if (outlined) {
+        if (!hasVisibleCardPayload(outlined)) return "skip"
+      } else if (row.payload) {
+        const decoded = decodePayload(row.payload)
+        if (decoded.ok && (!isObject(decoded.value) || !hasVisibleCardPayload(decoded.value))) return "skip"
+      } else {
+        return "skip"
       }
     }
     return "card"
@@ -719,20 +768,32 @@ export class CardRunTracker {
   private prevTurnKey = ""
   cards = 0
 
-  peekDelta(row: { kind: string; role: string; turn_id?: string | null; turnId?: string; inTurn?: string; payload?: string | null }, outlined?: { agentSwitch?: unknown; staleResume?: unknown }): number {
-    const cls = classifyCardRow(row, outlined)
-    if (cls === "divider") return 0
+  private deltaFor(
+    cls: CardClass,
+    row: { turn_id?: string | null; turnId?: string; inTurn?: string },
+  ): number {
+    if (cls === "divider" || cls === "skip") return 0
     if (cls === "card") return 1
     const turnKey = (typeof row.turn_id === "string" && row.turn_id) || (typeof row.inTurn === "string" && row.inTurn) || (typeof row.turnId === "string" && row.turnId) || "__default__"
     if (cls === "unknown") return this.prevClass === "unknown" ? 0 : 1
     return this.prevClass === cls && this.prevTurnKey === turnKey ? 0 : 1
   }
 
-  push(row: { kind: string; role: string; turn_id?: string | null; turnId?: string; inTurn?: string; payload?: string | null }, outlined?: { agentSwitch?: unknown; staleResume?: unknown }) {
-    const delta = this.peekDelta(row, outlined)
+  peekDelta(
+    row: { kind: string; role: string; text?: string; turn_id?: string | null; turnId?: string; inTurn?: string; payload?: string | null },
+    outlined?: OutlinedCardFields,
+  ): number {
+    return this.deltaFor(classifyCardRow(row, outlined), row)
+  }
+
+  push(
+    row: { kind: string; role: string; text?: string; turn_id?: string | null; turnId?: string; inTurn?: string; payload?: string | null },
+    outlined?: OutlinedCardFields,
+  ) {
     const cls = classifyCardRow(row, outlined)
+    if (cls === "skip") return
+    this.cards += this.deltaFor(cls, row)
     const turnKey = (typeof row.turn_id === "string" && row.turn_id) || (typeof row.inTurn === "string" && row.inTurn) || (typeof row.turnId === "string" && row.turnId) || "__default__"
-    this.cards += delta
     if (cls === "divider") {
       this.prevClass = "divider"
       this.prevTurnKey = ""
@@ -743,9 +804,11 @@ export class CardRunTracker {
   }
 }
 
-export function countVisibleCards(messages: Array<{ kind: string; role: string; turnId?: string; inTurn?: string; agentSwitch?: unknown }>): number {
+export function countVisibleCards(
+  messages: Array<{ kind: string; role: string; text?: string; turnId?: string; inTurn?: string } & OutlinedCardFields>,
+): number {
   const tracker = new CardRunTracker()
-  for (const item of messages) tracker.push(item, { agentSwitch: item.agentSwitch })
+  for (const item of messages) tracker.push(item, item)
   return tracker.cards
 }
 

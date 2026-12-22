@@ -1446,16 +1446,81 @@ describe("push-to-start (r70 1.2a)", () => {
 
   test("a 410 activity_bound_elsewhere on start clears live_start and keeps the ticket (review 1126 I1)", async () => {
     const dropped: string[] = []
+    const liveStartDropped: string[] = []
     const h = harness(() => new Response(JSON.stringify({ error: "gone", reason: "activity_bound_elsewhere" }), { status: 410 }), {
       onTicketDropped: (_device, reason) => dropped.push(reason),
+      onLiveStartDropped: (_device, reason) => liveStartDropped.push(reason),
     })
     allow(h)
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: null, stale: false }).diagnostics.liveStartRegistered).toBe(true)
     h.card.turnStarted(h.session("A"), "x")
     await waitFor(() => h.posts.length === 1)
     expect(h.posts[0]!.event).toBe("start")
     await waitFor(() => h.store.deviceByKey(SESSION_KEY)?.live_start === null)
     expect(h.store.deviceByKey(SESSION_KEY)?.push_token).toBe(TICKET)
     expect(dropped).toEqual([])
+    expect(liveStartDropped).toEqual(["activity_bound_elsewhere"])
+    expect(h.card.sync({ deviceKey: SESSION_KEY, activityId: null, stale: false }).diagnostics.liveStartRegistered).toBe(false)
+  })
+
+  test("register/sync report liveStartRegistered, bad_ticket/android 410 skip onLiveStartDropped, and rotated liveStart survives stale 410", async () => {
+    const liveStartDropped: string[] = []
+    const ticketDropped: string[] = []
+    const androidH = harness(() => new Response(JSON.stringify({ error: "gone", reason: "Unregistered" }), { status: 410 }), {
+      onTicketDropped: (_device, reason) => ticketDropped.push(reason),
+      onLiveStartDropped: (_device, reason) => liveStartDropped.push(reason),
+    })
+    androidH.store.setDevicePushPlatform(SESSION_KEY, "android")
+    allow(androidH)
+    androidH.card.turnStarted(androidH.session("Android"), "x")
+    await waitFor(() => androidH.posts.length === 1)
+    await Bun.sleep(40)
+    expect(liveStartDropped).toEqual([])
+    expect(androidH.store.deviceByKey(SESSION_KEY)?.live_start).not.toBeNull()
+
+    const badTicketH = harness(() => new Response(JSON.stringify({ error: "gone", reason: "BadDeviceToken" }), { status: 410 }), {
+      onTicketDropped: (_device, reason) => ticketDropped.push(reason),
+      onLiveStartDropped: (_device, reason) => liveStartDropped.push(reason),
+    })
+    allow(badTicketH)
+    const regBefore = badTicketH.card.register({
+      activityId: "act-reg",
+      pushToken: TOKEN,
+      keepSeconds: 300,
+      locale: "zh",
+      deviceKey: SESSION_KEY,
+      startedAt: badTicketH.now(),
+    })
+    expect(regBefore.diagnostics.liveStartRegistered).toBe(true)
+    badTicketH.store.setDeviceLiveStart(SESSION_KEY, null)
+    const syncAfter = badTicketH.card.sync({ deviceKey: SESSION_KEY, activityId: "act-reg", stale: false })
+    expect(syncAfter.diagnostics.liveStartRegistered).toBe(false)
+    badTicketH.store.deleteLiveCard(SESSION_KEY)
+    allow(badTicketH)
+    badTicketH.card.turnStarted(badTicketH.session("BadTicket"), "x")
+    await waitFor(() => badTicketH.posts.length >= 1)
+    await waitFor(() => ticketDropped.length === 1)
+    expect(liveStartDropped).toEqual([])
+
+    // Rotate live_start while start request is in flight: stale 410 must preserve newer token and emit no drop.
+    const gate = Promise.withResolvers<Response>()
+    const rotatedToken = "99".repeat(32)
+    const rotateDropped: string[] = []
+    const rotateH = harness(() => gate.promise, {
+      onLiveStartDropped: (_device, reason) => rotateDropped.push(reason),
+    })
+    allow(rotateH)
+    rotateH.card.turnStarted(rotateH.session("Rotate"), "x")
+    await waitFor(() => rotateH.posts.length === 1)
+    rotateH.store.setDeviceLiveStart(SESSION_KEY, parseLiveStart({ token: rotatedToken, accountId: "acct-1", locale: "zh", keepSeconds: 300 }))
+    gate.resolve(new Response(JSON.stringify({ error: "gone", reason: "Unregistered" }), { status: 410 }))
+    await Bun.sleep(40)
+    expect(rotateDropped).toEqual([])
+    expect(JSON.parse(rotateH.store.deviceByKey(SESSION_KEY)!.live_start!).token).toBe(rotatedToken)
+
+    await androidH.card.abandonAll()
+    await badTicketH.card.abandonAll()
+    await rotateH.card.abandonAll()
   })
 
   test("no liveStart, no start", async () => {

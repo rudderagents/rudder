@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import type { HistoryEntry } from "./adapter/types"
-import { type CpuWorkerResponse, type CpuWorkerTask, handleCpuTaskInline, type ImageLadderRung, type SearchBatchItem, type SearchBatchMatch } from "./workers/cpu-worker"
+import { type AntigravityLogSummaryResult, type CpuWorkerResponse, type CpuWorkerTask, handleCpuTaskInline, type ImageLadderRung, type SearchBatchItem, type SearchBatchMatch } from "./workers/cpu-worker"
+import type { TranscriptRead } from "./handoff/claude-transcript"
 
 export type BoundedQueueOptions = {
   name: string
@@ -265,6 +266,23 @@ export type CpuWorkerRequest =
       quality: number
       encode: boolean
     }
+  | {
+      kind: "base64Decode"
+      value: string
+      emptyAllowed: boolean
+    }
+  | {
+      kind: "antigravityLogSummary"
+      dbPath: string
+      start?: number
+      loopLastStepField: number
+      plannerResponseStep: number
+      stepDone: number
+    }
+  | {
+      kind: "parseClaudeTranscript"
+      text: string
+    }
 
 export type CpuWorkerPoolOptions = {
   size?: number
@@ -400,6 +418,18 @@ export class CpuWorkerPool {
     req: { kind: "screenPrepare"; data: Uint8Array; cacheKey: string; cacheDir: string; maxEdge: number; quality: number; encode: boolean },
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<{ key: string; encoded?: Uint8Array }>
+  exec(
+    req: { kind: "base64Decode"; value: string; emptyAllowed: boolean },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<Uint8Array>
+  exec(
+    req: { kind: "antigravityLogSummary"; dbPath: string; start?: number; loopLastStepField: number; plannerResponseStep: number; stepDone: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<AntigravityLogSummaryResult | undefined>
+  exec(
+    req: { kind: "parseClaudeTranscript"; text: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<TranscriptRead>
   exec(req: CpuWorkerRequest, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<unknown> {
     if (!this.customWorker && !this.hasWorkerFile && !this.compiledWorkerMode) {
       return this.runInlineFallback(req, options)
@@ -457,6 +487,36 @@ export class CpuWorkerPool {
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<{ key: string; encoded?: Uint8Array }> {
     return this.exec({ kind: "screenPrepare", data: bytes, cacheKey, cacheDir, maxEdge, quality, encode }, options)
+  }
+
+  async decodeBase64Strict(
+    value: string,
+    emptyAllowed: boolean,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<Uint8Array> {
+    const out = await this.exec({ kind: "base64Decode", value, emptyAllowed }, options)
+    return out instanceof Uint8Array ? out : new Uint8Array(out)
+  }
+
+  antigravityLogSummary(
+    dbPath: string,
+    start: number | undefined,
+    loopLastStepField: number,
+    plannerResponseStep: number,
+    stepDone: number,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<AntigravityLogSummaryResult | undefined> {
+    return this.exec(
+      { kind: "antigravityLogSummary", dbPath, start, loopLastStepField, plannerResponseStep, stepDone },
+      options,
+    )
+  }
+
+  parseClaudeTranscript(
+    text: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<TranscriptRead> {
+    return this.exec({ kind: "parseClaudeTranscript", text }, options)
   }
 
   private async runInlineFallback(
@@ -759,6 +819,26 @@ export function workerPoolSnapshot() {
     git: gitQueueInstance?.metrics() ?? null,
     cpu: cpuPoolInstance?.metrics() ?? null,
   }
+}
+
+export async function mapConcurrent<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  if (items.length === 0) return results
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  let cursor = 0
+  const workers = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = cursor++
+      if (idx >= items.length) return
+      results[idx] = await fn(items[idx]!, idx)
+    }
+  })
+  await Promise.all(workers)
+  return results
 }
 
 export function closePools() {

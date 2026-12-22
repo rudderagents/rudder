@@ -1357,7 +1357,7 @@ describe("transcript cap and shared reads (review-1126 rudderd#2)", () => {
     expect(k.store.listMessages(session.id).filter((row) => row.kind === "text")).toHaveLength(2)
   })
 
-  test("quiet poll widens fallback timer to 15s when fs.watch is live and skips ps/daemonPids when registry is empty", async () => {
+  test("quiet poll widens fallback timer to 5m safety net when fs.watch is live, backs off idle bound terminals to 20s, and skips ps/daemonPids when registry is empty", async () => {
     const intervals: number[] = []
     let batchCalls = 0
     const origSetInterval = globalThis.setInterval
@@ -1385,31 +1385,36 @@ describe("transcript cap and shared reads (review-1126 rudderd#2)", () => {
     })
     try {
       await k.handoff.tick()
-      expect(intervals).toContain(15_000)
+      expect(intervals).toContain(300_000)
       expect(intervals).not.toContain(2_000)
       expect(batchCalls).toBe(0)
 
       const { nativeId, term } = terminalSession(k)
       await k.handoff.tick()
       await k.handoff.tick()
-      // Unbound terminal with healthy fs.watch stays on quiet poll (15s) instead of 2s churn.
-      expect(intervals.at(-1)).toBe(15_000)
+      // Unbound terminal with healthy fs.watch stays on 5m safety-net poll instead of 2s churn.
+      expect(intervals.at(-1)).toBe(300_000)
 
       await importOne(k, nativeId)
+      await k.handoff.tick()
+      // Bound idle terminal with no pending takeover or running background agents backs off to 20s.
+      expect(intervals.at(-1)).toBe(20_000)
+
+      term.setStatus("busy")
       await k.handoff.tick()
       expect(intervals.at(-1)).toBe(2_000)
 
       term.exit()
       await k.handoff.tick()
       await k.handoff.tick()
-      expect(intervals.at(-1)).toBe(15_000)
+      expect(intervals.at(-1)).toBe(300_000)
     } finally {
       await k.handoff.stop()
       spyInterval.mockRestore()
     }
   })
 
-  test("missing registryDir stays quiet at 60s without churn and recovers to 15s when created", async () => {
+  test("missing registryDir stays quiet at 60s without churn and recovers to 5m safety net when created", async () => {
     const intervals: number[] = []
     const origSetInterval = globalThis.setInterval
     const spyInterval = spyOn(globalThis, "setInterval").mockImplementation(((fn: Parameters<typeof setInterval>[0], ms?: number, ...rest: unknown[]) => {
@@ -1426,7 +1431,7 @@ describe("transcript cap and shared reads (review-1126 rudderd#2)", () => {
 
       mkdirSync(k.registryDir, { recursive: true })
       await k.handoff.tick()
-      expect(intervals.at(-1)).toBe(15_000)
+      expect(intervals.at(-1)).toBe(300_000)
     } finally {
       await k.handoff.stop()
       spyInterval.mockRestore()

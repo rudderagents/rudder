@@ -10,8 +10,7 @@
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto"
 import { type BigIntStats, constants } from "node:fs"
 import { copyFile, type FileHandle, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
-import { homedir } from "node:os"
-import { basename, dirname, extname, isAbsolute, join, parse, relative } from "node:path"
+import { basename, dirname, extname, isAbsolute, join, relative } from "node:path"
 import { ATTACHMENT_LIMIT_BYTES, type LocatedAttachment, type PlainFileAccess, fileVersion, findAttachment, openPlainFile, readPlainFile, readPlainWindow } from "./attachments"
 import { attachBinaryPayload } from "./binary-frame"
 import { imageMagic, jpegOrientation, sniffImage } from "./image-bytes"
@@ -21,7 +20,7 @@ import { formatSliceResult, sliceWindow } from "./relay-attachment"
 import { absolutePath, isPictureName, PICTURE_LIMIT_BYTES, picturePlacesInReply, readReply, type ReadReply, replyPictureForMention, touchedPicturePlaces } from "./reply-files"
 import { isUncPath, isWindows, refusesExternalPicture, windowsPathProblem } from "./platform"
 import { isWorkerPoolEnabled, sharedCpuPool } from "./worker-pool"
-import { assertNotProtected, hasHiddenSegment, resolveSafeAsync } from "./workspace"
+import { assertNotProtected, hasHiddenSegment, realpathDeepAsync, warmProtectedRoots } from "./workspace"
 
 export const FILE_LIMIT_BYTES = ATTACHMENT_LIMIT_BYTES
 export const THUMB_MAX_EDGE = 360
@@ -150,6 +149,10 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   if (windows && ((isUncPath(candidate) && !inside(cwd, candidate)) || windowsPathProblem(input) || windowsPathProblem(candidate))) {
     throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   }
+  await warmProtectedRoots()
+  assertNotProtected([candidate])
+  const resolvedParent = await realpathDeepAsync(dirname(candidate)).catch(() => null)
+  if (resolvedParent) assertNotProtected([join(resolvedParent, basename(candidate))])
   const root = await realpath(cwd).catch(() => null)
   if (!root) throw fail("session folder not found", "not_found")
   const real = await realpath(candidate).catch((error: NodeJS.ErrnoException) => {
@@ -175,32 +178,35 @@ async function requireImage(handle: FileHandle): Promise<void> {
 }
 
 /** The shared read policy for turn attachments and file cards, including cards from stored replies. */
-export async function locateReplyPicture(cwd: string, input: string): Promise<Located> {
+export async function locateReplyPicture(cwd: string, input: string, options: { windows?: boolean } = {}): Promise<Located> {
   const name = basename(input)
   if (!input || input.includes("\0")) throw fail("path required", "invalid")
   if (!isAbsolute(input) || !isPictureName(input)) throw fail(`${name} is not a picture path`, "forbidden")
-  if (inside(cwd, input)) return { ...await checkedLocation(cwd, input), name }
-  if (refusesExternalPicture(input)) throw fail(`${name} is outside the session folder`, "forbidden")
+  if (inside(cwd, input)) return { ...await checkedLocation(cwd, input, options), name }
+  const windows = options.windows ?? isWindows()
+  if (refusesExternalPicture(input, windows) || (windows && windowsPathProblem(input))) {
+    throw fail(`${name} is outside the session folder`, "forbidden")
+  }
 
-  // Antigravity keeps user-visible artifacts alongside internal, dot-prefixed session data.
-  const home = process.env.HOME || homedir()
-  const artifacts = join(".gemini", "antigravity-cli", "brain")
-  const brain = join(home, artifacts)
-  const root = inside(brain, input) ? brain : parse(input).root
+  // Verified real pictures may live in any non-protected directory, hidden or not; every open re-checks
+  // plain-file status, single link, size cap, and full image headers.
   let path: string
   let anchor: NonNullable<PlainFileAccess["root"]>
   try {
-    const canonicalRoot = await realpath(root)
-    if (root === brain && canonicalRoot !== join(await realpath(home), artifacts)) {
-      throw fail("artifact folder was redirected", "forbidden")
-    }
-    const rootIdentity = await lstat(canonicalRoot)
-    await resolveSafeAsync(input, root)
+    await warmProtectedRoots()
+    assertNotProtected([input])
+    // Resolve the parent before lstat(input) so firmlinks or ancestor symlinks into protected roots
+    // return forbidden without leaking whether the leaf exists.
+    const resolvedParent = await realpathDeepAsync(dirname(input)).catch(() => null)
+    if (resolvedParent) assertNotProtected([join(resolvedParent, name)])
     if (!(await lstat(input)).isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
     path = await realpath(input)
-    await resolveSafeAsync(path, canonicalRoot)
+    if (refusesExternalPicture(path, windows) || (windows && windowsPathProblem(path))) {
+      throw fail(`${name} is outside the session folder`, "forbidden")
+    }
+    assertNotProtected([input, path])
     const parent = dirname(path)
-    anchor = root === brain ? { path: canonicalRoot, identity: rootIdentity } : { path: parent, identity: await lstat(parent) }
+    anchor = { path: parent, identity: await lstat(parent) }
   } catch (error) {
     const missing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
     if (missing) throw fail(`${name} not found`, "not_found")
@@ -215,15 +221,18 @@ export async function locateReplyPicture(cwd: string, input: string): Promise<Lo
   return { path, name, singleLink: true, picture: true, access }
 }
 
-/** The picture checks on an open handle: a plain file, one name, at most PICTURE_LIMIT_BYTES, picture bytes. */
+const PICTURE_HEAD_BYTES = 256 * 1024
+
+/** The picture checks on an open handle: a plain file, one name, at most PICTURE_LIMIT_BYTES, valid image header. */
 async function checkPicture(handle: FileHandle, name: string) {
   const info = await handle.stat()
   if (!info.isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
   if (info.nlink !== 1) throw fail(`${name} has other names`, "forbidden")
+  if (info.size === 0) throw fail(`${name} is not a picture`, "forbidden")
   if (info.size > PICTURE_LIMIT_BYTES) throw fail(`${name} exceeds ${PICTURE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
-  const head = new Uint8Array(12)
+  const head = new Uint8Array(Math.min(info.size, PICTURE_HEAD_BYTES))
   const { bytesRead } = await handle.read(head, 0, head.length, 0)
-  if (imageMagic(head.subarray(0, bytesRead)) === null) throw fail(`${name} is not a picture`, "forbidden")
+  if (sniffImage(head.subarray(0, bytesRead)) === null) throw fail(`${name} is not a picture`, "forbidden")
   return info
 }
 
@@ -296,7 +305,7 @@ export class FileService {
   private readonly metaCache = new Map<string, Pick<FileStat, "width" | "height" | "durationMs">>()
   private cacheBytes: number | null = null
   private readonly fetched = new Map<string, ShippedFetch>()
-  private readonly replies = new Map<string, { text: string; read: Promise<ReadReply>; touched?: string[] }>()
+  private readonly replies = new Map<string, { length: number; hash: string; read: Promise<ReadReply>; touched?: string[] }>()
 
   constructor(private readonly options: FileServiceOptions) {
     this.platform = options.platform ?? process.platform
@@ -396,11 +405,22 @@ export class FileService {
     }
   }
 
+  /** Drops cached reply metadata when a session is deleted. */
+  forgetSession(sessionId: string): void {
+    const prefix = `${sessionId}\n`
+    for (const key of this.replies.keys()) {
+      if (key.startsWith(prefix)) this.replies.delete(key)
+    }
+  }
+
   /** `reply` read once while its text stays the same (least recently used dropped past REPLY_CACHE). */
   private read(reply: Reply): Promise<ReadReply> {
     const known = this.replies.get(reply.key)
     this.replies.delete(reply.key)
-    const entry = known && known.text === reply.text ? known : { text: reply.text, read: readReply(reply.text) }
+    const hash = createHash("sha256").update(reply.text).digest("hex")
+    const entry = known && known.length === reply.text.length && known.hash === hash
+      ? known
+      : { length: reply.text.length, hash, read: readReply(reply.text) }
     this.replies.set(reply.key, entry)
     if (this.replies.size > REPLY_CACHE) this.replies.delete(this.replies.keys().next().value as string)
     return entry.read
@@ -987,11 +1007,21 @@ export class FileService {
   private async trimOnce() {
     const dir = this.options.cacheDir
     const names = await readdir(dir).catch(() => [] as string[])
+    const candidates = names.filter((name) => name.endsWith(".jpg") && !name.includes(".tmp."))
     const entries: Array<{ path: string; size: number; at: number }> = []
-    for (const name of names) {
-      if (!name.endsWith(".jpg") || name.includes(".tmp.")) continue
-      const info = await stat(join(dir, name)).catch(() => null)
-      if (info?.isFile()) entries.push({ path: join(dir, name), size: info.size, at: info.mtimeMs })
+    const STAT_BATCH = 24
+    for (let i = 0; i < candidates.length; i += STAT_BATCH) {
+      const batch = candidates.slice(i, i + STAT_BATCH)
+      const results = await Promise.all(
+        batch.map(async (name) => {
+          const full = join(dir, name)
+          const info = await stat(full).catch(() => null)
+          return info?.isFile() ? { path: full, size: info.size, at: info.mtimeMs } : null
+        }),
+      )
+      for (const entry of results) {
+        if (entry) entries.push(entry)
+      }
     }
     let total = entries.reduce((sum, entry) => sum + entry.size, 0)
     entries.sort((a, b) => a.at - b.at)

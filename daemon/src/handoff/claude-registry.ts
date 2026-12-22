@@ -51,9 +51,11 @@ const psBatch = async (pids: readonly number[]): Promise<string> => {
     const timer = setTimeout(() => child.kill(), 2000)
     timer.unref?.()
     try {
-      return await new Response(child.stdout).text()
+      const stdout = await new Response(child.stdout).text()
+      return stdout
     } finally {
       clearTimeout(timer)
+      await child.exited.catch(() => {})
     }
   } catch {
     // No `ps` (Windows): nothing prefetched.

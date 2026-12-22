@@ -9,7 +9,7 @@ import { scaled } from "./test-support/wait"
 
 // Silence alone is not completion evidence. Explicit stop remains immediate.
 
-const GUARD = { checkMs: 10, writingMs: 60, blindWritingMs: 100, thinkingMs: 150, retryGraceMs: 10 }
+const GUARD = { checkMs: 10, writingMs: 60, blindMidWritingMs: 85, blindWritingMs: 130, thinkingMs: 180, retryGraceMs: 10 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
   const started = Date.now()
@@ -343,11 +343,12 @@ describe("turn activity", () => {
   })
 
   // Only an agent that proves it is at work while it writes a long tool call can be held to the short limit.
-  test("an agent that cannot report a long tool call gets a longer limit while writing", async () => {
+  // Blind agents stall faster when cut off mid-sentence than when paused cleanly at a sentence boundary.
+  test("an agent that cannot report a long tool call distinguishes mid-sentence and clean pauses", async () => {
     const spells: number[] = []
-    for (const reportsProgress of [true, false]) {
+    for (const [reportsProgress, text] of [[true, "half"], [false, "half"], [false, "half."]] as const) {
       const h = harness(async (_text, ctx) => {
-        ctx.emit({ type: "text", id: "t1", text: "half" })
+        ctx.emit({ type: "text", id: "t1", text })
         await hang(ctx)
       }, { reportsProgress })
       const sessionId = await h.start()
@@ -357,7 +358,9 @@ describe("turn activity", () => {
       await waitFor(() => h.outcome(sessionId) !== undefined)
     }
     expect(spells[0]).toBeGreaterThanOrEqual(GUARD.writingMs)
-    expect(spells[1]).toBeGreaterThanOrEqual(GUARD.blindWritingMs)
+    expect(spells[1]).toBeGreaterThanOrEqual(GUARD.blindMidWritingMs)
+    expect(spells[1]).toBeLessThan(GUARD.blindWritingMs)
+    expect(spells[2]).toBeGreaterThanOrEqual(GUARD.blindWritingMs)
   })
 
   test("an approval that opens late clears the stall, and continuing leaves it alone", async () => {
@@ -438,12 +441,53 @@ describe("turn activity", () => {
 
   test("what the agent's record held before this quiet spell does not put the stall off", async () => {
     const h = harness(async (_text, ctx) => {
-      ctx.emit({ type: "text", id: "t1", text: "half" })
+      ctx.emit({ type: "text", id: "t1", text: "half." })
       await hang(ctx)
     }, { progressedAt: (() => { let at: number | undefined; return async () => (at ??= Date.now()) })() })
     const sessionId = await h.start()
     await waitFor(() => stalled(h))
     expect(activities(h).findLast((activity) => activity)!.quietMs!).toBeGreaterThanOrEqual(GUARD.blindWritingMs)
+    await h.service.invoke("message.steer", { sessionId, action: "cancel" }, "stop")
+    await waitFor(() => h.outcome(sessionId) !== undefined)
+  })
+
+  test("turn_activity_stats persists across turns, caps at 500 rows, and feeds diagnostics.snapshot", async () => {
+    const h = harness(async (_text, ctx) => {
+      ctx.emit({ type: "text", id: "t1", text: "half" })
+      await hang(ctx)
+    })
+    const sessionId = await h.start()
+    await waitFor(() => stalled(h))
+    await h.service.invoke("message.steer", { sessionId, action: "cancel" }, "stop")
+    await waitFor(() => h.outcome(sessionId) !== undefined)
+    const diag = (await h.service.invoke("diagnostics.snapshot", {}, "d1")).result as {
+      snapshot: { turnActivity?: Array<{ agent: string; turns: number; stalledTurns: number; recoveredTurns: number; recoveryRate: number; writingP95Ms: number }> }
+    }
+    expect(diag.snapshot.turnActivity).toEqual([
+      expect.objectContaining({ agent: "claude", turns: 1, stalledTurns: 1, recoveredTurns: 0, recoveryRate: 0 }),
+    ])
+    for (let i = 0; i < 510; i += 1) {
+      h.store.recordTurnActivity({ at: 1_000 + i, agent: "antigravity", writingMs: i, thinkingMs: i * 2, stalled: i % 2 === 0 ? 1 : 0, recovered: i % 4 === 0 ? 1 : 0, endedBy: "done" })
+    }
+    const summary = h.store.turnActivitySummary()
+    expect(summary.reduce((acc, row) => acc + row.turns, 0)).toBe(500)
+    const agy = summary.find((row) => row.agent === "antigravity")!
+    expect(agy.turns).toBe(500)
+    expect(agy.stalledTurns).toBe(250)
+    expect(agy.recoveredTurns).toBe(125)
+    expect(agy.recoveryRate).toBe(0.5)
+    expect(agy.writingP95Ms).toBeGreaterThanOrEqual(480)
+  })
+
+  test("transport open lifecycle on turn start does not clobber writing stage", async () => {
+    const h = harness(async (_text, ctx) => {
+      ctx.emit({ type: "lifecycle", phase: "working", transport: "open", pendingFinalization: false })
+      ctx.emit({ type: "text", id: "t1", text: "half" })
+      await hang(ctx)
+    })
+    const sessionId = await h.start()
+    await waitFor(() => stalled(h))
+    expect(warn.mock.calls.some((call: unknown[]) => String(call[0]).includes("stalled while writing") && String(call[0]).includes("transport open"))).toBe(true)
     await h.service.invoke("message.steer", { sessionId, action: "cancel" }, "stop")
     await waitFor(() => h.outcome(sessionId) !== undefined)
   })

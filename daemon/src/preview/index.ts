@@ -5,21 +5,51 @@ import type { Store } from "../store"
 import { BoundedQueue } from "../worker-pool"
 
 export const PREVIEW_MAX_BYTES = 1024 * 1024
+export const PREVIEW_CHUNK_BYTES = 1024 * 1024
+export const PREVIEW_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 export const PREVIEW_MAX_REQUEST_BYTES = 1024 * 1024
 export const PREVIEW_TIMEOUT_MS = 10_000
+const PREVIEW_PROBE_TIMEOUT_MS = 800
+const PREVIEW_PROBE_READ_BYTES = 4096
+const PREVIEW_PROBE_CACHE_TTL_MS = 10_000
+const PREVIEW_PROBE_CACHE_MAX = 64
+const PREVIEW_LISTENING_CACHE_TTL_MS = 3_000
+const PREVIEW_PROBE_DEBOUNCE_MS = 150
+const PREVIEW_MAX_SESSION_PROBES = 4
+const PREVIEW_MAX_DISMISSED_SESSIONS = 128
+const PREVIEW_MAX_SCAN_CHARS = 8_192
+const PREVIEW_SCAN_OVERLAP_CHARS = 128
+const PREVIEW_SCAN_OFFSETS_MAX = 512
+const PREVIEW_MAX_TITLE_CHARS = 80
+const PREVIEW_SPOOL_MAX_ENTRIES = 8
+const PREVIEW_SPOOL_MAX_BYTES = 32 * 1024 * 1024
+const PREVIEW_SPOOL_IDLE_TTL_MS = 30_000
 const LSOF_TIMEOUT_MS = 2_000
 const MAX_DETECTED_URLS_PER_SESSION = 16
 const MAX_TRACKED_PORTS = 64
 const MAX_SESSIONS_PER_PORT = 32
 const DETECTED_PORT_TTL_MS = 60 * 60_000
 const MAX_PREVIEW_HEADERS_BYTES = MAX_BINARY_HEADER_BYTES - 16 * 1024
+const VIRTUAL_DOMAIN_SUFFIX = ".preview.rudder.local"
 
 const META_ENABLED = "local_preview_enabled"
 const META_ALLOWED_PORTS = "local_preview_allowed_ports"
 const META_DISABLED_PORTS = "local_preview_disabled_ports"
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
+// Local admin, proxy, database, container, AI, and debugger ports must never be auto-shared from untrusted chat output.
+export const SENSITIVE_LOOPBACK_PORTS = new Set([
+  2375, 2376, 2379, 2380, 3306, 5432, 5900, 6379, 6443, 7890, 7891, 7897, 8787, 9090, 9091, 9200, 9222, 9229, 9300,
+  10808, 10809, 11211, 11434, 27017,
+])
 const LOCAL_URL_PATTERN = /\b(https?):\/\/(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(\/[^\s"'`<>)\]}.,;:]*)?/gi
+const HTML_TITLE_PATTERN = /<title[^>]*>([\s\S]{1,400}?)<\/title>/i
+
+export type PreviewScheme = "http" | "https"
+
+export function isSensitiveLoopbackPort(port: number): boolean {
+  return port < 1024 || SENSITIVE_LOOPBACK_PORTS.has(port)
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -36,6 +66,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 ])
 
 export type DetectedPreviewUrl = {
+  scheme: PreviewScheme
   port: number
   path: string
   framework: string
@@ -43,6 +74,7 @@ export type DetectedPreviewUrl = {
 }
 
 export type PreviewPortEntry = {
+  scheme: PreviewScheme
   port: number
   label: string
   framework: string
@@ -53,6 +85,24 @@ export type PreviewPortEntry = {
   sessionIds: string[]
 }
 
+export type VerifiedPreviewTarget = {
+  scheme: PreviewScheme
+  port: number
+  path: string
+  framework: string
+  displayURL: string
+  label: string
+  title?: string
+  listening: true
+  verified: true
+  verifiedAt: number
+}
+
+export type PreviewSessionTargetsSnapshot = {
+  enabled: boolean
+  targets: VerifiedPreviewTarget[]
+}
+
 export type PreviewPortsSnapshot = {
   enabled: boolean
   maxBytes: number
@@ -61,25 +111,53 @@ export type PreviewPortsSnapshot = {
 
 export type PreviewFetchInput = {
   host?: string
+  scheme?: string
   port: number
   method?: string
   path?: string
   headers?: Record<string, string>
   body?: Uint8Array | null
   preferBinary?: boolean
+  allowChunked?: boolean
+  ownerKey?: string
+}
+
+export type PreviewFetchChunkInput = {
+  streamId: string
+  offset?: number
+  ownerKey?: string
+  preferBinary?: boolean
+  cancel?: boolean
 }
 
 export type PreviewFetchResult = {
   status: number
   statusText: string
   headers: Record<string, string>
+  setCookies?: string[]
   bytes: number
   truncated: boolean
+  binary?: boolean
+  data?: string
+  streamId?: string
+  offset?: number
+  totalBytes?: number
+  hasMore?: boolean
+}
+
+export type PreviewFetchChunkResult = {
+  ok?: true
+  streamId?: string
+  offset?: number
+  bytes: number
+  totalBytes?: number
+  hasMore: boolean
   binary?: boolean
   data?: string
 }
 
 export type ValidatedPreviewTarget = {
+  scheme: PreviewScheme
   host: "127.0.0.1" | "localhost" | "::1"
   port: number
   path: string
@@ -94,10 +172,16 @@ type PreviewErrorCode =
   | "preview_invalid_path"
   | "preview_self_port"
   | "preview_unreachable"
+  | "preview_too_large"
+  | "forbidden"
   | "invalid"
 
 function previewError(code: PreviewErrorCode, message: string): Error & { code: PreviewErrorCode } {
   return Object.assign(new Error(message), { code })
+}
+
+function normalizeScheme(raw: unknown): PreviewScheme {
+  return typeof raw === "string" && raw.trim().toLowerCase() === "https" ? "https" : "http"
 }
 
 function inferFramework(context: string, port: number): string {
@@ -117,12 +201,13 @@ export function detectLocalhostUrls(text: string, selfPorts: ReadonlySet<number>
   const seen = new Set<string>()
   const out: DetectedPreviewUrl[] = []
   for (const match of text.matchAll(LOCAL_URL_PATTERN)) {
+    const scheme = normalizeScheme(match[1])
     const port = Number(match[3])
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue
     if (selfPorts.has(port)) continue
     const rawPath = match[4] || "/"
     const path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`
-    const key = `${port}:${path}`
+    const key = `${scheme}:${port}:${path}`
     if (seen.has(key)) continue
     seen.add(key)
     const matchIndex = match.index ?? 0
@@ -131,6 +216,7 @@ export function detectLocalhostUrls(text: string, selfPorts: ReadonlySet<number>
     const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd
     const context = text.slice(Math.max(lineStart, matchIndex - 80), Math.min(lineEnd, matchIndex + match[0].length + 40))
     out.push({
+      scheme,
       port,
       path,
       framework: inferFramework(context, port),
@@ -142,9 +228,10 @@ export function detectLocalhostUrls(text: string, selfPorts: ReadonlySet<number>
 }
 
 export function validatePreviewTarget(
-  input: { host?: string; port: unknown; path?: string },
+  input: { host?: string; scheme?: unknown; port: unknown; path?: string },
   selfPorts: ReadonlySet<number> = new Set([DAEMON_PORT]),
 ): ValidatedPreviewTarget {
+  const scheme = normalizeScheme(input.scheme)
   const rawHost = (input.host ?? "127.0.0.1").trim().toLowerCase()
   if (!ALLOWED_LOOPBACK_HOSTS.has(rawHost)) {
     throw previewError("preview_forbidden_host", `preview host must be loopback, got ${rawHost || "(empty)"}`)
@@ -162,15 +249,22 @@ export function validatePreviewTarget(
     throw previewError("preview_self_port", `preview cannot target rudderd port ${port}`)
   }
   const rawPath = input.path === undefined || input.path === "" ? "/" : input.path
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/") || rawPath.startsWith("//") || /[\r\n]/.test(rawPath)) {
+  if (
+    typeof rawPath !== "string"
+    || !rawPath.startsWith("/")
+    || rawPath.startsWith("//")
+    || rawPath.startsWith("/\\")
+    || hasControlChar(rawPath)
+  ) {
     throw previewError("preview_invalid_path", `invalid preview path: ${String(rawPath)}`)
   }
   const upstreamHost = host === "::1" ? "[::1]" : "127.0.0.1"
   return {
+    scheme,
     host,
     port,
     path: rawPath,
-    upstreamURL: `http://${upstreamHost}:${port}${rawPath}`,
+    upstreamURL: `${scheme}://${upstreamHost}:${port}${rawPath}`,
   }
 }
 
@@ -197,14 +291,37 @@ function writePortSet(store: Store, key: string, ports: ReadonlySet<number>): vo
   store.setMeta(key, JSON.stringify(sorted))
 }
 
-function sanitizeHeaders(raw?: Record<string, string>): Headers {
+function isLoopbackOrVirtualHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase()
+  return ALLOWED_LOOPBACK_HOSTS.has(lower) || lower.endsWith(VIRTUAL_DOMAIN_SUFFIX)
+}
+
+function rewriteLoopbackRequestHeader(value: string, target: ValidatedPreviewTarget, isReferer: boolean): string {
+  try {
+    const parsed = new URL(value.trim())
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return value
+    if (!isLoopbackOrVirtualHost(parsed.hostname)) return value
+    const origin = `${target.scheme}://localhost:${target.port}`
+    return isReferer ? `${origin}${parsed.pathname}${parsed.search}${parsed.hash}` : origin
+  } catch {
+    return value
+  }
+}
+
+function sanitizeHeaders(raw: Record<string, string> | undefined, target: ValidatedPreviewTarget): Headers {
   const headers = new Headers()
   if (!raw) return headers
   for (const [k, v] of Object.entries(raw)) {
     const lower = k.toLowerCase()
     if (HOP_BY_HOP_HEADERS.has(lower)) continue
     if (/[\r\n]/.test(k) || /[\r\n]/.test(v)) continue
-    headers.set(k, v)
+    if (lower === "origin") {
+      headers.set("origin", rewriteLoopbackRequestHeader(v, target, false))
+    } else if (lower === "referer") {
+      headers.set("referer", rewriteLoopbackRequestHeader(v, target, true))
+    } else {
+      headers.set(k, v)
+    }
   }
   return headers
 }
@@ -249,25 +366,87 @@ function isConnRefusedError(err: unknown): boolean {
   return /ECONNREFUSED|connection refused|unable to connect/i.test(msg)
 }
 
-function capResponseHeaders(headers: Headers, bodyBytes: number): Record<string, string> {
+function extractSetCookies(headers: Headers): string[] {
+  const maybeGetSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie
+  if (typeof maybeGetSetCookie === "function") {
+    const values = maybeGetSetCookie.call(headers)
+    return Array.isArray(values) ? values.filter((v) => typeof v === "string" && !/[\r\n]/.test(v)) : []
+  }
+  const single = headers.get("set-cookie")
+  return single && !/[\r\n]/.test(single) ? [single] : []
+}
+
+function capResponseHeaders(headers: Headers, bodyBytes: number): { headers: Record<string, string>; setCookies: string[] } {
   const out: Record<string, string> = { "content-length": String(bodyBytes) }
   let used = Buffer.byteLength(JSON.stringify(out), "utf8")
   const priority = new Set(["content-type", "location", "cache-control", "etag", "last-modified", "content-disposition"])
   const deferred: Array<[string, string]> = []
   const tryAdd = (key: string, value: string) => {
     const delta = Buffer.byteLength(JSON.stringify([key, value]), "utf8") + 2
-    if (used + delta > MAX_PREVIEW_HEADERS_BYTES) return
+    if (used + delta > MAX_PREVIEW_HEADERS_BYTES) return false
     out[key] = value
     used += delta
+    return true
   }
   headers.forEach((value, key) => {
     const lower = key.toLowerCase()
-    if (lower === "transfer-encoding" || lower === "content-encoding" || lower === "content-length") return
+    if (lower === "transfer-encoding" || lower === "content-encoding" || lower === "content-length" || lower === "set-cookie") {
+      return
+    }
     if (priority.has(lower)) tryAdd(lower, value)
     else deferred.push([lower, value])
   })
+  const setCookies: string[] = []
+  for (const cookie of extractSetCookies(headers)) {
+    const delta = Buffer.byteLength(JSON.stringify(cookie), "utf8") + 2
+    if (used + delta > MAX_PREVIEW_HEADERS_BYTES) break
+    setCookies.push(cookie)
+    used += delta
+  }
   for (const [key, value] of deferred) tryAdd(key, value)
-  return out
+  return { headers: out, setCookies }
+}
+
+function boundedSlice(text: string): string {
+  if (text.length <= PREVIEW_MAX_SCAN_CHARS) return text
+  const half = PREVIEW_MAX_SCAN_CHARS / 2
+  return `${text.slice(0, half)}\n${text.slice(-half)}`
+}
+
+function extractHtmlTitle(html: string): string | undefined {
+  const match = HTML_TITLE_PATTERN.exec(html)
+  if (!match?.[1]) return undefined
+  const decoded = match[1]
+    .replace(/<[^>]*>/g, "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!decoded) return undefined
+  return decoded.length > PREVIEW_MAX_TITLE_CHARS ? decoded.slice(0, PREVIEW_MAX_TITLE_CHARS) : decoded
+}
+
+function isHtmlPrefix(text: string): boolean {
+  const trimmed = text.trimStart().slice(0, 64).toLowerCase()
+  return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html")
+}
+
+async function cancelBodySafely(body: ReadableStream<Uint8Array> | null): Promise<void> {
+  if (!body) return
+  try {
+    await body.cancel()
+  } catch {
+    // Best-effort cancellation to release upstream loopback sockets.
+  }
+}
+
+function loopbackFetchInit(init: RequestInit, scheme: PreviewScheme): RequestInit {
+  if (scheme !== "https") return init
+  // Only called after validatePreviewTarget restricts host strictly to loopback.
+  return Object.assign({}, init, { tls: { rejectUnauthorized: false } }) as RequestInit
 }
 
 async function discoverListeningPortsAsync(selfPorts: ReadonlySet<number>): Promise<Map<number, string>> {
@@ -308,23 +487,59 @@ async function discoverListeningPortsAsync(selfPorts: ReadonlySet<number>): Prom
 }
 
 type DetectedPortState = {
+  scheme: PreviewScheme
   framework: string
   path: string
   sessionIds: Set<string>
   lastSeenAt: number
 }
 
+type ProbeResult = {
+  listening: boolean
+  isWeb: boolean
+  scheme: PreviewScheme
+  title?: string
+  verifiedAt: number
+}
+
+type SpoolEntry = {
+  ownerKey: string
+  bytes: Uint8Array
+  createdAt: number
+  lastAccessAt: number
+}
+
 export class PreviewService {
   private readonly detectedByPort = new Map<number, DetectedPortState>()
+  private readonly probeCache = new Map<string, ProbeResult>()
+  private readonly lastLiveStateByPort = new Map<number, boolean>()
+  private readonly dismissedBySession = new Map<string, Set<number>>()
+  private readonly pendingProbeTimers = new Map<number, ReturnType<typeof setTimeout>>()
+  private readonly chunkSpool = new Map<string, SpoolEntry>()
+  private spoolSweepTimer: ReturnType<typeof setTimeout> | null = null
+  private spoolBytes = 0
+  private readonly scanOffsets = new Map<string, number>()
+  private cachedEnabled: boolean | null = null
+  private cachedAllowedPorts: Set<number> | null = null
+  private cachedDisabledPorts: Set<number> | null = null
+  private listeningCache: { at: number; ports: Map<number, string> } | null = null
+  private listeningInFlight: Promise<Map<number, string>> | null = null
   private readonly readSelfPorts: () => ReadonlySet<number>
   private readonly discoverPorts: (selfPorts: ReadonlySet<number>) => Promise<Map<number, string>>
   private readonly fetchImpl: typeof fetch
   private readonly emitMachineUpsert?: () => void
+  private disposed = false
   private readonly fetchQueue = new BoundedQueue({
     name: "preview-fetch",
     maxConcurrency: 4,
     maxQueue: 16,
     taskTimeoutMs: PREVIEW_TIMEOUT_MS + 2_000,
+  })
+  private readonly probeQueue = new BoundedQueue({
+    name: "preview-probe",
+    maxConcurrency: 2,
+    maxQueue: 16,
+    taskTimeoutMs: 3_000,
   })
 
   constructor(
@@ -351,6 +566,80 @@ export class PreviewService {
     this.emitMachineUpsert = options.emitMachineUpsert
   }
 
+  dispose(): void {
+    this.disposed = true
+    for (const timer of this.pendingProbeTimers.values()) clearTimeout(timer)
+    this.pendingProbeTimers.clear()
+    if (this.spoolSweepTimer) {
+      clearTimeout(this.spoolSweepTimer)
+      this.spoolSweepTimer = null
+    }
+    this.chunkSpool.clear()
+    this.spoolBytes = 0
+    this.scanOffsets.clear()
+    this.invalidateConfigCache()
+    this.probeCache.clear()
+    this.lastLiveStateByPort.clear()
+    this.dismissedBySession.clear()
+    this.listeningCache = null
+    this.listeningInFlight = null
+    this.fetchQueue.close()
+    this.probeQueue.close()
+  }
+
+  invalidateConfigCache(): void {
+    this.cachedEnabled = null
+    this.cachedAllowedPorts = null
+    this.cachedDisabledPorts = null
+  }
+
+  private getAllowedPorts(): Set<number> {
+    if (this.cachedAllowedPorts === null) {
+      this.cachedAllowedPorts = readPortSet(this.store, META_ALLOWED_PORTS)
+    }
+    return this.cachedAllowedPorts
+  }
+
+  private getDisabledPorts(): Set<number> {
+    if (this.cachedDisabledPorts === null) {
+      this.cachedDisabledPorts = readPortSet(this.store, META_DISABLED_PORTS)
+    }
+    return this.cachedDisabledPorts
+  }
+
+  private clearSpoolEntry(streamId: string, entry: SpoolEntry): void {
+    this.spoolBytes = Math.max(0, this.spoolBytes - entry.bytes.byteLength)
+    this.chunkSpool.delete(streamId)
+    if (this.chunkSpool.size === 0 && this.spoolSweepTimer) {
+      clearTimeout(this.spoolSweepTimer)
+      this.spoolSweepTimer = null
+    }
+  }
+
+  private armSpoolSweepTimer(): void {
+    if (this.disposed || this.chunkSpool.size === 0 || this.spoolSweepTimer) return
+    this.spoolSweepTimer = setTimeout(() => {
+      this.spoolSweepTimer = null
+      if (this.disposed) return
+      this.sweepSpool()
+      if (this.chunkSpool.size > 0) this.armSpoolSweepTimer()
+    }, PREVIEW_SPOOL_IDLE_TTL_MS)
+    this.spoolSweepTimer.unref?.()
+  }
+
+  dropOwner(ownerKey: string): void {
+    for (const [id, entry] of this.chunkSpool) {
+      if (entry.ownerKey === ownerKey) this.clearSpoolEntry(id, entry)
+    }
+  }
+
+  clearSessionScanOffsets(sessionId: string): void {
+    const prefix = `${sessionId}\0`
+    for (const key of this.scanOffsets.keys()) {
+      if (key.startsWith(prefix)) this.scanOffsets.delete(key)
+    }
+  }
+
   private pruneDetected(now = Date.now()): boolean {
     let changed = false
     for (const [port, entry] of this.detectedByPort) {
@@ -362,8 +651,180 @@ export class PreviewService {
     return changed
   }
 
+  private sweepSpool(now = Date.now()): void {
+    for (const [id, entry] of this.chunkSpool) {
+      if (now - entry.lastAccessAt >= PREVIEW_SPOOL_IDLE_TTL_MS) {
+        this.clearSpoolEntry(id, entry)
+      }
+    }
+  }
+
+  private storeSpool(ownerKey: string, bytes: Uint8Array, now = Date.now()): string {
+    this.sweepSpool(now)
+    if (bytes.byteLength > PREVIEW_SPOOL_MAX_BYTES) {
+      throw previewError("preview_too_large", `response exceeds ${PREVIEW_SPOOL_MAX_BYTES} byte spool limit`)
+    }
+    while (
+      this.chunkSpool.size >= PREVIEW_SPOOL_MAX_ENTRIES
+      || this.spoolBytes + bytes.byteLength > PREVIEW_SPOOL_MAX_BYTES
+    ) {
+      const oldestKey = this.chunkSpool.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = this.chunkSpool.get(oldestKey)
+      if (oldest) this.clearSpoolEntry(oldestKey, oldest)
+      else this.chunkSpool.delete(oldestKey)
+    }
+    const streamId = crypto.randomUUID()
+    this.chunkSpool.set(streamId, { ownerKey, bytes, createdAt: now, lastAccessAt: now })
+    this.spoolBytes += bytes.byteLength
+    this.armSpoolSweepTimer()
+    return streamId
+  }
+
+  private async discoverListeningCached(force = false): Promise<Map<number, string>> {
+    const now = Date.now()
+    if (!force && this.listeningCache && now - this.listeningCache.at < PREVIEW_LISTENING_CACHE_TTL_MS) {
+      return this.listeningCache.ports
+    }
+    if (!force && this.listeningInFlight) return this.listeningInFlight
+    const selfPorts = this.readSelfPorts()
+    const promise = this.discoverPorts(selfPorts)
+      .then((found) => {
+        for (const p of selfPorts) found.delete(p)
+        this.listeningCache = { at: Date.now(), ports: found }
+        return found
+      })
+      .finally(() => {
+        if (this.listeningInFlight === promise) this.listeningInFlight = null
+      })
+    this.listeningInFlight = promise
+    return promise
+  }
+
+  private writeProbeCache(key: string, value: ProbeResult): void {
+    this.probeCache.delete(key)
+    while (this.probeCache.size >= PREVIEW_PROBE_CACHE_MAX) {
+      const oldest = this.probeCache.keys().next().value
+      if (oldest === undefined) break
+      this.probeCache.delete(oldest)
+    }
+    this.probeCache.set(key, value)
+  }
+
+  private recordLiveTransition(port: number, live: boolean): boolean {
+    const previous = this.lastLiveStateByPort.get(port)
+    this.lastLiveStateByPort.delete(port)
+    while (this.lastLiveStateByPort.size >= MAX_TRACKED_PORTS) {
+      const oldest = this.lastLiveStateByPort.keys().next().value
+      if (oldest === undefined) break
+      this.lastLiveStateByPort.delete(oldest)
+    }
+    this.lastLiveStateByPort.set(port, live)
+    if (live && previous === false) {
+      for (const dismissed of this.dismissedBySession.values()) {
+        dismissed.delete(port)
+      }
+      return true
+    }
+    return previous !== undefined && previous !== live
+  }
+
+  private clearDismissedPort(port: number, sessionId?: string): void {
+    if (sessionId) {
+      this.dismissedBySession.get(sessionId)?.delete(port)
+      return
+    }
+    for (const dismissed of this.dismissedBySession.values()) {
+      dismissed.delete(port)
+    }
+  }
+
+  private isDismissed(sessionId: string, port: number): boolean {
+    return this.dismissedBySession.get(sessionId)?.has(port) === true
+  }
+
+  private upsertDetectedCandidate(
+    sessionId: string,
+    item: DetectedPreviewUrl,
+    now = Date.now(),
+    verifiedScheme = false,
+  ): boolean {
+    const existing = this.detectedByPort.get(item.port)
+    let changed = false
+    if (!existing) {
+      while (this.detectedByPort.size >= MAX_TRACKED_PORTS) {
+        const oldestPort = this.detectedByPort.keys().next().value
+        if (oldestPort === undefined) break
+        this.detectedByPort.delete(oldestPort)
+      }
+      this.detectedByPort.set(item.port, {
+        scheme: item.scheme,
+        framework: item.framework,
+        path: item.path,
+        sessionIds: new Set([sessionId]),
+        lastSeenAt: now,
+      })
+      changed = true
+    } else {
+      this.detectedByPort.delete(item.port)
+      this.detectedByPort.set(item.port, existing)
+      existing.lastSeenAt = now
+      if (!existing.sessionIds.has(sessionId)) {
+        while (existing.sessionIds.size >= MAX_SESSIONS_PER_PORT) {
+          const oldestSession = existing.sessionIds.values().next().value
+          if (oldestSession === undefined) break
+          existing.sessionIds.delete(oldestSession)
+        }
+        existing.sessionIds.add(sessionId)
+        changed = true
+      } else {
+        existing.sessionIds.delete(sessionId)
+        existing.sessionIds.add(sessionId)
+      }
+      if (item.path !== "/" && existing.path === "/") {
+        existing.path = item.path
+        changed = true
+      }
+      if (verifiedScheme) {
+        if (existing.scheme !== item.scheme) {
+          existing.scheme = item.scheme
+          changed = true
+        }
+      } else if (item.scheme === "https" && existing.scheme === "http") {
+        existing.scheme = "https"
+        changed = true
+      }
+      if (existing.framework === "Dev server" && item.framework !== "Dev server") {
+        existing.framework = item.framework
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  private scheduleBackgroundProbe(sessionId: string, port: number, scheme: PreviewScheme, path: string): void {
+    if (this.disposed || isSensitiveLoopbackPort(port)) return
+    if (this.pendingProbeTimers.has(port)) return
+    const timer = setTimeout(() => {
+      this.pendingProbeTimers.delete(port)
+      if (this.disposed || !this.isEnabled()) return
+      void this.probeLoopbackWeb(port, scheme, path).then((result) => {
+        if (this.disposed) return
+        if (result.isWeb) {
+          this.broadcast(eventFrame("preview.ports.updated", { sessionId, enabled: this.isEnabled(), port }))
+        }
+      }).catch(() => {
+        // Probe failures simply keep the unverified candidate hidden.
+      })
+    }, PREVIEW_PROBE_DEBOUNCE_MS)
+    timer.unref?.()
+    this.pendingProbeTimers.set(port, timer)
+  }
+
   forgetSession(sessionId: string): void {
     let changed = this.pruneDetected()
+    this.dismissedBySession.delete(sessionId)
+    this.clearSessionScanOffsets(sessionId)
     for (const [port, entry] of this.detectedByPort) {
       if (entry.sessionIds.delete(sessionId)) {
         changed = true
@@ -375,83 +836,305 @@ export class PreviewService {
     }
   }
 
+  dismissSessionTarget(sessionId: string, port: number): { ok: true } {
+    const cleanSession = sessionId.trim()
+    if (!cleanSession) throw previewError("invalid", "sessionId is required")
+    const target = validatePreviewTarget({ port }, this.readSelfPorts())
+    let set = this.dismissedBySession.get(cleanSession)
+    if (!set) {
+      while (this.dismissedBySession.size >= PREVIEW_MAX_DISMISSED_SESSIONS) {
+        const oldest = this.dismissedBySession.keys().next().value
+        if (oldest === undefined) break
+        this.dismissedBySession.delete(oldest)
+      }
+      set = new Set<number>()
+    } else {
+      this.dismissedBySession.delete(cleanSession)
+    }
+    this.dismissedBySession.set(cleanSession, set)
+    set.add(target.port)
+    this.broadcast(eventFrame("preview.ports.updated", { sessionId: cleanSession, port: target.port, dismissed: true }))
+    return { ok: true }
+  }
+
   isEnabled(): boolean {
-    return this.store.getMeta(META_ENABLED) !== "0"
+    if (this.cachedEnabled === null) {
+      this.cachedEnabled = this.store.getMeta(META_ENABLED) !== "0"
+    }
+    return this.cachedEnabled
   }
 
   isPortShared(port: number, detectedInChat: boolean): boolean {
-    const disabled = readPortSet(this.store, META_DISABLED_PORTS)
-    if (disabled.has(port)) return false
-    const allowed = readPortSet(this.store, META_ALLOWED_PORTS)
-    if (allowed.has(port)) return true
+    if (this.getDisabledPorts().has(port)) return false
+    if (this.getAllowedPorts().has(port)) return true
+    if (isSensitiveLoopbackPort(port)) return false
     return detectedInChat
   }
 
-  noteSessionOutput(sessionId: string, chunk: string | undefined): void {
-    if (!chunk || (!chunk.includes("localhost") && !chunk.includes("127.0.0.1") && !chunk.includes("::1"))) {
+  noteSessionOutput(sessionId: string, chunk: string | undefined, messageId?: string): void {
+    if (!chunk) return
+    let target = chunk
+    if (messageId) {
+      const scanKey = `${sessionId}\0${messageId}`
+      const prevOffset = this.scanOffsets.get(scanKey) ?? 0
+      if (chunk.length <= prevOffset) {
+        if (chunk.length === prevOffset) return
+        target = chunk
+      } else if (prevOffset > 0) {
+        target = chunk.slice(Math.max(0, prevOffset - PREVIEW_SCAN_OVERLAP_CHARS))
+      }
+      this.scanOffsets.delete(scanKey)
+      while (this.scanOffsets.size >= PREVIEW_SCAN_OFFSETS_MAX) {
+        const oldest = this.scanOffsets.keys().next().value
+        if (oldest === undefined) break
+        this.scanOffsets.delete(oldest)
+      }
+      this.scanOffsets.set(scanKey, chunk.length)
+    }
+    if (!target.includes("localhost") && !target.includes("127.0.0.1") && !target.includes("::1")) {
       return
     }
     const now = Date.now()
-    let changed = this.pruneDetected(now)
-    const urls = detectLocalhostUrls(chunk, this.readSelfPorts())
+    const pruned = this.pruneDetected(now)
+    const urls = detectLocalhostUrls(target, this.readSelfPorts())
     if (urls.length === 0) {
-      if (changed) this.broadcast(eventFrame("preview.ports.updated", { count: this.detectedByPort.size }))
+      if (pruned) this.broadcast(eventFrame("preview.ports.updated", { count: this.detectedByPort.size }))
       return
     }
     for (const item of urls) {
-      const existing = this.detectedByPort.get(item.port)
-      if (!existing) {
-        while (this.detectedByPort.size >= MAX_TRACKED_PORTS) {
-          const oldestPort = this.detectedByPort.keys().next().value
-          if (oldestPort === undefined) break
-          this.detectedByPort.delete(oldestPort)
-        }
-        this.detectedByPort.set(item.port, {
-          framework: item.framework,
-          path: item.path,
-          sessionIds: new Set([sessionId]),
-          lastSeenAt: now,
-        })
-        changed = true
-      } else {
-        // Refresh LRU order.
-        this.detectedByPort.delete(item.port)
-        this.detectedByPort.set(item.port, existing)
-        existing.lastSeenAt = now
-        if (!existing.sessionIds.has(sessionId)) {
-          while (existing.sessionIds.size >= MAX_SESSIONS_PER_PORT) {
-            const oldestSession = existing.sessionIds.values().next().value
-            if (oldestSession === undefined) break
-            existing.sessionIds.delete(oldestSession)
+      this.upsertDetectedCandidate(sessionId, item, now)
+      if (this.isPortShared(item.port, true)) {
+        this.scheduleBackgroundProbe(sessionId, item.port, item.scheme, item.path)
+      }
+    }
+    if (pruned) {
+      this.broadcast(eventFrame("preview.ports.updated", { sessionId, count: this.detectedByPort.size }))
+    }
+  }
+
+  async probeLoopbackWeb(
+    port: number,
+    scheme: PreviewScheme = "http",
+    path = "/",
+    options: { force?: boolean; allowExplicit?: boolean; listening?: Map<number, string> } = {},
+  ): Promise<ProbeResult> {
+    const selfPorts = this.readSelfPorts()
+    const target = validatePreviewTarget({ scheme, port, path }, selfPorts)
+    const cacheKey = `${target.scheme}:${target.port}:${target.path}`
+    const now = Date.now()
+    if (!options.force) {
+      const cached = this.probeCache.get(cacheKey)
+      if (cached && now - cached.verifiedAt < PREVIEW_PROBE_CACHE_TTL_MS) {
+        return cached
+      }
+    }
+    const listening = options.listening ?? await this.discoverListeningCached(Boolean(options.force))
+    if (!listening.has(target.port)) {
+      const dead: ProbeResult = { listening: false, isWeb: false, scheme: target.scheme, verifiedAt: Date.now() }
+      this.writeProbeCache(cacheKey, dead)
+      this.recordLiveTransition(target.port, false)
+      return dead
+    }
+    const allowed = this.getAllowedPorts()
+    if (isSensitiveLoopbackPort(target.port) && !allowed.has(target.port) && !options.allowExplicit) {
+      const blocked: ProbeResult = { listening: true, isWeb: false, scheme: target.scheme, verifiedAt: Date.now() }
+      this.writeProbeCache(cacheKey, blocked)
+      return blocked
+    }
+    return this.probeQueue.run(async (queueSignal) => {
+      const combined = AbortSignal.any([queueSignal, AbortSignal.timeout(PREVIEW_PROBE_TIMEOUT_MS)])
+      const fetchOnce = async (current: ValidatedPreviewTarget): Promise<Response> => {
+        const init = loopbackFetchInit({
+          method: "GET",
+          headers: {
+            host: `localhost:${current.port}`,
+            accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+          },
+          redirect: "manual",
+          signal: combined,
+        }, current.scheme)
+        try {
+          return await this.fetchImpl(current.upstreamURL, init)
+        } catch (err) {
+          if (isConnRefusedError(err) && !combined.aborted) {
+            const v6URL = `${current.scheme}://[::1]:${current.port}${current.path}`
+            return await this.fetchImpl(v6URL, init)
           }
-          existing.sessionIds.add(sessionId)
-          changed = true
-        } else {
-          existing.sessionIds.delete(sessionId)
-          existing.sessionIds.add(sessionId)
+          throw err
         }
-        if (item.path !== "/" && existing.path === "/") {
-          existing.path = item.path
-          changed = true
+      }
+      try {
+        let current = target
+        let response = await fetchOnce(current)
+        if (response.status >= 300 && response.status < 400) {
+          const rawLocation = response.headers.get("location")
+          await cancelBodySafely(response.body)
+          let followed = false
+          if (rawLocation) {
+            const sanitized = sanitizePreviewLocation(rawLocation, current.upstreamURL, (p) => p === target.port)
+            if (sanitized) {
+              const nextUrl = new URL(sanitized, current.upstreamURL)
+              const nextPath = `${nextUrl.pathname || "/"}${nextUrl.search || ""}`
+              current = validatePreviewTarget({
+                scheme: normalizeScheme(nextUrl.protocol.replace(":", "")),
+                port: target.port,
+                path: nextPath,
+              }, selfPorts)
+              response = await fetchOnce(current)
+              followed = true
+            }
+          }
+          if (!followed) {
+            const nonWeb: ProbeResult = { listening: true, isWeb: false, scheme: current.scheme, verifiedAt: Date.now() }
+            this.writeProbeCache(cacheKey, nonWeb)
+            this.recordLiveTransition(target.port, false)
+            return nonWeb
+          }
         }
-        if (existing.framework === "Dev server" && item.framework !== "Dev server") {
-          existing.framework = item.framework
-          changed = true
+        const status = response.status
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
+        const isDeclaredHtml = contentType.includes("text/html") || contentType.includes("application/xhtml+xml")
+        if (status < 200 || status >= 400 || (!isDeclaredHtml && contentType.trim() !== "")) {
+          await cancelBodySafely(response.body)
+          const nonWeb: ProbeResult = { listening: true, isWeb: false, scheme: current.scheme, verifiedAt: Date.now() }
+          this.writeProbeCache(cacheKey, nonWeb)
+          this.recordLiveTransition(target.port, false)
+          return nonWeb
+        }
+        const { bytes } = await readStreamCapped(response.body, PREVIEW_PROBE_READ_BYTES, true)
+        const snippet = Buffer.from(bytes).toString("utf8")
+        const isWeb = isDeclaredHtml ? status < 300 || isHtmlPrefix(snippet) : isHtmlPrefix(snippet)
+        const result: ProbeResult = {
+          listening: true,
+          isWeb,
+          scheme: current.scheme,
+          ...(isWeb ? { title: extractHtmlTitle(snippet) } : {}),
+          verifiedAt: Date.now(),
+        }
+        this.writeProbeCache(cacheKey, result)
+        this.recordLiveTransition(target.port, isWeb)
+        return result
+      } catch {
+        const failed: ProbeResult = { listening: true, isWeb: false, scheme: target.scheme, verifiedAt: Date.now() }
+        this.writeProbeCache(cacheKey, failed)
+        this.recordLiveTransition(target.port, false)
+        return failed
+      }
+    })
+  }
+
+  private collectStoreCandidates(sessionId: string): DetectedPreviewUrl[] {
+    const rows = this.store.listMessages(sessionId, { limit: 8 })
+    const selfPorts = this.readSelfPorts()
+    const out: DetectedPreviewUrl[] = []
+    const seen = new Set<number>()
+    const addFrom = (raw: string | undefined) => {
+      if (!raw || raw.length === 0) return
+      for (const found of detectLocalhostUrls(boundedSlice(raw), selfPorts)) {
+        if (!seen.has(found.port)) {
+          seen.add(found.port)
+          out.push(found)
         }
       }
     }
-    if (changed) {
-      this.broadcast(eventFrame("preview.ports.updated", { sessionId, count: this.detectedByPort.size }))
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i]
+      if (!row) continue
+      addFrom(row.text)
+      if (row.kind === "tool" && row.payload) {
+        try {
+          const parsed = JSON.parse(row.payload) as { output?: unknown; detail?: unknown }
+          if (typeof parsed.output === "string") addFrom(parsed.output)
+          if (typeof parsed.detail === "string") addFrom(parsed.detail)
+        } catch {
+          // Ignore malformed historical tool payload.
+        }
+      }
+      if (out.length >= PREVIEW_MAX_SESSION_PROBES) break
     }
+    return out
+  }
+
+  async listSessionTargets(
+    sessionId: string,
+    options: { refresh?: boolean } = {},
+  ): Promise<PreviewSessionTargetsSnapshot> {
+    if (!this.isEnabled()) return { enabled: false, targets: [] }
+    const cleanSession = sessionId.trim()
+    if (!cleanSession) return { enabled: true, targets: [] }
+    this.pruneDetected()
+
+    const candidates: DetectedPreviewUrl[] = []
+    const seenPorts = new Set<number>()
+    const detectedEntries = [...this.detectedByPort.entries()].reverse()
+    for (const [port, entry] of detectedEntries) {
+      if (!entry.sessionIds.has(cleanSession)) continue
+      seenPorts.add(port)
+      candidates.push({
+        scheme: entry.scheme,
+        port,
+        path: entry.path,
+        framework: entry.framework,
+        displayURL: `localhost:${port}${entry.path === "/" ? "" : entry.path}`,
+      })
+      if (candidates.length >= PREVIEW_MAX_SESSION_PROBES) break
+    }
+
+    if (candidates.length === 0) {
+      const recovered = this.collectStoreCandidates(cleanSession)
+      for (const item of recovered) {
+        if (seenPorts.has(item.port)) continue
+        seenPorts.add(item.port)
+        candidates.push(item)
+      }
+    }
+
+    const activeCandidates = candidates.filter(
+      (candidate) => !this.isDismissed(cleanSession, candidate.port) && this.isPortShared(candidate.port, true),
+    )
+    if (activeCandidates.length === 0) return { enabled: true, targets: [] }
+
+    const listening = await this.discoverListeningCached(Boolean(options.refresh))
+    const probed = await Promise.all(
+      activeCandidates.map(async (candidate) => ({
+        candidate,
+        probe: await this.probeLoopbackWeb(candidate.port, candidate.scheme, candidate.path, {
+          force: options.refresh,
+          listening,
+        }),
+      })),
+    )
+
+    const targets: VerifiedPreviewTarget[] = []
+    for (const { candidate, probe } of probed) {
+      if (!probe.listening || !probe.isWeb) continue
+      const verifiedCandidate: DetectedPreviewUrl = {
+        ...candidate,
+        scheme: probe.scheme,
+      }
+      this.upsertDetectedCandidate(cleanSession, verifiedCandidate, Date.now(), true)
+      targets.push({
+        scheme: probe.scheme,
+        port: candidate.port,
+        path: candidate.path,
+        framework: candidate.framework,
+        displayURL: candidate.displayURL,
+        label: candidate.framework,
+        ...(probe.title ? { title: probe.title } : {}),
+        listening: true,
+        verified: true,
+        verifiedAt: probe.verifiedAt,
+      })
+    }
+    return { enabled: true, targets }
   }
 
   async listPorts(): Promise<PreviewPortsSnapshot> {
     this.pruneDetected()
     const selfPorts = this.readSelfPorts()
     const enabled = this.isEnabled()
-    const allowed = readPortSet(this.store, META_ALLOWED_PORTS)
-    const disabled = readPortSet(this.store, META_DISABLED_PORTS)
-    const listening = await this.discoverPorts(selfPorts)
+    const allowed = this.getAllowedPorts()
+    const listening = await this.discoverListeningCached(false)
     const allPorts = new Set<number>([
       ...this.detectedByPort.keys(),
       ...listening.keys(),
@@ -463,11 +1146,12 @@ export class PreviewService {
       const detected = this.detectedByPort.get(port)
       const detectedInChat = Boolean(detected)
       const isListening = listening.has(port)
-      const shared = !disabled.has(port) && (allowed.has(port) || detectedInChat)
+      const shared = this.isPortShared(port, detectedInChat)
       const procName = listening.get(port)
       const framework = detected?.framework ?? inferFramework(procName ?? "", port)
       const label = detectedInChat ? framework : (procName || framework)
       entries.push({
+        scheme: detected?.scheme ?? "http",
         port,
         label,
         framework,
@@ -493,49 +1177,74 @@ export class PreviewService {
       if (typeof params.enabled !== "boolean") throw previewError("invalid", "enabled must be a boolean")
       const prev = this.isEnabled()
       this.store.setMeta(META_ENABLED, params.enabled ? "1" : "0")
+      this.cachedEnabled = params.enabled
       enabledChanged = prev !== params.enabled
     }
     if (params.port !== undefined) {
       const target = validatePreviewTarget({ port: params.port }, selfPorts)
       if (typeof params.shared !== "boolean") throw previewError("invalid", "shared must be a boolean when port is provided")
-      const allowed = readPortSet(this.store, META_ALLOWED_PORTS)
-      const disabled = readPortSet(this.store, META_DISABLED_PORTS)
+      const allowed = new Set(this.getAllowedPorts())
+      const disabled = new Set(this.getDisabledPorts())
       if (params.shared) {
         allowed.add(target.port)
         disabled.delete(target.port)
+        this.clearDismissedPort(target.port)
       } else {
         allowed.delete(target.port)
         disabled.add(target.port)
       }
       writePortSet(this.store, META_ALLOWED_PORTS, allowed)
       writePortSet(this.store, META_DISABLED_PORTS, disabled)
+      this.cachedAllowedPorts = allowed
+      this.cachedDisabledPorts = disabled
     }
     if (enabledChanged) this.emitMachineUpsert?.()
     this.broadcast(eventFrame("preview.ports.updated", { enabled: this.isEnabled() }))
     return this.listPorts()
   }
 
-  async pushToPhones(params: { sessionId?: string; port: number; path?: string; label?: string }): Promise<{ ok: true; port: number; path: string; pushedAt: number }> {
+  async pushToPhones(params: {
+    sessionId?: string
+    port: number
+    path?: string
+    label?: string
+    scheme?: string
+  }): Promise<{ ok: true; scheme: PreviewScheme; port: number; path: string; pushedAt: number }> {
     if (!this.isEnabled()) {
       throw previewError("preview_disabled", "local preview tunnel is disabled on this computer")
     }
-    const target = validatePreviewTarget({ port: params.port, path: params.path }, this.readSelfPorts())
-    const allowed = readPortSet(this.store, META_ALLOWED_PORTS)
-    const disabled = readPortSet(this.store, META_DISABLED_PORTS)
+    const existing = this.detectedByPort.get(params.port)
+    const scheme = normalizeScheme(params.scheme ?? existing?.scheme)
+    const target = validatePreviewTarget({ scheme, port: params.port, path: params.path }, this.readSelfPorts())
+    const allowed = new Set(this.getAllowedPorts())
+    const disabled = new Set(this.getDisabledPorts())
     allowed.add(target.port)
     disabled.delete(target.port)
     writePortSet(this.store, META_ALLOWED_PORTS, allowed)
     writePortSet(this.store, META_DISABLED_PORTS, disabled)
+    this.cachedAllowedPorts = allowed
+    this.cachedDisabledPorts = disabled
+    this.clearDismissedPort(target.port, params.sessionId)
+    if (params.sessionId) {
+      this.upsertDetectedCandidate(params.sessionId, {
+        scheme: target.scheme,
+        port: target.port,
+        path: target.path,
+        framework: params.label ?? existing?.framework ?? "Dev server",
+        displayURL: `localhost:${target.port}${target.path === "/" ? "" : target.path}`,
+      })
+    }
     const pushedAt = Date.now()
     this.broadcast(eventFrame("preview.push", {
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      scheme: target.scheme,
       port: target.port,
       path: target.path,
-      label: params.label ?? this.detectedByPort.get(target.port)?.framework ?? "Dev server",
+      label: params.label ?? existing?.framework ?? "Dev server",
       pushedAt,
     }))
     this.broadcast(eventFrame("preview.ports.updated", { enabled: this.isEnabled(), port: target.port }))
-    return { ok: true, port: target.port, path: target.path, pushedAt }
+    return { ok: true, scheme: target.scheme, port: target.port, path: target.path, pushedAt }
   }
 
   async fetch(input: PreviewFetchInput): Promise<PreviewFetchResult> {
@@ -543,7 +1252,9 @@ export class PreviewService {
       throw previewError("preview_disabled", "local preview tunnel is disabled on this computer")
     }
     this.pruneDetected()
-    const target = validatePreviewTarget({ host: input.host, port: input.port, path: input.path }, this.readSelfPorts())
+    const detected = this.detectedByPort.get(typeof input.port === "number" ? input.port : Number(input.port))
+    const scheme = normalizeScheme(input.scheme ?? detected?.scheme)
+    const target = validatePreviewTarget({ host: input.host, scheme, port: input.port, path: input.path }, this.readSelfPorts())
     if (!this.isPortShared(target.port, this.detectedByPort.has(target.port))) {
       throw previewError("preview_port_disabled", `preview port ${target.port} is not shared on this computer`)
     }
@@ -551,11 +1262,12 @@ export class PreviewService {
       throw previewError("invalid", `preview request body exceeds ${PREVIEW_MAX_REQUEST_BYTES} bytes`)
     }
     const method = (input.method ?? "GET").trim().toUpperCase()
-    const headers = sanitizeHeaders(input.headers)
+    const headers = sanitizeHeaders(input.headers, target)
     headers.set("host", `localhost:${target.port}`)
     const sendBody = method !== "GET" && method !== "HEAD" && input.body && input.body.byteLength > 0
       ? new Uint8Array(input.body)
       : undefined
+    const maxReadBytes = input.allowChunked ? PREVIEW_MAX_TOTAL_BYTES : PREVIEW_MAX_BYTES
     return this.fetchQueue.run(async (queueSignal) => {
       const combined = AbortSignal.any([queueSignal, AbortSignal.timeout(PREVIEW_TIMEOUT_MS)])
       let response: Response
@@ -563,51 +1275,107 @@ export class PreviewService {
       let truncated: boolean
       try {
         const doFetch = (url: string) =>
-          this.fetchImpl(url, {
-            method,
-            headers,
-            ...(sendBody ? { body: sendBody } : {}),
-            redirect: "manual",
-            signal: combined,
-          })
+          this.fetchImpl(
+            url,
+            loopbackFetchInit({
+              method,
+              headers,
+              ...(sendBody ? { body: sendBody } : {}),
+              redirect: "manual",
+              signal: combined,
+            }, target.scheme),
+          )
         try {
           response = await doFetch(target.upstreamURL)
         } catch (err) {
           if (target.host === "localhost" && isConnRefusedError(err) && !combined.aborted) {
-            response = await doFetch(`http://[::1]:${target.port}${target.path}`)
+            response = await doFetch(`${target.scheme}://[::1]:${target.port}${target.path}`)
           } else {
             throw err
           }
         }
-        ;({ bytes, truncated } = await readStreamCapped(response.body, PREVIEW_MAX_BYTES))
+        ;({ bytes, truncated } = await readStreamCapped(response.body, maxReadBytes))
       } catch (err) {
         throw previewError("preview_unreachable", `localhost:${target.port} is unreachable: ${err instanceof Error ? err.message : String(err)}`)
       }
-      const responseHeaders = capResponseHeaders(response.headers, bytes.byteLength)
+      if (input.allowChunked && truncated) {
+        throw previewError("preview_too_large", `preview response exceeds ${PREVIEW_MAX_TOTAL_BYTES} bytes`)
+      }
+      const { headers: responseHeaders, setCookies } = capResponseHeaders(response.headers, bytes.byteLength)
       if (responseHeaders.location !== undefined) {
+        const currentSelfPorts = this.readSelfPorts()
         const sanitized = sanitizePreviewLocation(
           responseHeaders.location,
           target.upstreamURL,
-          this.readSelfPorts(),
-          readPortSet(this.store, META_DISABLED_PORTS),
+          (port) => !currentSelfPorts.has(port) && this.isPortShared(port, this.detectedByPort.has(port)),
         )
         if (sanitized === null) delete responseHeaders.location
         else responseHeaders.location = sanitized
       }
+      const isChunked = Boolean(input.allowChunked && bytes.byteLength > PREVIEW_CHUNK_BYTES)
+      const slice = isChunked ? bytes.subarray(0, PREVIEW_CHUNK_BYTES) : bytes
+      const streamId = isChunked ? this.storeSpool(input.ownerKey ?? "", bytes) : undefined
       const result: PreviewFetchResult = {
         status: response.status,
         statusText: response.statusText || "",
         headers: responseHeaders,
-        bytes: bytes.byteLength,
-        truncated,
+        ...(setCookies.length > 0 ? { setCookies } : {}),
+        bytes: slice.byteLength,
+        truncated: input.allowChunked ? false : truncated,
+        ...(input.allowChunked ? { totalBytes: bytes.byteLength, hasMore: isChunked, ...(streamId ? { streamId, offset: 0 } : {}) } : {}),
       }
       if (input.preferBinary) {
         result.binary = true
-        return attachBinaryPayload(result, bytes)
+        return attachBinaryPayload(result, slice)
       }
-      result.data = Buffer.from(bytes).toString("base64")
+      result.data = Buffer.from(slice).toString("base64")
       return result
     })
+  }
+
+  fetchChunk(input: PreviewFetchChunkInput): PreviewFetchChunkResult {
+    this.sweepSpool()
+    const streamId = typeof input.streamId === "string" ? input.streamId.trim() : ""
+    if (!streamId) throw previewError("invalid", "streamId is required")
+    const entry = this.chunkSpool.get(streamId)
+    const callerKey = input.ownerKey ?? ""
+    if (input.cancel) {
+      if (entry) {
+        if (entry.ownerKey !== callerKey) {
+          throw previewError("forbidden", "preview stream belongs to another device")
+        }
+        this.clearSpoolEntry(streamId, entry)
+      }
+      return { ok: true, bytes: 0, hasMore: false }
+    }
+    if (!entry) throw previewError("invalid", "preview stream expired or not found")
+    if (entry.ownerKey !== callerKey) {
+      throw previewError("forbidden", "preview stream belongs to another device")
+    }
+    const offset = input.offset ?? 0
+    if (!Number.isInteger(offset) || offset < 0 || offset > entry.bytes.byteLength) {
+      throw previewError("invalid", `preview chunk offset out of range: ${String(input.offset)}`)
+    }
+    entry.lastAccessAt = Date.now()
+    const end = Math.min(entry.bytes.byteLength, offset + PREVIEW_CHUNK_BYTES)
+    const slice = entry.bytes.subarray(offset, end)
+    const hasMore = end < entry.bytes.byteLength
+    if (!hasMore) {
+      this.clearSpoolEntry(streamId, entry)
+    }
+    const result: PreviewFetchChunkResult = {
+      streamId,
+      offset,
+      bytes: slice.byteLength,
+      totalBytes: entry.bytes.byteLength,
+      hasMore,
+    }
+    if (input.preferBinary) {
+      result.binary = true
+      return attachBinaryPayload(result, slice)
+    }
+    result.data = Buffer.from(slice).toString("base64")
+    return result
   }
 }
 
@@ -622,8 +1390,7 @@ function hasControlChar(text: string): boolean {
 function sanitizePreviewLocation(
   raw: string,
   currentURL: string,
-  selfPorts: ReadonlySet<number>,
-  disabled: ReadonlySet<number>,
+  isPortAllowed: (port: number) => boolean,
 ): string | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
@@ -640,13 +1407,14 @@ function sanitizePreviewLocation(
   if (host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "[::1]") return null
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null
-  if (selfPorts.has(port) || disabled.has(port)) return null
+  if (!isPortAllowed(port)) return null
   return trimmed
 }
 
 async function readStreamCapped(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
+  ignoreOverflow = false,
 ): Promise<{ bytes: Uint8Array; truncated: boolean }> {
   if (!body) return { bytes: new Uint8Array(0), truncated: false }
   const reader = body.getReader()
@@ -665,7 +1433,7 @@ async function readStreamCapped(
           total += remaining
         }
         truncated = value.byteLength > remaining
-        if (truncated) {
+        if (truncated || ignoreOverflow) {
           try {
             await reader.cancel()
           } catch {
@@ -695,6 +1463,8 @@ async function readStreamCapped(
   } finally {
     reader.releaseLock()
   }
+  if (chunks.length === 0) return { bytes: new Uint8Array(0), truncated }
+  if (chunks.length === 1) return { bytes: chunks[0]!, truncated }
   const out = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {

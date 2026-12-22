@@ -211,6 +211,72 @@ export class SessionRepository {
       .get(now - WAIT_SETTLE_KEEP_MS, now, minSamples, fallback, cap, since)!
   }
 
+  /** Persists per-turn quiet-spell calibration data and retains at most the newest 500 rows. */
+  recordTurnActivity(row: { at: number; agent: string; writingMs: number; thinkingMs: number; stalled: number; recovered: number; endedBy: string }) {
+    this.ctx.db
+      .query("INSERT INTO turn_activity_stats(at, agent, writing_ms, thinking_ms, stalled, recovered, ended_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        row.at,
+        row.agent,
+        Math.max(0, Math.round(row.writingMs)),
+        Math.max(0, Math.round(row.thinkingMs)),
+        Math.max(0, Math.round(row.stalled)),
+        Math.max(0, Math.round(row.recovered)),
+        row.endedBy,
+      )
+    this.ctx.db
+      .query("DELETE FROM turn_activity_stats WHERE id < (SELECT id FROM turn_activity_stats ORDER BY id DESC LIMIT 1 OFFSET 499)")
+      .run()
+  }
+
+  turnActivitySummary(limit = 500): Array<{
+    agent: string
+    turns: number
+    stalledTurns: number
+    recoveredTurns: number
+    recoveryRate: number
+    writingP95Ms: number
+    thinkingP95Ms: number
+  }> {
+    const capped = Math.max(1, Math.min(500, Math.floor(limit)))
+    const rows = this.ctx.db
+      .query<{ agent: string; writing_ms: number; thinking_ms: number; stalled: number; recovered: number }, [number]>(
+        "SELECT agent, writing_ms, thinking_ms, stalled, recovered FROM turn_activity_stats ORDER BY id DESC LIMIT ?",
+      )
+      .all(capped)
+    const buckets = new Map<string, { turns: number; stalledTurns: number; recoveredTurns: number; writing: number[]; thinking: number[] }>()
+    for (const row of rows) {
+      let bucket = buckets.get(row.agent)
+      if (!bucket) {
+        bucket = { turns: 0, stalledTurns: 0, recoveredTurns: 0, writing: [], thinking: [] }
+        buckets.set(row.agent, bucket)
+      }
+      bucket.turns += 1
+      if (row.stalled > 0) {
+        bucket.stalledTurns += 1
+        if (row.recovered > 0) bucket.recoveredTurns += 1
+      }
+      bucket.writing.push(row.writing_ms)
+      bucket.thinking.push(row.thinking_ms)
+    }
+    const p95 = (values: number[]) => {
+      if (values.length === 0) return 0
+      values.sort((a, b) => a - b)
+      return values[Math.min(values.length - 1, Math.max(0, Math.ceil(values.length * 0.95) - 1))]!
+    }
+    return [...buckets.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([agent, bucket]) => ({
+        agent,
+        turns: bucket.turns,
+        stalledTurns: bucket.stalledTurns,
+        recoveredTurns: bucket.recoveredTurns,
+        recoveryRate: bucket.stalledTurns > 0 ? Number((bucket.recoveredTurns / bucket.stalledTurns).toFixed(3)) : 0,
+        writingP95Ms: p95(bucket.writing),
+        thinkingP95Ms: p95(bucket.thinking),
+      }))
+  }
+
   createSession(
     input: {
       title?: string

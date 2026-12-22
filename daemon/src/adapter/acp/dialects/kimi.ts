@@ -9,7 +9,8 @@ import type { Connection, LiveSession, Turn } from "../types"
 // Kimi Code 2.8.1 says nothing on ACP when a background agent ends, and never completes the Agent call that launched it.
 // Its session journal does: task.started, subagent.completed, task.terminated. Read only for a session with such a task
 // open, from where the launch found the file.
-const POLL_MS = 1_000
+const POLL_BACKOFF_MS = [1_000, 3_000, 5_000]
+const JOURNAL_MAP_MAX = 256
 // The journal holds no start for a launched agent, or cannot be read: the answered turn stops waiting for it.
 const UNCONFIRMED_MS = 10_000
 const READ_BYTES = 4 * 1024 * 1024
@@ -46,12 +47,17 @@ async function readJournal(journal: Journal, sessionId: string): Promise<boolean
     try {
       const { size } = await file.stat()
       journal.offset ??= Math.max(0, size - LOOKBACK_BYTES)
+      if (size === journal.offset) return true
       if (size < journal.offset) journal.offset = 0
-      const { buffer, bytesRead } = await file.read(Buffer.alloc(Math.min(size - journal.offset, READ_BYTES)), 0, undefined, journal.offset)
+      const want = Math.min(size - journal.offset, READ_BYTES)
+      const buf = Buffer.allocUnsafe(want)
+      const { buffer, bytesRead } = await file.read(buf, 0, want, journal.offset)
       const end = buffer.subarray(0, bytesRead).lastIndexOf(10) + 1
       // A line longer than the window is no task record.
       journal.offset += end || (bytesRead === READ_BYTES ? bytesRead : 0)
-      for (const line of buffer.toString("utf8", 0, end).split("\n")) note(journal, line)
+      if (end > 0) {
+        for (const line of buffer.toString("utf8", 0, end).split("\n")) note(journal, line)
+      }
       return true
     } finally {
       await file.close()
@@ -74,11 +80,19 @@ function note(journal: Journal, line: string) {
   }
   const info = obj(record.info)
   const id = str(info.parentToolCallId)
-  if (record.type === "subagent.completed") journal.results.set(str(record.subagentId), str(record.resultSummary))
-  else if (record.type === "task.started") journal.started.add(id)
-  else if (record.type === "task.terminated") {
+  if (record.type === "subagent.completed") {
+    const key = str(record.subagentId)
+    journal.results.delete(key)
+    journal.results.set(key, str(record.resultSummary))
+    if (journal.results.size > JOURNAL_MAP_MAX) journal.results.delete(journal.results.keys().next().value!)
+  } else if (record.type === "task.started") {
+    journal.started.add(id)
+    if (journal.started.size > JOURNAL_MAP_MAX) journal.started.delete(journal.started.values().next().value!)
+  } else if (record.type === "task.terminated") {
     const status = info.status === "completed" ? "done" : info.status === "killed" ? "cancelled" : "failed"
+    journal.ended.delete(id)
     journal.ended.set(id, { status, output: journal.results.get(str(info.agentId)) })
+    if (journal.ended.size > JOURNAL_MAP_MAX) journal.ended.delete(journal.ended.keys().next().value!)
   }
 }
 
@@ -101,17 +115,20 @@ function createKimiInstance(host: AcpDialectHost) {
     if (watches.has(turn)) return
     const journal: Journal = journals.get(session) ?? { started: new Set(), ended: new Map(), results: new Map() }
     journals.set(session, journal)
-    const state: { timer?: ReturnType<typeof setTimeout>; confirmedAt: number } = { confirmedAt: Date.now() }
+    const state: { timer?: ReturnType<typeof setTimeout>; confirmedAt: number; attempt: number } = { confirmedAt: Date.now(), attempt: 0 }
     watches.set(turn, state)
     const poll = async () => {
+      const prevOffset = journal.offset
       journal.reading ??= readJournal(journal, session.id).finally(() => {
         journal.reading = undefined
       })
       const readable = await journal.reading
       if (session.turn !== turn) return
+      let settledAny = false
       for (const id of turn.background.running()) {
         const end = journal.ended.get(id)
         if (!end) continue
+        settledAny = true
         settleCard(turn, id, end.status === "failed" ? "failed" : "completed", end.output)
         turn.background.end(id, end.status)
       }
@@ -126,7 +143,10 @@ function createKimiInstance(host: AcpDialectHost) {
         turn.releaseHold?.()
         return
       }
-      state.timer = setTimeout(poll, POLL_MS)
+      const maxPollMs = Math.min(POLL_BACKOFF_MS.at(-1)!, Math.max(250, Math.floor(host.continuationDeadlineMs / 3)))
+      state.attempt = settledAny || journal.offset !== prevOffset ? 0 : Math.min(state.attempt + 1, POLL_BACKOFF_MS.length - 1)
+      state.timer = setTimeout(poll, Math.min(POLL_BACKOFF_MS[state.attempt]!, maxPollMs))
+      state.timer.unref?.()
     }
     void poll()
   }

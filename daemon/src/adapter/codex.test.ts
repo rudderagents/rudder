@@ -2778,4 +2778,149 @@ for await (const chunk of Bun.stdin.stream()) {
     await waitFor(() => adapter.processes!().length === 0)
     expect(adapter.processes!()).toEqual([])
   })
+
+  test("empty model/list does not wipe lastCatalog and forgetDetect clears lastCatalog and followCache", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-catalog-resilience-"))
+    const script = join(dir, "fake-codex-catalog.ts")
+    const stateFile = join(dir, "state.json")
+    writeFileSync(stateFile, JSON.stringify({ phase: 1, configReads: 0 }))
+    writeFileSync(
+      script,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const statePath = ${JSON.stringify(stateFile)};
+const readState = () => JSON.parse(readFileSync(statePath, "utf8"));
+const writeState = (s: unknown) => writeFileSync(statePath, JSON.stringify(s));
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex/0.173.0", version: "0.173.0", codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "model/list") {
+      const s = readState();
+      const data = s.phase === 2 ? [] : [{ id: "gpt-a", displayName: "GPT A", isDefault: true, defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }];
+      send({ id: msg.id, result: { data, nextCursor: null } });
+    } else if (msg.method === "config/read") {
+      const s = readState();
+      s.configReads += 1;
+      writeState(s);
+      send({ id: msg.id, result: { config: {} } });
+    } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+      send({ id: msg.id, result: { thread: { id: "thr-cat" } } });
+    } else if (msg.method === "turn/start") {
+      send({ id: msg.id, result: { turn: { id: "t1", status: "inProgress", error: null } } });
+      send({ method: "turn/completed", params: { threadId: "thr-cat", turn: { id: "t1", status: "completed", error: null } } });
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} });
+    }
+  }
+}
+`,
+    )
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, script],
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    expect((await adapter.listModels!()).map((m) => m.id)).toEqual(["gpt-a"])
+
+    // Empty model/list returns [] without wiping lastCatalog used to revert overrides.
+    writeFileSync(stateFile, JSON.stringify({ phase: 2, configReads: 0 }))
+    expect(await adapter.listModels!()).toEqual([])
+    const first = context({ model: "gpt-a" })
+    await adapter.reply("one", first.ctx)
+    const revert = context({ nativeId: "thr-cat" })
+    await adapter.reply("two", revert.ctx)
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).configReads).toBe(1)
+
+    // forgetDetect clears both lastCatalog and followCache so the next revert reads config again.
+    adapter.forgetDetect!()
+    const overrideAgain = context({ nativeId: "thr-cat", model: "gpt-a" })
+    await adapter.reply("three", overrideAgain.ctx)
+    const revertAfterForget = context({ nativeId: "thr-cat" })
+    await adapter.reply("four", revertAfterForget.ctx)
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).configReads).toBe(2)
+  })
+
+  test("stale in-flight model/list resolving after forgetDetect does not restore lastCatalog", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-codex-catalog-race-"))
+    const script = join(dir, "fake-codex-race.ts")
+    const gateFile = join(dir, "gate.txt")
+    const requestedFile = join(dir, "requested.txt")
+    const readsFile = join(dir, "reads.txt")
+    writeFileSync(readsFile, "0")
+    writeFileSync(
+      script,
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const gateFile = ${JSON.stringify(gateFile)};
+const requestedFile = ${JSON.stringify(requestedFile)};
+const readsFile = ${JSON.stringify(readsFile)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { userAgent: "codex/0.173.0", version: "0.173.0", codexHome: ${JSON.stringify(dir)} } });
+    } else if (msg.method === "model/list") {
+      writeFileSync(requestedFile, "1");
+      (async () => {
+        while (!existsSync(gateFile)) await Bun.sleep(5);
+        send({ id: msg.id, result: { data: [{ id: "gpt-stale", displayName: "Stale", isDefault: true, defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }], nextCursor: null } });
+      })();
+    } else if (msg.method === "config/read") {
+      writeFileSync(readsFile, String(Number(readFileSync(readsFile, "utf8")) + 1));
+      send({ id: msg.id, result: { config: {} } });
+    } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+      send({ id: msg.id, result: { thread: { id: "thr-race" } } });
+    } else if (msg.method === "turn/start") {
+      send({ id: msg.id, result: { turn: { id: "t1", status: "inProgress", error: null } } });
+      send({ method: "turn/completed", params: { threadId: "thr-race", turn: { id: "t1", status: "completed", error: null } } });
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} });
+    }
+  }
+}
+`,
+    )
+    const adapter = createCodexAdapter({
+      spec: SPEC,
+      command: [process.execPath, script],
+      lockHolders: async () => new Map(),
+    })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const stale = adapter.listModels!()
+    while (!existsSync(requestedFile)) await Bun.sleep(5)
+    adapter.forgetDetect!()
+    writeFileSync(gateFile, "go")
+    await stale
+
+    // If stale model/list had poisoned lastCatalog, reverting would switch to "gpt-stale"; instead effective stays "gpt-other".
+    const override = context({ model: "gpt-other" })
+    await adapter.reply("one", override.ctx)
+    const revert = context({ nativeId: "thr-race" })
+    await adapter.reply("two", revert.ctx)
+    expect(Number(readFileSync(readsFile, "utf8"))).toBe(1)
+    expect(of(revert.events, "effective")).toEqual([{ type: "effective", model: "gpt-other" }])
+  })
 })

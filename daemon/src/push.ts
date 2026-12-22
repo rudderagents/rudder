@@ -12,6 +12,7 @@ import {
 } from "./cards/projector"
 import { SELF_DEVICE_KIND } from "./pair"
 import { type DeviceRow, previewText, type Store } from "./store"
+import { mapConcurrent } from "./worker-pool"
 
 export { fitPushPayload, PUSH_BODY_MAX_CHARS }
 export type { PushChanges, PushOutcome, PushPayload, PushQuestion, PushReason }
@@ -585,10 +586,17 @@ export class PushNotifier {
       .listDevices()
       .filter((device) => device.push_token && !device.push_endpoint && device.kind !== SELF_DEVICE_KIND)
     let retryableFailure = false
-    for (const device of candidates) {
-      if (this.closed || this.endpointRouteUnsupported) break
-      const outcome = await this.resolveEndpointOutcome(device, "backfill")
-      if (outcome.retryable) retryableFailure = true
+    if (candidates.length > 0 && !this.closed && !this.endpointRouteUnsupported) {
+      // Probe one device first so gateways without /v1/ticket-endpoint (404) stop after a single request.
+      const first = await this.resolveEndpointOutcome(candidates[0]!, "backfill")
+      if (first.retryable) retryableFailure = true
+    }
+    if (candidates.length > 1 && !this.closed && !this.endpointRouteUnsupported) {
+      await mapConcurrent(candidates.slice(1), 4, async (device) => {
+        if (this.closed || this.endpointRouteUnsupported) return
+        const outcome = await this.resolveEndpointOutcome(device, "backfill")
+        if (outcome.retryable) retryableFailure = true
+      })
     }
     if (this.closed || this.endpointRouteUnsupported) return
     if (retryableFailure && this.reconcileAttempts < RECONCILE_MAX_RETRIES) {

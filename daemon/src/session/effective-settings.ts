@@ -197,6 +197,11 @@ function refresh(adapter: AgentAdapter, byCwd: Map<string, CacheEntry>, cwd: str
   return read
 }
 
+/** Evicts cached `effectiveSettings` entries for `adapter` (e.g. after its CLI upgrades). */
+export function invalidateEffectiveCache(adapter: AgentAdapter) {
+  configCache.delete(adapter)
+}
+
 /** adapter.effectiveSettings for `cwd`: the cached answer when fresh, else a new read (joined when one runs). */
 export async function configuredDefault(adapter: AgentAdapter, cwd: string, now = Date.now()): Promise<EffectiveReport | undefined> {
   if (!adapter.effectiveSettings) return undefined

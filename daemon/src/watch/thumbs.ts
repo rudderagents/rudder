@@ -137,6 +137,7 @@ export function thumbResponse(outcome: ThumbOutcome): Response {
     headers: {
       "content-type": "image/jpeg",
       "content-length": String(outcome.data.byteLength),
+      "x-content-type-options": "nosniff",
       "x-rudder-thumb-width": String(outcome.width),
       "x-rudder-thumb-height": String(outcome.height),
       "x-rudder-thumb-cropped": outcome.cropped ? "1" : "0",

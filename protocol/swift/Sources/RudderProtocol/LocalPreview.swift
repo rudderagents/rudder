@@ -28,6 +28,7 @@ public enum RudderPreviewError: Error, Sendable, Equatable {
     case unreachable(Int, String)
     case forbiddenHost(String)
     case selfPort(Int)
+    case tooLarge(Int)
     case invalidRequest(String)
     case badReply(String)
 
@@ -39,6 +40,7 @@ public enum RudderPreviewError: Error, Sendable, Equatable {
         case .unreachable: return "preview_unreachable"
         case .forbiddenHost: return "preview_forbidden_host"
         case .selfPort: return "preview_self_port"
+        case .tooLarge: return "preview_too_large"
         case .invalidRequest: return "invalid"
         case .badReply: return "bad_reply"
         }
@@ -58,6 +60,7 @@ public enum RudderPreviewError: Error, Sendable, Equatable {
         case "preview_port_disabled": return .portDisabled(port)
         case "preview_forbidden_host": return .forbiddenHost(message)
         case "preview_self_port": return .selfPort(port)
+        case "preview_too_large": return .tooLarge(port)
         case "preview_unreachable": return .unreachable(port, message)
         default: return .invalidRequest(message)
         }
@@ -65,6 +68,7 @@ public enum RudderPreviewError: Error, Sendable, Equatable {
 }
 
 public struct RudderPreviewPort: Sendable, Equatable, Identifiable {
+    public let scheme: String
     public let port: Int
     public let label: String
     public let framework: String
@@ -82,6 +86,7 @@ public struct RudderPreviewPort: Sendable, Equatable, Identifiable {
     }
 
     public init(
+        scheme: String = "http",
         port: Int,
         label: String,
         framework: String,
@@ -91,6 +96,7 @@ public struct RudderPreviewPort: Sendable, Equatable, Identifiable {
         listening: Bool,
         sessionIds: [String] = []
     ) {
+        self.scheme = LocalhostPreviewDetector.normalizeScheme(scheme)
         self.port = port
         self.label = label
         self.framework = framework
@@ -103,6 +109,7 @@ public struct RudderPreviewPort: Sendable, Equatable, Identifiable {
 
     public init?(json: RudderJSON) {
         guard let port = json["port"]?.int, (1...65535).contains(port) else { return nil }
+        self.scheme = LocalhostPreviewDetector.normalizeScheme(json["scheme"]?.string)
         self.port = port
         self.label = json["label"]?.string ?? "Dev server"
         self.framework = json["framework"]?.string ?? "Dev server"
@@ -136,20 +143,29 @@ public struct RudderPreviewConfig: Sendable, Equatable {
 
 public struct RudderPreviewPush: Sendable, Equatable, Identifiable {
     public let sessionId: String?
+    public let scheme: String
     public let port: Int
     public let path: String
     public let label: String
     public let pushedAt: Double
 
-    public var id: String { "\(port):\(path):\(Int64(pushedAt))" }
+    public var id: String { "\(scheme):\(port):\(path):\(Int64(pushedAt))" }
 
     public var displayURL: String {
         let suffix = path.isEmpty || path == "/" ? "" : path
         return "localhost:\(port)\(suffix)"
     }
 
-    public init(sessionId: String? = nil, port: Int, path: String = "/", label: String = "Dev server", pushedAt: Double) {
+    public init(
+        sessionId: String? = nil,
+        scheme: String = "http",
+        port: Int,
+        path: String = "/",
+        label: String = "Dev server",
+        pushedAt: Double
+    ) {
         self.sessionId = sessionId
+        self.scheme = LocalhostPreviewDetector.normalizeScheme(scheme)
         self.port = port
         self.path = path.hasPrefix("/") ? path : "/"
         self.label = label
@@ -159,6 +175,7 @@ public struct RudderPreviewPush: Sendable, Equatable, Identifiable {
     public init?(json: RudderJSON) {
         guard let port = json["port"]?.int, (1...65535).contains(port) else { return nil }
         self.sessionId = json["sessionId"]?.string
+        self.scheme = LocalhostPreviewDetector.normalizeScheme(json["scheme"]?.string)
         self.port = port
         let rawPath = json["path"]?.string ?? "/"
         self.path = rawPath.hasPrefix("/") ? rawPath : "/"
@@ -171,44 +188,86 @@ public struct RudderPreviewResponse: Sendable, Equatable {
     public let status: Int
     public let statusText: String
     public let headers: [String: String]
+    public let setCookies: [String]
     public let body: Data
     public let truncated: Bool
 
-    public init(status: Int, statusText: String = "", headers: [String: String] = [:], body: Data = Data(), truncated: Bool = false) {
+    public init(
+        status: Int,
+        statusText: String = "",
+        headers: [String: String] = [:],
+        setCookies: [String] = [],
+        body: Data = Data(),
+        truncated: Bool = false
+    ) {
         self.status = status
         self.statusText = statusText
         self.headers = headers
+        self.setCookies = setCookies
         self.body = body
         self.truncated = truncated
     }
 }
 
 public struct DetectedLocalhostTarget: Sendable, Equatable, Identifiable {
+    public let scheme: String
     public let port: Int
     public let path: String
     public let framework: String
+    public let title: String?
     public let displayURL: String
 
-    public var id: String { "\(port):\(path)" }
+    public var id: String { "\(scheme):\(port):\(path)" }
 
-    public init(port: Int, path: String = "/", framework: String = "Dev server") {
+    public init(
+        scheme: String = "http",
+        port: Int,
+        path: String = "/",
+        framework: String = "Dev server",
+        title: String? = nil
+    ) {
+        let normalizedScheme = LocalhostPreviewDetector.normalizeScheme(scheme)
         let normalizedPath = path.isEmpty ? "/" : (path.hasPrefix("/") ? path : "/\(path)")
+        self.scheme = normalizedScheme
         self.port = port
         self.path = normalizedPath
         self.framework = framework
+        self.title = title
         self.displayURL = "localhost:\(port)\(normalizedPath == "/" ? "" : normalizedPath)"
+    }
+
+    public init?(json: RudderJSON) {
+        guard let port = json["port"]?.int, (1...65535).contains(port) else { return nil }
+        let scheme = LocalhostPreviewDetector.normalizeScheme(json["scheme"]?.string)
+        let path = json["path"]?.string ?? "/"
+        let framework = json["framework"]?.string ?? json["label"]?.string ?? "Dev server"
+        let title = json["title"]?.string
+        self.init(scheme: scheme, port: port, path: path, framework: framework, title: title)
     }
 }
 
 public enum LocalhostPreviewDetector {
     public static let virtualDomainSuffix = ".preview.rudder.local"
     public static let maxStreamBytes = 1_048_576
+    public static let maxTotalBytes = 16 * 1_048_576
     public static let defaultExcludedPorts: Set<Int> = [7749]
+    public static let sensitivePorts: Set<Int> = [
+        2375, 2376, 2379, 2380, 3306, 5432, 5900, 6379, 6443, 7890, 7891, 7897, 8787, 9090, 9091, 9200, 9222, 9229,
+        9300, 10808, 10809, 11211, 11434, 27017,
+    ]
 
     private static let urlRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"\b(https?)://(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(/[^\s"'`<>)\]}.,;:]*)?"#,
         options: [.caseInsensitive]
     )
+
+    public static func normalizeScheme(_ raw: String?) -> String {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "https" ? "https" : "http"
+    }
+
+    public static func isSensitivePort(_ port: Int) -> Bool {
+        port < 1024 || sensitivePorts.contains(port)
+    }
 
     public static func virtualHost(port: Int) -> String {
         "p\(port)\(virtualDomainSuffix)"
@@ -239,10 +298,16 @@ public enum LocalhostPreviewDetector {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, isLoopbackHost(host),
               let port = url.port, (1...65535).contains(port),
-              !excludingPorts.contains(port) else { return nil }
+              !excludingPorts.contains(port),
+              !isSensitivePort(port) else { return nil }
         var path = url.path.isEmpty ? "/" : url.path
         if let query = url.query, !query.isEmpty { path += "?\(query)" }
-        return DetectedLocalhostTarget(port: port, path: path, framework: inferFramework(context: url.absoluteString, port: port))
+        return DetectedLocalhostTarget(
+            scheme: scheme,
+            port: port,
+            path: path,
+            framework: inferFramework(context: url.absoluteString, port: port)
+        )
     }
 
     public static func detect(in text: String, excludingPorts: Set<Int> = defaultExcludedPorts) -> [DetectedLocalhostTarget] {
@@ -254,10 +319,14 @@ public enum LocalhostPreviewDetector {
         var result: [DetectedLocalhostTarget] = []
         for match in matches {
             guard match.numberOfRanges >= 4 else { continue }
+            let scheme = normalizeScheme(ns.substring(with: match.range(at: 1)))
             let portStr = ns.substring(with: match.range(at: 3))
-            guard let port = Int(portStr), (1...65535).contains(port), !excludingPorts.contains(port) else { continue }
+            guard let port = Int(portStr), (1...65535).contains(port),
+                  !excludingPorts.contains(port),
+                  !isSensitivePort(port) else { continue }
             let path = match.range(at: 4).location != NSNotFound ? ns.substring(with: match.range(at: 4)) : "/"
             let target = DetectedLocalhostTarget(
+                scheme: scheme,
                 port: port,
                 path: path,
                 framework: inferFramework(context: lineContext(in: ns, around: match.range), port: port)

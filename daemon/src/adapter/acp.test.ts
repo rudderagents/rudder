@@ -183,7 +183,8 @@ describe("ACP adapter · streaming", () => {
     const { ctx, events, of } = context()
     await adapter.reply("think", ctx)
     // v112 ①: Grok's session_info_update title is the agent's own session title, no longer noise.
-    expect(events.map((event) => event.type)).toEqual(["status", "effective", "native", "steer", "title", "reasoning", "reasoning", "reasoning", "text", "text", "usage", "replyDisposition", "status", "lifecycle"])
+    // Turn start also emits one `lifecycle` working/open frame before streaming begins.
+    expect(events.map((event) => event.type)).toEqual(["status", "effective", "native", "steer", "lifecycle", "title", "reasoning", "reasoning", "reasoning", "text", "text", "usage", "replyDisposition", "status", "lifecycle"])
     expect(of("title")).toHaveLength(1)
     expect(nativeOf(events)).toBe("sess-1")
     expect(of("reasoning").map((event) => [event.text, event.done])).toEqual([

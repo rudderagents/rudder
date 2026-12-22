@@ -6,7 +6,7 @@ import { createAcpCoreAdapter } from "./acp/core"
 import { builtinAcpDialect } from "./acp/dialects"
 import type { AcpAdapterOptions } from "./acp/types"
 import { registerLoginCommand } from "./agent-error"
-import { keychainWrittenAt } from "./keychain"
+import { keychainWrittenAt, keychainWrittenAtAsync } from "./keychain"
 import { createClaudeAdapter } from "./claude"
 import { codexCatalogWindow, createCodexAdapter } from "./codex"
 import { BUILTIN_AGENT_META } from "./core/builtin-metadata"
@@ -20,8 +20,8 @@ import type {
 } from "./core/manifest"
 import { loadCustomAcpManifests } from "./custom-acp"
 import { createFakeAdapter } from "./fake"
-import { antigravityPermissionLock } from "./antigravity-config"
-import { grokPermissionLock } from "./grok-config"
+import { antigravityPermissionLockAsync } from "./antigravity-config"
+import { grokPermissionLockAsync } from "./grok-config"
 import {
   ACP_ASK,
   ACP_ASK_ONLY_ID,
@@ -52,7 +52,7 @@ import {
 } from "./types"
 import { upgradeCommandFor } from "./upgrade"
 import type { UpstreamInteractionProvider } from "./upstream-interaction"
-import { binaryStamp, cachedCliVersion, type CliVersionTracker, resolvedBinary, versionArgv } from "./version"
+import { binaryStampCached, cachedCliVersion, type CliVersionTracker, invalidateBinaryCache, resolvedBinaryCached, versionArgv } from "./version"
 import { createZCodeAdapter } from "./zcode"
 
 export type AdapterRegistry = {
@@ -78,17 +78,34 @@ export const AVAILABLE_DETECT_TTL_MS = 30 * 60_000
 // credentials file changes, or a turn fails on sign-in (forgetDetect); a "no" still expires after a minute.
 export const CLAUDE_DETECT_TTL_MS = AVAILABLE_DETECT_TTL_MS
 
+const STAMP_FILE_TTL_MS = 15_000
+const fileStampCache = new Map<string, { at: number; stamp: string }>()
+
+function cachedFileStamp(path: string): string {
+  const now = Date.now()
+  const hit = fileStampCache.get(path)
+  if (hit && now - hit.at < STAMP_FILE_TTL_MS) return hit.stamp
+  let stamp = ""
+  try {
+    // hotpath-lint: allow(no-sync-fs-hotpath) TTL-cached stat stamp for detectCache invalidation
+    const stat = statSync(path)
+    stamp = `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+  } catch {
+    stamp = ""
+  }
+  fileStampCache.delete(path)
+  fileStampCache.set(path, { at: now, stamp })
+  if (fileStampCache.size > 128) {
+    const oldest = fileStampCache.keys().next().value
+    if (oldest !== undefined) fileStampCache.delete(oldest)
+  }
+  return stamp
+}
+
 export function binaryAndFilesStamp(command: string, files: readonly string[] = []): () => string {
   return () => [
-    binaryStamp(command),
-    ...files.map((path) => {
-      try {
-        const stat = statSync(path)
-        return `${stat.ino}:${stat.mtimeMs}:${stat.size}`
-      } catch {
-        return ""
-      }
-    }),
+    binaryStampCached(command),
+    ...files.map(cachedFileStamp),
   ].join("|")
 }
 
@@ -255,10 +272,10 @@ function mainlandAcp(
 }
 
 function cursorCommand(): string {
-  if (resolvedBinary("cursor-agent")) return "cursor-agent"
-  const agent = resolvedBinary("agent")
+  if (resolvedBinaryCached("cursor-agent")) return "cursor-agent"
+  const agent = resolvedBinaryCached("agent")
   // Grok also installs an `agent` alias, but does not serve Cursor ACP on `agent acp`.
-  return agent && agent === resolvedBinary("grok") ? "cursor-agent" : "agent"
+  return agent && agent === resolvedBinaryCached("grok") ? "cursor-agent" : "agent"
 }
 
 export const BUILTIN_AGENTS: AgentManifest[] = [
@@ -295,6 +312,8 @@ export const BUILTIN_AGENTS: AgentManifest[] = [
         ...(deps?.upstreamInteraction ? { upstreamInteraction: deps.upstreamInteraction } : {}),
         diskVersion: deps?.diskVersion,
         lifecycleLog: deps?.lifecycleLog,
+        credentialStamp: () =>
+          !process.env.CLAUDE_CONFIG_DIR && process.platform === "darwin" ? keychainWrittenAtAsync("Claude Code-credentials") : 0,
       }),
     detectCache: { availableTtlMs: CLAUDE_DETECT_TTL_MS, stamp: claudeStamp(process.env.RUDDER_CLAUDE_BIN ?? "claude") },
   }),
@@ -360,7 +379,7 @@ export const BUILTIN_AGENTS: AgentManifest[] = [
     // `grok login` rewrites this; the agent process reads it only at launch.
     {
       credentialFiles: [join(homedir(), ".grok", "auth.json")],
-      permissionLock: () => grokPermissionLock(),
+      permissionLock: () => grokPermissionLockAsync(),
     },
   ),
   acpAgent(
@@ -463,7 +482,7 @@ export const BUILTIN_AGENTS: AgentManifest[] = [
       // `agy` keeps its sign-in in the Keychain item "gemini" and rewrites it on every sign-in.
       { expectAgent: /^antigravity acp server\b/i, sessionModelCatalog: true, authRetryMs: 0, sessionProcess: true,
         credentialStamp: () => keychainWrittenAt("gemini"),
-        permissionLock: () => antigravityPermissionLock() },
+        permissionLock: () => antigravityPermissionLockAsync() },
     ),
     // Re-probe promptly if Keychain credentials change; otherwise bound negative retries against spawn storms.
     detectCache: {
@@ -685,7 +704,7 @@ export function singleAdapterRegistry(adapter: AgentAdapter): AdapterRegistry {
 }
 
 export function commandAvailability(command: string): Availability {
-  return Bun.which(command) ? { available: true } : unavailable(phoneCopy.commandMissing(command))
+  return resolvedBinaryCached(command) ? { available: true } : unavailable(phoneCopy.commandMissing(command))
 }
 
 export function cachedDetect(detect: () => Promise<Availability>, options: DetectCacheOptions = {}): CachedDetect {
@@ -730,8 +749,13 @@ function withCachedDetect(adapter: AgentAdapter, command: string | undefined, ca
           stamp: cache.stamp ?? (command ? binaryAndFilesStamp(command) : undefined),
         }
     const cached = cachedDetect(detect, resolvedCache)
+    const ownForget = adapter.forgetDetect?.bind(adapter)
     adapter.detect = cached
-    adapter.forgetDetect = cached.forget
+    adapter.forgetDetect = () => {
+      if (command) invalidateBinaryCache(command)
+      cached.forget()
+      ownForget?.()
+    }
   }
   return adapter
 }
@@ -747,6 +771,6 @@ function withCachedVersion(
   const argv = versionArgv(command)
   if (argv.length > 0) adapter.version = prewarmed ?? cachedCliVersion(argv)
   const bin = command[0]
-  if (bin && bin !== "npx") adapter.upgradeCommand = () => upgradeCommandFor(adapter.spec.id, resolvedBinary(bin), upgradeRules)
+  if (bin && bin !== "npx") adapter.upgradeCommand = () => upgradeCommandFor(adapter.spec.id, resolvedBinaryCached(bin), upgradeRules)
   return adapter
 }

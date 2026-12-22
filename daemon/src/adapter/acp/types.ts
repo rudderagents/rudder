@@ -89,7 +89,7 @@ export type AcpAdapterOptions = {
   authMethod?: () => string | undefined
   geminiProjectsDir?: string
   /** The agent's own settings that pin its permission mode, read on each detect. */
-  permissionLock?: () => PermissionLock | undefined
+  permissionLock?: () => PermissionLock | undefined | Promise<PermissionLock | undefined>
   // A session with no turn this long is closed where the agent can close and reopen it (ACP_IDLE_CLOSE_MS).
   idleCloseMs?: number
   watchedBinaryFiles?: () => readonly string[]
@@ -185,6 +185,8 @@ export type LiveSession = {
   config: Json[]
   // `models.currentModelId` of session/new | load | resume (agents with no "model" config option).
   currentModelId?: string
+  // True once the server explicitly sent a `configOptions` array (distinguishes degraded payloads from minimal stubs).
+  reportedConfigOptions?: boolean
   // The model / thought_level values the session opened with, and the categories Rudder has set since: a session
   // that goes back to following the default is set back to them (owner decision 2026-12-13).
   openValues?: Record<string, string>
@@ -656,6 +658,7 @@ export function isAuthError(error: unknown): error is RpcError {
 
 export function resolvedPath(path: string): string | undefined {
   try {
+    // hotpath-lint: allow(no-sync-fs-hotpath) synchronous launch-time symlink check used only on spawn in acp/core.ts
     const real = realpathSync(path)
     return real === path ? undefined : real
   } catch {

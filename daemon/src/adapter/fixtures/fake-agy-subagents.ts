@@ -167,6 +167,15 @@ function handle({ id, method, params }: Frame) {
     open = id
     const promptText = (params?.prompt ?? []).map((block) => block.text).join("\n")
     hang = false
+    if (promptText.includes("SILENT_DONE")) {
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ALL DONE" } })
+      logSteps([132, 3], [15, 3])
+      return endLoop()
+    }
+    if (promptText.includes("SILENT_HUNG")) {
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CUT OFF MID" } })
+      return logSteps([15, 8])
+    }
     if (promptText.includes("HANG")) {
       say("ANSWERED")
       if (promptText.includes("HANG_BUSY")) return logSteps([132, 3], [132, 2])

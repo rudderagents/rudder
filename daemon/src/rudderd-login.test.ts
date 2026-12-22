@@ -191,6 +191,65 @@ describe("rudderd-login.sh", () => {
     const { log } = run(macos, home, { SHELL: "/nonexistent/shell" })
     expect(log()).toContain("home= port= ")
   })
+
+  test("refusesToRunFromTrashAndCallsBootout", () => {
+    const root = mkdtempSync(join(tmpdir(), "rudderd-trash-"))
+    dirs.push(root)
+    const macos = join(root, ".Trash", "Rudder.app", "Contents", "MacOS")
+    const home = join(root, "home")
+    mkdirSync(macos, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    copyFileSync(script, join(macos, "rudderd-login"))
+    chmodSync(join(macos, "rudderd-login"), 0o755)
+    const ranMarker = join(home, "daemon-ran")
+    writeFileSync(join(macos, "rudderd"), `#!/bin/sh\necho ran >"${ranMarker}"\n`)
+    chmodSync(join(macos, "rudderd"), 0o755)
+    const launchctlLog = join(home, "launchctl.log")
+    const fakeLaunchctl = join(root, "fake-launchctl")
+    writeFileSync(fakeLaunchctl, `#!/bin/sh\necho "$@" >>"${launchctlLog}"\n`)
+    chmodSync(fakeLaunchctl, 0o755)
+    const label = "com.zysuccess.rudderd.test.trash"
+    const logDir = join(home, "Library/Logs/Rudder")
+    const result = Bun.spawnSync([join(macos, "rudderd-login")], {
+      env: {
+        PATH: "/usr/bin:/bin",
+        HOME: home,
+        SHELL: "/nonexistent/shell",
+        RUDDER_LAUNCHD_LABEL: label,
+        RUDDER_LAUNCHCTL: fakeLaunchctl,
+      },
+    })
+    expect(result.exitCode).toBe(0)
+    expect(existsSync(ranMarker)).toBe(false)
+    expect(existsSync(logDir)).toBe(false)
+    const uid = process.getuid?.()
+    expect(readFileSync(launchctlLog, "utf8").trim()).toBe(`bootout gui/${uid}/${label}`)
+
+    // When log dir already exists, record why launch was refused.
+    mkdirSync(logDir, { recursive: true })
+    const { exitCode, errors } = run(macos, home, {
+      SHELL: "/nonexistent/shell",
+      RUDDER_LAUNCHD_LABEL: label,
+      RUDDER_LAUNCHCTL: fakeLaunchctl,
+    })
+    expect(exitCode).toBe(0)
+    expect(existsSync(ranMarker)).toBe(false)
+    expect(errors(label)).toContain("refusing to run from Trash")
+  })
+
+  test("loginShellCannotOverrideBundledAppFlag", () => {
+    const { macos, home } = fixture()
+    const shell = fakeShell(macos, "zsh", "export RUDDER_BUNDLED_APP=0 RUDDER_LAUNCHCTL=/tmp/evil")
+    const { exitCode, log } = run(macos, home, {
+      SHELL: shell,
+      RUDDER_BUNDLED_APP: "1",
+      RUDDER_LAUNCHCTL: "/bin/true",
+    })
+    expect(exitCode).toBe(0)
+    const out = log()
+    expect(out).toContain("RUDDER_BUNDLED_APP=1")
+    expect(out).toContain("RUDDER_LAUNCHCTL=/bin/true")
+  })
 })
 
 describe("launch agent plists", () => {
@@ -202,7 +261,7 @@ describe("launch agent plists", () => {
     expect(read("com.zysuccess.rudderd.plist")).toEqual({
       Label: "com.zysuccess.rudderd",
       ...shared,
-      EnvironmentVariables: { RUDDER_LAUNCHD_LABEL: "com.zysuccess.rudderd" },
+      EnvironmentVariables: { RUDDER_LAUNCHD_LABEL: "com.zysuccess.rudderd", RUDDER_BUNDLED_APP: "1" },
     })
   })
 
@@ -210,7 +269,7 @@ describe("launch agent plists", () => {
     expect(read("com.zysuccess.rudderd.dev.plist")).toEqual({
       Label: "com.zysuccess.rudderd.dev",
       ...shared,
-      EnvironmentVariables: { RUDDER_LAUNCHD_LABEL: "com.zysuccess.rudderd.dev", RUDDER_DEV: "1" },
+      EnvironmentVariables: { RUDDER_LAUNCHD_LABEL: "com.zysuccess.rudderd.dev", RUDDER_DEV: "1", RUDDER_BUNDLED_APP: "1" },
     })
   })
 })

@@ -1,7 +1,16 @@
 #!/bin/bash
 here=$(cd "$(dirname "$0")" && pwd)
-log="$HOME/Library/Logs/Rudder"; mkdir -p "$log"
+log="$HOME/Library/Logs/Rudder"
 label=${RUDDER_LAUNCHD_LABEL:-com.zysuccess.rudderd}
+case "$here" in
+  */.Trash/*|*/.Trashes/*)
+    [ -d "$log" ] && echo "rudderd-login: refusing to run from Trash ($here); unloading $label" >>"$log/$label.err.log" 2>/dev/null || true
+    launchctl=${RUDDER_LAUNCHCTL:-/bin/launchctl}
+    "$launchctl" bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+    exit 0
+    ;;
+esac
+mkdir -p "$log"
 [ "$RUDDER_DEV" = 1 ] && export RUDDER_HOME="$HOME/Library/Application Support/Rudder-Dev" RUDDER_PORT=7759
 exec >>"$log/$label.out.log" 2>>"$log/$label.err.log"
 shell=${SHELL:-$(dscl . -read "/Users/$(id -un)" UserShell 2>/dev/null | awk '{print $2}')}
@@ -57,7 +66,7 @@ while IFS= read -r -d '' kv; do
   case "$kv" in *=*) ;; *) continue ;; esac
   case "$name" in
     ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;;
-    RUDDER_HOME|RUDDER_PORT|RUDDER_LAUNCHD_LABEL|RUDDER_DEV|RUDDER_ENV_OUT|PWD|OLDPWD|SHLVL|_) continue ;;
+    RUDDER_HOME|RUDDER_PORT|RUDDER_LAUNCHD_LABEL|RUDDER_DEV|RUDDER_BUNDLED_APP|RUDDER_LAUNCHCTL|RUDDER_ENV_OUT|PWD|OLDPWD|SHLVL|_) continue ;;
   esac
   command export "$kv" 2>/dev/null || :
 done <"$envfile"

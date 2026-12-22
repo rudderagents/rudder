@@ -1,15 +1,17 @@
 import { Database } from "bun:sqlite"
+import { watch as fsWatch, type FSWatcher } from "node:fs"
 import { readdir, readFile, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { firstCommandLine } from "../../../session-title"
+import { isWorkerPoolEnabled, sharedCpuPool } from "../../../worker-pool"
 import { antigravitySchemaGrouper } from "../../elicitation"
 import { arr, isObject, num, obj, str, type Json } from "../../json"
-import { BackgroundListSkipped, type AdapterContext, type AgentQuota, type QuotaWindow } from "../../types"
+import { BackgroundListSkipped, type AdapterContext, type AgentModel, type AgentQuota, type NormalizedModelSelection, type QuotaWindow } from "../../types"
 import { adoptCarried, carryOpen, dropCarried, pauseTurn } from "../background-hold"
 import type { AcpDialect, AcpDialectHost } from "../dialect"
 import { cachedQuota, clampPercent, classifyQuotaError, killSubprocessWithEscalation, mapQuotaPeriod, parseResetTimestamp, QUOTA_TIMEOUT_MS, QuotaReadError, resolveExecutableAsync } from "../quota"
-import { breakBlocks, type Connection, isOpen, resumeSpeech, toolOutput, type LiveSession, type Turn } from "../types"
+import { breakBlocks, chunkText, type Connection, isOpen, onText, resumeSpeech, toolOutput, type LiveSession, type Turn } from "../types"
 
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 
@@ -131,8 +133,7 @@ async function readAntigravityQuota(command: readonly string[]): Promise<AgentQu
 // Its own folder for the conversation does: `subagents/<id>.json` for each one, and `messages/<id>.json` for each report,
 // written as the subagent stops. Read only while one is open.
 const POLL_BACKOFF_MS = [1_000, 2_000, 5_000]
-const WATCH_BACKOFF_MS = [1_000, 2_000, 3_000]
-const AGY_CACHE_TTL_MS = 900
+const WATCH_BACKOFF_MS = [1_000, 3_000, 10_000, 30_000]
 const AGY_FILE_CACHE_MAX = 512
 const AGY_DB_CACHE_MAX = 64
 // Each model call ends with a usage_update, and the tool calls it wrote follow at once: usage and then nothing
@@ -165,6 +166,8 @@ const ALL_STOPPED = "[Notice] All your subagents"
 const SUBAGENT_SILENT_MS = 2 * 60 * 60_000
 /** With no turn open, agy gets this long after its last subagent stopped to read the report and begin its answer. */
 const REPORT_ANSWER_MS = 10 * 60_000
+/** If agy finishes in its SQLite log without emitting usage_update, rescue the turn after this quiet period. */
+const SILENT_COMPLETE_MS = 60_000
 
 const logPath = (sessionId: string) => join(process.env.HOME || homedir(), ".gemini/antigravity-cli/conversations", `${sessionId}.db`)
 
@@ -198,10 +201,25 @@ type LogStatusSnapshot = {
   lastStep: number
   loopLast: number
   loopStopped: boolean | undefined
+  mark: string
   unreadable?: boolean
   lastPlannerDoneAfter: Map<number, boolean>
 }
 const logStatusCache = new Map<string, LogStatusSnapshot>()
+
+async function readLogSummaryAsync(sessionId: string, start?: number) {
+  if (!NATIVE_ID.test(sessionId)) return undefined
+  const path = logPath(sessionId)
+  if (isWorkerPoolEnabled()) {
+    return sharedCpuPool().antigravityLogSummary(path, start, LOOP_LAST_STEP_FIELD, PLANNER_RESPONSE_STEP, STEP_DONE)
+  }
+  return readLogAsync(sessionId, (db) => {
+    const loop = loopRecord(db)
+    const mark = recordMark(db)
+    const answer = start !== undefined && loop.stopped === undefined ? answeredAfter(start)(db) : undefined
+    return { lastStep: loop.last, loopLast: loop.last, loopStopped: loop.stopped, mark, answer }
+  })
+}
 
 function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
   if (map.has(key)) map.delete(key)
@@ -225,56 +243,54 @@ async function logMtimeKeyAsync(path: string): Promise<string> {
   return `${a}|${b}`
 }
 
-async function queryLogLoopStateAsync(sessionId: string, start: number | undefined, mtimeKey: string): Promise<boolean | undefined> {
-  const now = Date.now()
+const AGY_UNREADABLE_RETRY_MS = 1_500
+
+async function loadLogSnapshotAsync(sessionId: string, start: number | undefined, mtimeKey: string): Promise<LogStatusSnapshot | undefined> {
   const cached = logStatusCache.get(sessionId)
-  if (cached && cached.mtimeKey === mtimeKey && now - cached.at < AGY_CACHE_TTL_MS) {
-    if (cached.unreadable) return undefined
-    if (start === undefined) return cached.loopStopped !== undefined
-    if (cached.loopStopped !== undefined) return cached.loopLast > start && cached.loopStopped
-    const knownAnswer = cached.lastPlannerDoneAfter.get(start)
-    if (knownAnswer !== undefined) return knownAnswer
+  if (cached && cached.mtimeKey === mtimeKey) {
+    if (cached.unreadable) {
+      if (Date.now() - cached.at < AGY_UNREADABLE_RETRY_MS) return undefined
+    } else if (start === undefined || cached.loopStopped !== undefined || cached.lastPlannerDoneAfter.has(start)) {
+      return cached
+    }
   }
-  const loaded = await readLogAsync(sessionId, (db) => {
-    const loop = loopRecord(db)
-    const answer = start !== undefined && loop.stopped === undefined ? answeredAfter(start)(db) : undefined
-    return { loop, answer }
-  })
+  const now = Date.now()
+  const loaded = await readLogSummaryAsync(sessionId, start)
   if (!loaded) {
-    lruSet(
-      logStatusCache,
-      sessionId,
-      {
-        at: now,
-        mtimeKey,
-        lastStep: -1,
-        loopLast: -1,
-        loopStopped: undefined,
-        unreadable: true,
-        lastPlannerDoneAfter: new Map(),
-      },
-      AGY_DB_CACHE_MAX,
-    )
+    const unreadable: LogStatusSnapshot = {
+      at: now,
+      mtimeKey,
+      lastStep: -1,
+      loopLast: -1,
+      loopStopped: undefined,
+      mark: "",
+      unreadable: true,
+      lastPlannerDoneAfter: new Map(),
+    }
+    lruSet(logStatusCache, sessionId, unreadable, AGY_DB_CACHE_MAX)
     return undefined
   }
   const prev = cached && cached.mtimeKey === mtimeKey ? cached : undefined
   const answers = prev?.lastPlannerDoneAfter ?? new Map<number, boolean>()
   if (start !== undefined && loaded.answer !== undefined) answers.set(start, loaded.answer)
-  lruSet(
-    logStatusCache,
-    sessionId,
-    {
-      at: now,
-      mtimeKey,
-      lastStep: loaded.loop.last,
-      loopLast: loaded.loop.last,
-      loopStopped: loaded.loop.stopped,
-      lastPlannerDoneAfter: answers,
-    },
-    AGY_DB_CACHE_MAX,
-  )
-  if (start === undefined) return loaded.loop.stopped !== undefined
-  return loaded.loop.stopped === undefined ? loaded.answer : loaded.loop.last > start && loaded.loop.stopped
+  const snapshot: LogStatusSnapshot = {
+    at: now,
+    mtimeKey,
+    lastStep: loaded.lastStep,
+    loopLast: loaded.loopLast,
+    loopStopped: loaded.loopStopped,
+    mark: loaded.mark,
+    lastPlannerDoneAfter: answers,
+  }
+  lruSet(logStatusCache, sessionId, snapshot, AGY_DB_CACHE_MAX)
+  return snapshot
+}
+
+async function queryLogLoopStateAsync(sessionId: string, start: number | undefined, mtimeKey: string): Promise<boolean | undefined> {
+  const snapshot = await loadLogSnapshotAsync(sessionId, start, mtimeKey)
+  if (!snapshot) return undefined
+  if (start === undefined) return snapshot.loopStopped !== undefined
+  return snapshot.loopStopped === undefined ? snapshot.lastPlannerDoneAfter.get(start) : snapshot.loopLast > start && snapshot.loopStopped
 }
 
 /**
@@ -560,15 +576,23 @@ async function lettersOfAsync(conversationId: string, state: SubagentState): Pro
           continue
         }
       }
-      state.letters.set(file, letter)
+      lruSet(state.letters, file, letter, AGY_FILE_CACHE_MAX)
     }
     if (letter.at >= state.since) found.push(letter)
   }
   return found
 }
 
-type SubagentsCacheEntry = { key: string; at: number; ids: string[] }
+type SubagentsCacheEntry = { key: string; at: number; expiresAt: number; subIds: string[]; ids: string[] }
 const runningSubagentsCache = new WeakMap<LiveSession, SubagentsCacheEntry>()
+
+async function statMtimeMs(target: string): Promise<number> {
+  try {
+    return (await stat(target)).mtimeMs
+  } catch {
+    return 0
+  }
+}
 
 async function isKilledSubagentAsync(file: string, sent: number): Promise<boolean> {
   const info = await stat(file)
@@ -595,32 +619,44 @@ async function runningSubagentsAsync(session: LiveSession, state: SubagentState)
     throw error
   }
   const msgPath = folder(session, "messages")
-  let msgMtime = 0
-  try {
-    msgMtime = (await stat(msgPath)).mtimeMs
-  } catch {}
-  const key = `${subInfo.mtimeMs}:${msgMtime}:${state.since}`
+  const prev = runningSubagentsCache.get(session)
+  const subDirKey = `${subInfo.mtimeMs}`
+  const list = prev && prev.key.startsWith(`${subDirKey}|`)
+    ? prev.subIds
+    : (await readdir(path)).filter((name) => name.endsWith(".json") && NATIVE_ID.test(name.slice(0, -5))).map((name) => name.slice(0, -5))
+  const [msgMtime, subStamps] = await Promise.all([
+    statMtimeMs(msgPath),
+    Promise.all(
+      list.map(async (id) => {
+        const subBox = join(process.env.HOME || homedir(), ".gemini/antigravity-cli/brain", id, ".system_generated", "messages")
+        const [boxMtime, fileMtime, logMtime] = await Promise.all([
+          statMtimeMs(subBox),
+          statMtimeMs(join(path, `${id}.json`)),
+          statMtimeMs(logPath(id)),
+        ])
+        return `${id}:${boxMtime}:${fileMtime}:${logMtime}`
+      }),
+    ),
+  ])
+  const key = `${subDirKey}|${msgMtime}|${state.since}|${subStamps.join(",")}`
   const now = Date.now()
-  const cached = runningSubagentsCache.get(session)
-  if (cached && cached.key === key && now - cached.at < AGY_CACHE_TTL_MS) return cached.ids
-  const [inbox, list] = await Promise.all([lettersOfAsync(session.id, state), readdir(path)])
+  if (prev && prev.key === key && now < prev.expiresAt) return prev.ids
+  const inbox = await lettersOfAsync(session.id, state)
   const ids: string[] = []
-  for (const name of list) {
-    const id = name.endsWith(".json") ? name.slice(0, -5) : ""
-    if (!NATIVE_ID.test(id)) continue
+  let expiresAt = Number.POSITIVE_INFINITY
+  for (const id of list) {
     const sent = Math.max(0, ...(await lettersOfAsync(id, state)).filter((letter) => letter.sender === session.id).map((letter) => letter.at))
     if (sent === 0 || inbox.some((letter) => letter.at >= sent && (letter.stopped === id || letter.stopped === "*"))) continue
-    const file = join(path, name)
+    const file = join(path, `${id}.json`)
     if (await isKilledSubagentAsync(file, sent)) continue
-    const log = logPath(id)
-    let logMtime = 0
-    try {
-      logMtime = (await stat(log)).mtimeMs
-    } catch {}
+    const logMtime = await statMtimeMs(logPath(id))
     const heard = Math.max(sent, logMtime)
-    if (now - heard < SUBAGENT_SILENT_MS) ids.push(id)
+    if (now - heard < SUBAGENT_SILENT_MS) {
+      ids.push(id)
+      expiresAt = Math.min(expiresAt, heard + SUBAGENT_SILENT_MS)
+    }
   }
-  runningSubagentsCache.set(session, { key, at: now, ids })
+  runningSubagentsCache.set(session, { key, at: now, expiresAt, subIds: list, ids })
   return ids
 }
 
@@ -639,15 +675,24 @@ async function agyDoneAsync(session: LiveSession, start: number, since: number):
 
 function createAntigravitySubagents(host: AcpDialectHost) {
   const states = new WeakMap<LiveSession, SubagentState>()
+  const liveSessions = new Map<string, LiveSession>()
   const marks = new Map<string, { mark: string; at: number | undefined }>()
   const logChecks = new WeakMap<Turn, LogCheck>()
-  const watches = new WeakMap<Turn, { timer?: ReturnType<typeof setTimeout>; attempt: number }>()
+  const watches = new WeakMap<Turn, { timer?: ReturnType<typeof setTimeout>; attempt: number; watchers?: FSWatcher[]; poll?: () => Promise<void> }>()
   // A continuation turn: since when reports count (its session's latest prompt), the poll that ends it, and what agy's
   // record showed at the last deadline, so the deadline waits only while that record moves.
   const wakes = new WeakMap<Turn, { since: number; step: number; heardAt: number; attempt: number; timer?: ReturnType<typeof setTimeout> }>()
   // Sessions whose next continuation ends on agy's record: decided once, when the quiet timer is chosen.
   const ledgerWakes = new WeakSet<LiveSession>()
   const turnSessions = new WeakMap<Turn, LiveSession>()
+  // In-band terminal errors emitted as text chunks instead of RPC errors; cleared in validateTurnResult (after cleanupTurn).
+  const inBandErrors = new WeakMap<Turn, AntigravityInBandError & { rawText: string }>()
+  const flushHeldInBandError = (turn: Turn) => {
+    const held = inBandErrors.get(turn)
+    if (!held) return
+    inBandErrors.delete(turn)
+    onText(turn, held.rawText)
+  }
   const hydrateState = (session: LiveSession, state: SubagentState): Promise<void> => {
     if (!state.hydrating) {
       state.hydrating = (async () => {
@@ -795,8 +840,7 @@ function createAntigravitySubagents(host: AcpDialectHost) {
         } else state.overdue.add(id)
         continue
       }
-      const text = await readFile(join(folder(session, "subagents"), `${id}.json`), "utf8").catch(() => "")
-      if (text.includes('"SUBAGENT_STATE_KILLED"')) {
+      if (await isKilledSubagentAsync(join(folder(session, "subagents"), `${id}.json`), 0).catch(() => false)) {
         turn.background.end(id, "cancelled")
         changed = true
       }
@@ -805,16 +849,62 @@ function createAntigravitySubagents(host: AcpDialectHost) {
     return changed
   }
 
+  function closeWatchers(entry: { watchers?: FSWatcher[] } | undefined) {
+    if (!entry?.watchers) return
+    for (const watcher of entry.watchers) {
+      try { watcher.close() } catch {}
+    }
+    entry.watchers = undefined
+  }
+
+  function scheduleWatchSoon(session: LiveSession, waitMs: number) {
+    const turn = session.turn
+    const entry = turn && watches.get(turn)
+    if (!turn || !entry) return
+    entry.attempt = 0
+    clearTimeout(entry.timer)
+    const timer = setTimeout(() => entry.poll?.(), waitMs)
+    timer.unref?.()
+    entry.timer = timer
+  }
+
   function watch(session: LiveSession, turn: Turn) {
     turnSessions.set(turn, session)
     if (watches.has(turn)) return
-    const entry = { attempt: 0, timer: undefined as ReturnType<typeof setTimeout> | undefined }
+    const entry: { attempt: number; timer?: ReturnType<typeof setTimeout>; watchers?: FSWatcher[]; poll?: () => Promise<void> } = { attempt: 0, watchers: [] }
     watches.set(turn, entry)
     const state = stateOf(session)
+    const wakeNow = () => {
+      if (session.turn !== turn || watches.get(turn) !== entry) return
+      entry.attempt = 0
+      clearTimeout(entry.timer)
+      const timer = setTimeout(poll, 50)
+      timer.unref?.()
+      entry.timer = timer
+    }
+    for (const sub of ["subagents", "messages"] as const) {
+      try {
+        const w = fsWatch(folder(session, sub), wakeNow)
+        w.on?.("error", () => {
+          try { w.close() } catch {}
+        })
+        w.unref?.()
+        entry.watchers!.push(w)
+      } catch {
+        // Folder may not exist yet; progressive backoff poll handles discovery.
+      }
+    }
     const poll = async () => {
       const changed = await take(session, turn, state)
-      if (session.turn !== turn || watches.get(turn) !== entry) return
-      if (turn.background.open === 0 && state.launches.length === 0) return void watches.delete(turn)
+      if (session.turn !== turn || watches.get(turn) !== entry) {
+        closeWatchers(entry)
+        return
+      }
+      if (turn.background.open === 0 && state.launches.length === 0) {
+        closeWatchers(entry)
+        watches.delete(turn)
+        return
+      }
       const hasBlockingTool = [...turn.tools.entries()].some(
         ([callId, toolEntry]) => toolStillOpen(toolEntry.raw) && !state.bgTools.has(callId) && !isScheduleTool(toolEntry.raw),
       )
@@ -838,6 +928,7 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       timer.unref?.()
       entry.timer = timer
     }
+    entry.poll = poll
     const timer = setTimeout(poll, 0)
     timer.unref?.()
     entry.timer = timer
@@ -917,13 +1008,40 @@ function createAntigravitySubagents(host: AcpDialectHost) {
   return {
     async progressedAt(nativeId: string): Promise<number | undefined> {
       if (!NATIVE_ID.test(nativeId)) return undefined
-      const mark = await readLogAsync(nativeId, recordMark)
+      const mtimeKey = await logMtimeKeyAsync(logPath(nativeId))
+      const snapshot = await loadLogSnapshotAsync(nativeId, undefined, mtimeKey)
+      const mark = snapshot?.mark
       if (mark === undefined) return undefined
       const last = marks.get(nativeId)
-      const at = last && last.mark !== mark ? Date.now() : last?.at
+      const moved = last !== undefined && last.mark !== mark
+      const at = moved ? Date.now() : last?.at
       marks.delete(nativeId)
       marks.set(nativeId, { mark, at })
       if (marks.size > MARKS_MAX) marks.delete(marks.keys().next().value!)
+      if (!moved) {
+        const session = liveSessions.get(nativeId)
+        const turn = session?.turn
+        if (session && turn && !turn.closed && !turn.ctx.signal.aborted && turn.yieldPrompt) {
+          const state = stateOf(session)
+          const quietMs = Date.now() - Math.max(state.heardAt, state.promptAt)
+          const blocked = turn.background.open > 0 || turn.asking > 0 || state.launches.length > 0 || [...turn.tools.entries()].some(
+            ([callId, entry]) => toolStillOpen(entry.raw) && !state.bgTools.has(callId) && !isScheduleTool(entry.raw),
+          )
+          if (quietMs >= SILENT_COMPLETE_MS && !blocked) {
+            const check = logChecks.get(turn)
+            if (check && (await agyDoneAsync(session, check.start, state.promptAt))) {
+              if (session.turn === turn && !turn.closed && !turn.ctx.signal.aborted && turn.yieldPrompt) {
+                runningSubagentsCache.delete(session)
+                if (!(await countRunningAsync(session, turn)) && session.turn === turn && !turn.closed && !turn.ctx.signal.aborted && turn.yieldPrompt) {
+                  console.warn(`rudderd: ${host.label} session ${session.id} finished in conversation log without usage_update; ending turn`)
+                  turn.yieldPrompt()
+                  return last?.at
+                }
+              }
+            }
+          }
+        }
+      }
       return at
     },
     hasOpenWork(session: LiveSession): boolean {
@@ -939,16 +1057,16 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       state.prePromptStep = undefined
       if (!NATIVE_ID.test(session.id)) return
       const path = logPath(session.id)
+      const mtimeKey = await logMtimeKeyAsync(path)
       let step: number | undefined
-      try {
-        await stat(path)
-        step = await readLogAsync(session.id, lastStepIndex)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") step = -1
+      if (mtimeKey === "|") {
+        step = -1
+      } else {
+        const snapshot = await loadLogSnapshotAsync(session.id, undefined, mtimeKey)
+        step = snapshot ? snapshot.lastStep : undefined
       }
       state.prePromptStep = step
       if (step !== undefined && step >= 0) state.lastStep = step
-      await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(path))
     },
     onPromptStart(session: LiveSession) {
       const state = stateOf(session)
@@ -959,6 +1077,9 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       const turn = session.turn
       if (!turn) return
       turnSessions.set(turn, session)
+      if (NATIVE_ID.test(session.id)) {
+        lruSet(liveSessions, session.id, session, MARKS_MAX)
+      }
       adoptCarried(session, turn)
       if (turn.background.open > 0) watch(session, turn)
       const start = state.prePromptStep
@@ -969,6 +1090,34 @@ function createAntigravitySubagents(host: AcpDialectHost) {
     },
     onSessionUpdate(session: LiveSession, update: Json) {
       const kind = str(update.sessionUpdate)
+      if (kind === "agent_message_chunk" && session.turn && !session.turn.ctx.signal.aborted) {
+        const text = chunkText(update)
+        const err = matchAntigravityInBandError(text)
+        if (err) {
+          const prev = inBandErrors.get(session.turn)
+          if (prev) {
+            // Never let a subsequent non-poison error downgrade a fatal executor-construction failure.
+            if (prev.poison && !err.poison) return
+            const rawText = prev.rawText.length + text.length <= INBAND_MAX_ERROR_CHARS * 2 ? prev.rawText + text : prev.rawText
+            inBandErrors.set(session.turn, { ...(prev.poison ? prev : err), rawText })
+          } else {
+            inBandErrors.set(session.turn, { ...err, rawText: text })
+          }
+          return
+        }
+        if (text) flushHeldInBandError(session.turn)
+      } else if (session.turn && !session.turn.ctx.signal.aborted) {
+        if (
+          kind === "agent_thought_chunk" ||
+          kind === "tool_call" ||
+          (kind === "tool_call_update" &&
+            update.status !== "failed" &&
+            update.status !== "cancelled" &&
+            !states.get(session)?.bgTools.has(str(update.toolCallId)))
+        ) {
+          flushHeldInBandError(session.turn)
+        }
+      }
       if (kind === "usage_update") {
         const state = stateOf(session)
         promoteBackgroundTools(session, state)
@@ -977,6 +1126,7 @@ function createAntigravitySubagents(host: AcpDialectHost) {
         const check = session.turn && logChecks.get(session.turn)
         if (check) check.attempt = 0
         armLogCheck(session)
+        scheduleWatchSoon(session, SPOKEN_MS + 50)
         return
       }
       if (!["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(kind)) return
@@ -1026,7 +1176,12 @@ function createAntigravitySubagents(host: AcpDialectHost) {
         watch(session, turn)
       }
     },
-    async afterPromptReturn(_conn: Connection, session: LiveSession, turn: Turn, result: Json | undefined) {
+    async afterPromptReturn(conn: Connection, session: LiveSession, turn: Turn, result: Json | undefined) {
+      const inBandErr = inBandErrors.get(turn)
+      if (inBandErr?.poison && !turn.ctx.signal.aborted && !turn.closed) {
+        host.poisonConnection?.(conn, inBandErr.detail)
+        return
+      }
       if (!result || turn.ctx.signal.aborted || turn.closed) return
       const state = stateOf(session)
       // A report as old as the answer may not have been polled yet.
@@ -1038,9 +1193,8 @@ function createAntigravitySubagents(host: AcpDialectHost) {
         turn.background.end(callId, "done")
       }
       if (NATIVE_ID.test(session.id)) {
-        await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
-        const latest = await readLogAsync(session.id, lastStepIndex)
-        if (latest !== undefined) state.lastStep = latest
+        const snapshot = await loadLogSnapshotAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
+        if (snapshot && snapshot.lastStep >= 0) state.lastStep = snapshot.lastStep
       }
       await refreshOpenWork(session, state)
     },
@@ -1065,12 +1219,16 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       const step = state.lastStep ?? -1
       const wake = { since: state.promptAt, step, heardAt: state.heardAt, attempt: 0 }
       wakes.set(turn, wake)
-      void readLogAsync(session.id, lastStepIndex).then((latest) => {
-        if (latest !== undefined && wakes.get(turn) === wake) {
-          wake.step = latest
-          state.lastStep = latest
-        }
-      })
+      if (NATIVE_ID.test(session.id)) {
+        void logMtimeKeyAsync(logPath(session.id))
+          .then((mtimeKey) => loadLogSnapshotAsync(session.id, undefined, mtimeKey))
+          .then((snapshot) => {
+            if (snapshot && snapshot.lastStep >= 0 && wakes.get(turn) === wake) {
+              wake.step = snapshot.lastStep
+              state.lastStep = snapshot.lastStep
+            }
+          })
+      }
       settleWake(session, turn)
     },
     continuationAtDeadline(session: LiveSession, turn: Turn) {
@@ -1085,9 +1243,8 @@ function createAntigravitySubagents(host: AcpDialectHost) {
         const run = (async () => {
           await refreshOpenWork(session, state)
           if (NATIVE_ID.test(session.id)) {
-            await queryLogLoopStateAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
-            const latest = await readLogAsync(session.id, lastStepIndex)
-            if (latest !== undefined) state.lastStep = latest
+            const snapshot = await loadLogSnapshotAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))
+            if (snapshot && snapshot.lastStep >= 0) state.lastStep = snapshot.lastStep
           }
           const count = await unreadMailAsync(session, wake.since)
           state.unreadMailSince = { since: wake.since, at: Date.now(), count }
@@ -1096,9 +1253,11 @@ function createAntigravitySubagents(host: AcpDialectHost) {
         })
         state.logRefreshing = run
       } else if (NATIVE_ID.test(session.id) && !state.logRefreshing) {
-        void readLogAsync(session.id, lastStepIndex).then((latest) => {
-          if (latest !== undefined) state.lastStep = latest
-        })
+        void logMtimeKeyAsync(logPath(session.id))
+          .then((mtimeKey) => loadLogSnapshotAsync(session.id, undefined, mtimeKey))
+          .then((snapshot) => {
+            if (snapshot && snapshot.lastStep >= 0) state.lastStep = snapshot.lastStep
+          })
       }
       // Wait for an in-flight refresh triggered by newer output or missing snapshot before falling back to a "long" timeout.
       if (needsRefresh || state.logRefreshing) return "working"
@@ -1115,14 +1274,24 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       wake.heardAt = state.heardAt
       return moved ? "working" : undefined
     },
+    validateTurnResult(_stopReason: string, turn: Turn, label: string) {
+      const err = inBandErrors.get(turn)
+      inBandErrors.delete(turn)
+      if (!err || turn.ctx.signal.aborted) return
+      if (err.poison) throw new Error(`${label} ${err.detail}. Check network connectivity and try again.`)
+      throw new Error(`${label}: ${err.detail}`)
+    },
     cleanupTurn(turn: Turn) {
       clearTimeout(wakes.get(turn)?.timer)
       wakes.delete(turn)
       clearTimeout(logChecks.get(turn)?.timer)
-      clearTimeout(watches.get(turn)?.timer)
+      const watchEntry = watches.get(turn)
+      clearTimeout(watchEntry?.timer)
+      closeWatchers(watchEntry)
       watches.delete(turn)
-      if (!turn.ctx.signal.aborted) return
       const session = turnSessions.get(turn)
+      if (session && liveSessions.get(session.id) === session) liveSessions.delete(session.id)
+      if (!turn.ctx.signal.aborted) return
       const state = session ? states.get(session) : undefined
       if (!state) return
       for (const callId of [...turn.tools.keys(), ...turn.background.running()]) {
@@ -1135,9 +1304,101 @@ function createAntigravitySubagents(host: AcpDialectHost) {
   }
 }
 
+export type AntigravityInBandError = {
+  detail: string
+  poison: boolean
+}
+
+const FLATTENED_MODEL_ID_RE = /-(?:low|medium|high|xhigh|max)$/
+const FLATTENED_MODEL_LABEL_RE = / \((?:Low|Medium|High|XHigh|Max)\)$/
+const EXECUTOR_CONSTRUCT_ERROR_RE = /^⚠\uFE0F?\s*(failed to construct executor:[^\n]+)$/i
+const INBAND_WARNING_ENVELOPE_RE = /^\n⚠\uFE0F? ([\s\S]+?)\n$/
+const INBAND_MAX_ERROR_CHARS = 2000
+const INBAND_MAX_ERROR_LINES = 8
+const INBAND_TERMINAL_ERROR_PATTERNS: readonly RegExp[] = [
+  /^agent executor error:/i,
+  /^(?:NOT_FOUND|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|FAILED_PRECONDITION|ABORTED|CANCELLED|UNKNOWN|DATA_LOSS|ALREADY_EXISTS|OUT_OF_RANGE|UNIMPLEMENTED)\s*\(code\s+\d{3}\):/i,
+  /^Our servers are experiencing high traffic\b/i,
+  /^There was a network issue connecting to the server\b/i,
+  /^(?:Your\s+|Model\s+)?(?:(?:Individual|Third-party|5-hour|Daily|Weekly|Monthly)(?:\s+third-party)?\s+)?(?:quota|usage limit|rate limit)\s+(?:has been\s+)?(?:reached|exceeded)\b/i,
+  /^(?:Authentication (?:required|failed)|You are not logged into Antigravity|Not (?:logged|signed) in|Unauthenticated|Unauthorized)\b/i,
+]
+const FLATTENED_MODEL_SPLIT_RE = /^(.+)-(low|medium|high|xhigh|max)$/
+
+/** Matches Antigravity in-band terminal error chunks emitted as assistant text instead of RPC errors. */
+export function matchAntigravityInBandError(text: string): AntigravityInBandError | undefined {
+  if (text.length > INBAND_MAX_ERROR_CHARS + 64) return undefined
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  const execMatch = EXECUTOR_CONSTRUCT_ERROR_RE.exec(trimmed)
+  if (execMatch?.[1]) {
+    const detail = execMatch[1].trim()
+    return detail.length <= INBAND_MAX_ERROR_CHARS ? { detail, poison: true } : undefined
+  }
+  const envelope = INBAND_WARNING_ENVELOPE_RE.exec(text)
+  const detail = envelope?.[1]?.trim()
+  if (!detail || detail.length > INBAND_MAX_ERROR_CHARS || detail.split("\n").length > INBAND_MAX_ERROR_LINES) {
+    return undefined
+  }
+  if (INBAND_TERMINAL_ERROR_PATTERNS.some((re) => re.test(detail))) {
+    return { detail, poison: false }
+  }
+  return undefined
+}
+
+/** Matches Antigravity's in-band executor error emitted as an agent text chunk when its model table is empty. */
+export function matchAntigravityExecutorError(text: string): string | undefined {
+  const matched = matchAntigravityInBandError(text)
+  return matched?.poison ? matched.detail : undefined
+}
+
+/** Rewrites legacy flattened `<model>-<effort>` Antigravity ids to `{ model, effort }` when the base model supports it. */
+export function normalizeAntigravitySelection(
+  model: string,
+  effort: string | undefined,
+  catalog: readonly AgentModel[],
+): NormalizedModelSelection | undefined {
+  if (!model || catalog.length === 0) return undefined
+  // Keep exact catalog matches untouched (canonical ids and standalone fixed-effort models such as gpt-oss-120b-medium).
+  if (catalog.some((entry) => entry.id === model)) return undefined
+  const match = FLATTENED_MODEL_SPLIT_RE.exec(model)
+  if (!match) return undefined
+  const [, baseId, parsedEffort] = match
+  const base = catalog.find((entry) => entry.id === baseId)
+  if (!base || !parsedEffort || !base.efforts.includes(parsedEffort)) return undefined
+  const nextEffort = effort && base.efforts.includes(effort) ? effort : parsedEffort
+  return { model: baseId!, effort: nextEffort, changed: true }
+}
+
+function isFlattenedAntigravityModel(model: AgentModel): boolean {
+  return (
+    Array.isArray(model?.efforts) &&
+    model.efforts.length === 0 &&
+    typeof model.id === "string" &&
+    typeof model.label === "string" &&
+    FLATTENED_MODEL_ID_RE.test(model.id) &&
+    FLATTENED_MODEL_LABEL_RE.test(model.label)
+  )
+}
+
+function isPoisonedAntigravityCatalog(models: AgentModel[]): boolean {
+  const ids = new Set(models.flatMap((model) => (typeof model?.id === "string" ? [model.id] : [])))
+  const counts = new Map<string, number>()
+  for (const model of models) {
+    if (!isFlattenedAntigravityModel(model)) continue
+    const baseId = model.id.replace(FLATTENED_MODEL_ID_RE, "")
+    if (ids.has(baseId)) return true
+    const next = (counts.get(baseId) ?? 0) + 1
+    if (next >= 2) return true
+    counts.set(baseId, next)
+  }
+  return false
+}
+
 /** Antigravity ACP dialect: schema grouping, per-model efforts, native `agy usage --json` quota, and subagents from its own files. */
 export const antigravityDialect: AcpDialect = {
   name: "antigravity",
+  modelOptionsAuthoritative: true,
   schemaGrouper: antigravitySchemaGrouper,
   mergeToolExtra(raw, update) {
     if (typeof update.name === "string" && update.name) raw.antigravityTool = update.name
@@ -1150,6 +1411,18 @@ export const antigravityDialect: AcpDialect = {
   enrichModel(model, _allModels, meta) {
     const efforts = EFFORTS.filter((effort) => meta.has(`${model.id}-${effort}`))
     return efforts.length || meta.has(model.id) ? { ...model, efforts } : model
+  },
+  // Reject flattened `<model>-<effort>` snapshots persisted before configOptions authority was enforced,
+  // while keeping standalone fixed-effort models (e.g. agy 1.5.14 `gpt-oss-120b-medium`).
+  sanitizeSavedCatalog(models) {
+    return isPoisonedAntigravityCatalog(models) ? [] : models
+  },
+  normalizeModelSelection: normalizeAntigravitySelection,
+  classifyMessageChunk(_update, text, ctx) {
+    if (ctx?.turn && matchAntigravityInBandError(text)) {
+      return "ignore"
+    }
+    return "normal"
   },
   createInstance(host: AcpDialectHost) {
     return {

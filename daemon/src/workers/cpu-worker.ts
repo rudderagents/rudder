@@ -1,7 +1,9 @@
+import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { readFile, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { readDeepSeekJournalInline } from "../adapter/deepseek-session-store"
+import { readTranscript } from "../handoff/claude-transcript"
 import { INLINE_MATCH_UNITS, type MatchSummary, matchLongRow, matchSummary } from "../message-search"
 import { RustFfiError, rustImageEncodeJpeg, rustImageEncodeJpegLadder, RustStatus } from "../native/rust-bridge"
 
@@ -64,6 +66,26 @@ export type CpuWorkerTask =
       maxEdge: number
       quality: number
       encode: boolean
+    }
+  | {
+      id: number
+      kind: "base64Decode"
+      value: string
+      emptyAllowed: boolean
+    }
+  | {
+      id: number
+      kind: "antigravityLogSummary"
+      dbPath: string
+      start?: number
+      loopLastStepField: number
+      plannerResponseStep: number
+      stepDone: number
+    }
+  | {
+      id: number
+      kind: "parseClaudeTranscript"
+      text: string
     }
 
 export type CpuWorkerResponse =
@@ -131,6 +153,131 @@ async function runScreenPrepare(
   }
 }
 
+function base64Sextet(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65
+  if (code >= 97 && code <= 122) return code - 71
+  if (code >= 48 && code <= 57) return code + 4
+  return code === 43 ? 62 : 63
+}
+
+function isBase64DataChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || (code >= 48 && code <= 57)
+    || code === 43
+    || code === 47
+  )
+}
+
+function decodeBase64StrictWorker(value: string, emptyAllowed: boolean): Uint8Array {
+  const len = value.length
+  if (len === 0) {
+    if (!emptyAllowed) throw Object.assign(new Error("data must be base64"), { code: "invalid" })
+    return new Uint8Array()
+  }
+  if (len % 4 !== 0) throw Object.assign(new Error("data must be base64"), { code: "invalid" })
+  let pad = 0
+  if (value.charCodeAt(len - 1) === 61) {
+    pad = 1
+    if (value.charCodeAt(len - 2) === 61) pad = 2
+  }
+  const bodyEnd = len - pad
+  for (let i = 0; i < bodyEnd; i += 1) {
+    if (!isBase64DataChar(value.charCodeAt(i))) {
+      throw Object.assign(new Error("data must be base64"), { code: "invalid" })
+    }
+  }
+  if (pad === 2 && (base64Sextet(value.charCodeAt(len - 3)) & 0x0f) !== 0) {
+    throw Object.assign(new Error("data must be base64"), { code: "invalid" })
+  }
+  if (pad === 1 && (base64Sextet(value.charCodeAt(len - 2)) & 0x03) !== 0) {
+    throw Object.assign(new Error("data must be base64"), { code: "invalid" })
+  }
+  return Buffer.from(value, "base64")
+}
+
+export type AntigravityLogSummaryResult = {
+  lastStep: number
+  loopLast: number
+  loopStopped: boolean | undefined
+  mark: string
+  answer?: boolean
+}
+
+function workerProtoVarint(bytes: Uint8Array, field: number): number | undefined {
+  let at = 0
+  const varint = () => {
+    let value = 0
+    for (let shift = 0; shift < 49; shift += 7) {
+      if (at >= bytes.length) return undefined
+      const byte = bytes[at++]!
+      value += (byte & 0x7f) * 2 ** shift
+      if (byte < 0x80) return value
+    }
+    return undefined
+  }
+  while (at < bytes.length) {
+    const key = varint()
+    if (key === undefined) return undefined
+    const wire = key % 8
+    if (wire === 0) {
+      const value = varint()
+      if (value === undefined) return undefined
+      if (Math.floor(key / 8) === field) return value
+    } else if (wire === 2) {
+      const length = varint()
+      if (length === undefined) return undefined
+      at += length
+    } else if (wire === 1) at += 8
+    else if (wire === 5) at += 4
+    else return undefined
+  }
+  return undefined
+}
+
+async function runAntigravityLogSummary(
+  task: Extract<CpuWorkerTask, { kind: "antigravityLogSummary" }>,
+): Promise<AntigravityLogSummaryResult | undefined> {
+  for (const target of [task.dbPath, `file:${task.dbPath}?immutable=1`]) {
+    let db: Database | undefined
+    try {
+      db = new Database(target, { readonly: true })
+      if (!db.query("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'").get()) return undefined
+      const lastRow = db.query("SELECT max(idx) AS idx FROM steps").get() as { idx?: unknown } | null
+      const last = typeof lastRow?.idx === "number" && Number.isFinite(lastRow.idx) ? lastRow.idx : -1
+      const hasLoopTable = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'executor_metadata'").get())
+      let loopStopped: boolean | undefined
+      if (hasLoopTable) {
+        const metaRow = db.query("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1").get() as { data?: unknown } | null
+        if (!(metaRow?.data instanceof Uint8Array)) loopStopped = false
+        else {
+          const covered = workerProtoVarint(metaRow.data, task.loopLastStepField) ?? 0
+          loopStopped = covered >= last
+        }
+      }
+      const mark = JSON.stringify(
+        db.query("SELECT idx, status, length(step_payload), length(metadata) FROM steps ORDER BY idx DESC LIMIT 3").values(),
+      )
+      let answer: boolean | undefined
+      if (task.start !== undefined && loopStopped === undefined) {
+        const step = db.query("SELECT step_type AS type, status FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1").get(task.start) as {
+          type?: unknown
+          status?: unknown
+        } | null
+        answer = step?.type === task.plannerResponseStep && step?.status === task.stepDone
+      }
+      return { lastStep: last, loopLast: last, loopStopped, mark, answer }
+    } catch {
+      const walExists = await stat(`${task.dbPath}-wal`).then(() => true, () => false)
+      if (target !== task.dbPath || walExists) return undefined
+    } finally {
+      db?.close()
+    }
+  }
+  return undefined
+}
+
 export async function handleCpuTask(task: CpuWorkerTask): Promise<unknown> {
   switch (task.kind) {
     case "parseDeepSeekJournal":
@@ -152,6 +299,12 @@ export async function handleCpuTask(task: CpuWorkerTask): Promise<unknown> {
       return createHash("sha256").update(task.data).digest("hex")
     case "screenPrepare":
       return runScreenPrepare(task)
+    case "base64Decode":
+      return decodeBase64StrictWorker(task.value, task.emptyAllowed)
+    case "antigravityLogSummary":
+      return runAntigravityLogSummary(task)
+    case "parseClaudeTranscript":
+      return readTranscript(task.text)
   }
 }
 
@@ -181,6 +334,12 @@ export async function handleCpuTaskInline(task: CpuWorkerTask): Promise<unknown>
       return createHash("sha256").update(task.data).digest("hex")
     case "screenPrepare":
       return runScreenPrepare(task)
+    case "base64Decode":
+      return decodeBase64StrictWorker(task.value, task.emptyAllowed)
+    case "antigravityLogSummary":
+      return runAntigravityLogSummary(task)
+    case "parseClaudeTranscript":
+      return readTranscript(task.text)
   }
 }
 

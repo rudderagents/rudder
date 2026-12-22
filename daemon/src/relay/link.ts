@@ -29,6 +29,8 @@ export const DEFAULT_PER_CONN_BUFFERED_SHARE = 1 * 1024 * 1024
 
 const DEFAULT_PING_INTERVAL_MS = 6_000
 const DEFAULT_IDLE_PING_INTERVAL_MS = 45_000
+const IDLE_PING_ALIGN_WINDOW_MS = 5_000
+const PROBE_PING_COOLDOWN_MS = 3_000
 const DEFAULT_PROBE_TIMEOUT_MS = 4_500
 const BURST_WINDOW_MS = 10_000
 const MAX_SHED_GRACE_BYTES = 256 * 1024
@@ -70,7 +72,48 @@ export type RelayLinkReport = {
   base: string
   state: RelayLinkState
   rttMs: number | null
+  node?: string | null
+  nodeRegion?: string | null
+  peerCountry?: string | null
+  tunnelActive?: boolean
   lastClose: { code: number; reason: string; at: number } | null
+}
+
+function parseRelayMeta(raw: string): { node: string | null; nodeRegion: string | null; peerCountry: string | null } | null {
+  if (!raw.startsWith('{"type":"relay.meta"')) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  if (record.type !== "relay.meta") return null
+  const node = typeof record.node === "string" && record.node.length > 0 && record.node.length <= 32 ? record.node : null
+  const nodeRegion =
+    typeof record.nodeRegion === "string" && /^[A-Za-z0-9_-]{1,16}$/.test(record.nodeRegion)
+      ? record.nodeRegion.toUpperCase()
+      : null
+  const peerCountry =
+    typeof record.peerCountry === "string" && /^[A-Za-z]{2}$/.test(record.peerCountry)
+      ? record.peerCountry.toUpperCase()
+      : null
+  return { node, nodeRegion, peerCountry }
+}
+
+function parseRelayPingId(raw: string): string | null {
+  if (!raw.startsWith('{"type":"relay.ping"')) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  if (record.type !== "relay.ping") return null
+  return typeof record.id === "string" && record.id.length > 0 && record.id.length <= 128 ? record.id : null
 }
 
 export type RelayLinkOptions = {
@@ -103,6 +146,8 @@ export type RelayLinkOptions = {
   /** Recent outbound byte share for a single phone before it is isolated under backpressure (defaults to 1 MiB). */
   perConnBufferedShare?: number
   onState?: (state: RelayLinkState) => void
+  onHealthChange?: () => void
+  tunnelActive?: () => boolean
   log?: (line: string) => void
 }
 
@@ -129,6 +174,9 @@ export class RelayLink {
   private readonly monotonicNow: () => number
   private readonly wallNow: () => number
   private lastCloseWall: RelayCloseRecord | null = null
+  private metaNode: string | null = null
+  private metaNodeRegion: string | null = null
+  private metaPeerCountry: string | null = null
   /** Aborts the watch requests the current socket still has in flight once that socket drops. */
   private watchAbort = new AbortController()
   private pingThrowReconnects = false
@@ -153,6 +201,7 @@ export class RelayLink {
       silenceMs,
       idlePingIntervalMs,
       idleSilenceMs,
+      ...(options.pingIntervalMs === undefined && options.monotonicNow === undefined ? { idleAlignWindowMs: IDLE_PING_ALIGN_WINDOW_MS } : {}),
     }
     this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
     this.monotonicNow = options.monotonicNow ?? (() => Math.floor(performance.now()))
@@ -193,8 +242,18 @@ export class RelayLink {
       base: this.options.base,
       state: this.fsm.state,
       rttMs: this.fsm.rttMs,
+      node: this.metaNode,
+      nodeRegion: this.metaNodeRegion,
+      peerCountry: this.metaPeerCountry,
+      ...(this.options.tunnelActive ? { tunnelActive: this.options.tunnelActive() } : {}),
       lastClose: this.lastCloseWall ? { ...this.lastCloseWall } : null,
     }
+  }
+
+  /** Fires an immediate WS ping when connected, no ping is in flight, and cooldown elapsed (`relay.probeHealth`). */
+  triggerProbePing(): void {
+    const socketOpen = Boolean(this.socket && this.socket.readyState === WebSocket.OPEN)
+    this.step({ type: "probePing", nowMs: this.monotonicNow(), cooldownMs: PROBE_PING_COOLDOWN_MS, socketOpen })
   }
 
   /** Phones currently connected through this relay. */
@@ -331,9 +390,9 @@ export class RelayLink {
   private openSocketForGen(gen: number, connectTimeoutMs: number): void {
     let socket: WebSocket
     try {
-      // `watch`: this daemon answers `watch.http` and `watch.pair` text frames (plan 3, Contract issue 2).
+      // `watch`: this daemon answers `watch.http` / `watch.pair` text frames; `meta`: accepts `relay.meta` and `relay.ping`.
       const targetUrl = this.url()
-      const headers = { ...this.options.identity.sign(new URL(targetUrl).host), "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch" }
+      const headers = { ...this.options.identity.sign(new URL(targetUrl).host), "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch,meta" }
       // Noise frames are already incompressible ciphertext; disable RFC 7692 permessage-deflate to avoid wasted CPU/memory.
       socket = this.options.openSocket
         ? this.options.openSocket(targetUrl, headers)
@@ -345,6 +404,9 @@ export class RelayLink {
     socket.binaryType = "arraybuffer"
     this.socket = socket
     this.socketGen = gen
+    this.metaNode = null
+    this.metaNodeRegion = null
+    this.metaPeerCountry = null
     this.shedGraceArmed = false
     this.shedGraceRemaining = 0
     this.watchAbort = new AbortController()
@@ -360,7 +422,9 @@ export class RelayLink {
     })
     socket.addEventListener("pong" as never, () => {
       if (socket !== this.socket) return
+      const prevRtt = this.fsm.rttMs
       this.step({ type: "socketPong", nowMs: this.monotonicNow(), gen })
+      if (this.fsm.rttMs !== prevRtt) this.options.onHealthChange?.()
     })
     socket.addEventListener("message", (event) => {
       if (socket !== this.socket) return
@@ -374,6 +438,21 @@ export class RelayLink {
         }
         return
       }
+      if (typeof event.data === "string") {
+        const meta = parseRelayMeta(event.data)
+        if (meta) {
+          this.metaNode = meta.node
+          this.metaNodeRegion = meta.nodeRegion
+          this.metaPeerCountry = meta.peerCountry
+          this.options.onHealthChange?.()
+          return
+        }
+        const pingId = parseRelayPingId(event.data)
+        if (pingId) {
+          this.sendControl(JSON.stringify({ type: "relay.pong", id: pingId }), socket)
+          return
+        }
+      }
       const watch = typeof event.data === "string" ? parseWatchHttpFrame(event.data) : null
       if (watch) return this.watchHttp(socket, watch)
       const pair = typeof event.data === "string" ? parseWatchPairFrame(event.data) : null
@@ -383,6 +462,9 @@ export class RelayLink {
     socket.addEventListener("close", (event) => {
       if (socket !== this.socket) return
       this.socket = null
+      this.metaNode = null
+      this.metaNodeRegion = null
+      this.metaPeerCountry = null
       this.step({ type: "socketClosed", nowMs: this.monotonicNow(), gen, code: event.code, reason: event.reason })
     })
     socket.addEventListener("error", (event) => {

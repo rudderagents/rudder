@@ -2,8 +2,7 @@
 // One server serves one working directory (every request names it in `x-opencode-directory`), so the caller keys
 // servers by cwd (the adapter keeps the map); this module does not pool.
 import { randomBytes } from "node:crypto"
-import { mkdirSync, rmSync, writeFileSync } from "node:fs"
-import { readdir, readFile, rm } from "node:fs/promises"
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { join } from "node:path"
 import { copyError, phoneCopy } from "../phone-copy"
@@ -13,7 +12,7 @@ import { signalProcessGroup } from "./core/process-utils"
 import { isObject, type Json } from "./json"
 import { RpcTimeoutError } from "./jsonrpc"
 import { redactSecrets } from "./redact"
-import { compareVersions, firstSemver } from "./version"
+import { compareVersions, firstSemver, resolvedBinaryCached } from "./version"
 
 export const OPENCODE_MIN_VERSION = "1.14.19"
 
@@ -188,12 +187,12 @@ async function untilGone(pid: number, ms: number): Promise<boolean> {
 }
 
 /** Writes `record` as `<dir>/<pid>.json`; a registry that cannot be written only loses the crash cleanup. */
-function writeRecord(dir: string, record: ServerRecord): string | undefined {
+async function writeRecord(dir: string, record: ServerRecord): Promise<string | undefined> {
   if (process.platform === "win32") return undefined
   const file = join(dir, `${record.pid}.json`)
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    writeFileSync(file, JSON.stringify(record), { mode: 0o600 })
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    await writeFile(file, JSON.stringify(record), { mode: 0o600 })
     return file
   } catch (error) {
     console.warn(`rudderd: could not record the opencode server pid in ${dir}: ${error instanceof Error ? error.message : error}`)
@@ -249,6 +248,7 @@ export async function* parseSse(chunks: AsyncIterable<Uint8Array>, maxBytes = SS
   const complete = () => {
     const text = decoder.decode(buffer.subarray(0, bytes)).replaceAll("\r\n", "\n")
     bytes = 0
+    if (buffer.length > 256 * 1024) buffer = Buffer.allocUnsafe(4096)
     return parse(text)
   }
   for await (const chunk of chunks) {
@@ -337,10 +337,10 @@ export class OpencodeServer {
       })
     } catch (error) {
       const code = (error as { code?: string }).code
-      if (code === "ENOENT" && !Bun.which(bin)) throw copyError(phoneCopy.commandMissing(bin))
+      if (code === "ENOENT" && !resolvedBinaryCached(bin)) throw copyError(phoneCopy.commandMissing(bin))
       throw copyError(phoneCopy.agentStartFailed("opencode", `${error instanceof Error ? error.message : error} (cwd ${opts.cwd})`))
     }
-    const record = writeRecord(opts.registryDir ?? defaultRegistryDir(), { pid: child.pid, port, owner: process.pid })
+    const record = await writeRecord(opts.registryDir ?? defaultRegistryDir(), { pid: child.pid, port, owner: process.pid })
 
     // Both pipes stay drained for the server's whole life, or it blocks on a full pipe.
     let output = ""
@@ -374,7 +374,7 @@ export class OpencodeServer {
     const stop = async () => {
       signalProcessGroup(child.pid, "SIGKILL")
       await Promise.race([exited, Bun.sleep(KILL_WAIT_MS)])
-      if (record) rmSync(record, { force: true })
+      if (record) await rm(record, { force: true })
     }
     const fail = async (reason: string, copy = true): Promise<never> => {
       await stop()
@@ -495,13 +495,13 @@ export class OpencodeServer {
       // Never signal a PID/PGID after the child has already exited and the OS may have recycled it.
       if (this.child.exitCode !== null || this.child.signalCode !== null) {
         await this.child.exited
-        if (this.record) rmSync(this.record, { force: true })
+        if (this.record) await rm(this.record, { force: true })
         return
       }
       const pid = this.pid
       if (killTree(pid)) {
         await this.child.exited
-        if (this.record) rmSync(this.record, { force: true })
+        if (this.record) await rm(this.record, { force: true })
         return
       }
       const send = (sig: NodeJS.Signals) => {
@@ -520,7 +520,7 @@ export class OpencodeServer {
           await this.child.exited
         }
       }
-      if (this.record) rmSync(this.record, { force: true })
+      if (this.record) await rm(this.record, { force: true })
     })()
     return this.closing
   }

@@ -658,7 +658,7 @@ describe("the session while a subagent outlives the speech", () => {
 })
 
 describe("Antigravity subagents", () => {
-  function agy(extra: { continuationQuietMs?: number; continuationDeadlineMs?: number; idleCloseMs?: number; diskVersion?: () => string } = {}, env: string[] = []) {
+  function agy(extra: { continuationQuietMs?: number; continuationDeadlineMs?: number; idleCloseMs?: number; diskVersion?: () => string; unansweredPromptCheckMs?: number } = {}, env: string[] = []) {
     const home = mkdtempSync(join(tmpdir(), "rudder-agy-home-"))
     const before = process.env.HOME
     process.env.HOME = home
@@ -719,6 +719,48 @@ describe("Antigravity subagents", () => {
     expect(await adapter.progressedAt!(identity)).toBeUndefined()
   }, 20_000)
 
+  test("progressedAt rescues a finished log without usage_update and leaves mid-stream hangs open", async () => {
+    const { adapter } = agy({ unansweredPromptCheckMs: 60_000 })
+    const identity = { sessionId: "s1", turnId: "t", generation: 0, agentId: "antigravity" }
+    let now = Date.now()
+    const realNow = Date.now
+    const spy = spyOn(Date, "now").mockImplementation(() => now)
+    try {
+      const doneRun = start(adapter, {}, "SILENT_DONE")
+      await new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
+          if (doneRun.texts().length > 0) { clearInterval(timer); resolve() }
+        }, 10)
+      })
+      expect(doneRun.ended()).toBe(false)
+      // First look seeds mark; advance past SILENT_COMPLETE_MS (60s) and verify rescue ends the turn.
+      expect(await adapter.progressedAt!(identity)).toBeUndefined()
+      now += 65_000
+      const rescued = await adapter.progressedAt!(identity)
+      expect(rescued).toBeUndefined()
+      await doneRun.done
+      expect(doneRun.ended()).toBe(true)
+
+      const hungRun = start(adapter, { nativeId: doneRun.nativeId() }, "SILENT_HUNG")
+      await new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
+          if (hungRun.texts().some((text) => text.includes("CUT OFF MID"))) { clearInterval(timer); resolve() }
+        }, 10)
+      })
+      now += 10_000
+      const firstHung = await adapter.progressedAt!(identity)
+      now += 120_000
+      const secondHung = await adapter.progressedAt!(identity)
+      expect(secondHung).toBe(firstHung)
+      expect(hungRun.ended()).toBe(false)
+      hungRun.abort.abort()
+      await hungRun.done.catch(() => {})
+    } finally {
+      now = realNow()
+      spy.mockRestore()
+    }
+  }, 20_000)
+
   test("a subagent the last process took down is not counted by the next one", async () => {
     const { adapter } = agy()
     const run = start(adapter)
@@ -776,12 +818,13 @@ describe("Antigravity subagents", () => {
     const real = Date.now
     const clock = spyOn(Date, "now").mockImplementation(() => real() + 3 * 60 * 60_000)
     try {
-      await Promise.race([run.done, new Promise((_, reject) => setTimeout(() => reject(new Error("still held")), 6_000))])
+      // Watch polling backs off up to 30 s when fs.watch sees no file writes, plus 1 s overdue confirmation poll.
+      await Promise.race([run.done, new Promise((_, reject) => setTimeout(() => reject(new Error("still held")), 35_000))])
       expect(run.background().at(-1)).toMatchObject({ open: 0, tasks: [{ status: "cancelled" }] })
     } finally {
       clock.mockRestore()
     }
-  }, 20_000)
+  }, 55_000)
 
   test("a retiring process keeps its running subagent, takes the next message, and closes once the work is over", async () => {
     const { adapter, report } = agy()

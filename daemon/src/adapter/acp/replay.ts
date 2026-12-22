@@ -25,11 +25,18 @@ export function acpReplayEntries(
   const entries: HistoryEntry[] = []
   let next = 0
   const nextId = () => `${agentId}:${nativeId}:${next++}`
-  let open: { index: number; type: "user" | "text" | "reasoning"; messageId: string } | undefined
+  let open: { index: number; type: "user" | "text" | "reasoning"; messageId: string; chunks: string[] } | undefined
   let tools = new Map<string, { index: number; entry: ToolEntry }>()
   let planIndex: number | undefined
   const hidden = new Set<string>()
+  const flushOpen = () => {
+    if (!open || open.chunks.length === 0) return
+    const current = entries[open.index] as { text: string }
+    entries[open.index] = { ...current, text: current.text + open.chunks.join("") } as HistoryEntry
+    open.chunks.length = 0
+  }
   const endTurn = () => {
+    flushOpen()
     open = undefined
     planIndex = undefined
     for (const { index, entry } of tools.values()) {
@@ -49,6 +56,7 @@ export function acpReplayEntries(
         const chunkClass = dialect.classifyMessageChunk?.(update, text) ?? "normal"
         if (chunkClass === "ignore") continue
         if (chunkClass === "notice") {
+          flushOpen()
           open = undefined
           entries.push({ type: "text", id: nextId(), text, notice: true, ...at })
           continue
@@ -58,14 +66,14 @@ export function acpReplayEntries(
       if (type === "user" && open?.type !== "user") endTurn()
       const messageId = str(update.messageId)
       if (open && open.type === type && (open.messageId === messageId || !open.messageId || !messageId)) {
-        const current = entries[open.index] as { text: string }
-        entries[open.index] = { ...current, text: current.text + text } as HistoryEntry
+        open.chunks.push(text)
         continue
       }
-      open = { index: entries.length, type, messageId }
-      if (type === "user") entries.push({ type: "user", id: nextId(), text, ...at })
-      else if (type === "text") entries.push({ type: "text", id: nextId(), text, ...at })
-      else entries.push({ type: "reasoning", id: nextId(), text, done: true, ...at })
+      flushOpen()
+      open = { index: entries.length, type, messageId, chunks: [text] }
+      if (type === "user") entries.push({ type: "user", id: nextId(), text: "", ...at })
+      else if (type === "text") entries.push({ type: "text", id: nextId(), text: "", ...at })
+      else entries.push({ type: "reasoning", id: nextId(), text: "", done: true, ...at })
       continue
     }
     if (kind === "tool_call" || kind === "tool_call_update") {
@@ -73,6 +81,7 @@ export function acpReplayEntries(
       if (!callId) continue
       if (dialect.shouldHideToolCall?.(kind, update)) hidden.add(callId)
       if (hidden.has(callId)) continue
+      flushOpen()
       open = undefined
       let slot = tools.get(callId)
       if (!slot) {
@@ -84,6 +93,7 @@ export function acpReplayEntries(
       continue
     }
     if (kind === "plan") {
+      flushOpen()
       open = undefined
       const plan = normalizePlanEntries(update.entries)
       if (plan.length === 0 && planIndex === undefined) continue

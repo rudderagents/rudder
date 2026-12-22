@@ -1042,3 +1042,120 @@ describe("session archive process release", () => {
     }
   })
 })
+
+describe("model normalization and cross-model cleanup", () => {
+  test("session.patch clears unsupported effort/contextWindow on model switch, normalizes flattened ids, and guards effort races", async () => {
+    const models = [
+      { id: "model-a", label: "Model A", efforts: ["low", "xhigh"], contextWindows: [200_000] },
+      { id: "model-b", label: "Model B", efforts: ["low", "high"], contextWindows: [128_000] },
+    ]
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const adapter: AgentAdapter = {
+      ...createFakeAdapter(),
+      spec: { ...FAKE_SPEC, id: "agy" },
+      listModels: async () => models,
+      normalizeModelSelection: (model, effort, catalog) => {
+        if (model === "model-b-high" && catalog?.some((m) => m.id === "model-b")) {
+          return { model: "model-b", effort: effort && ["low", "high"].includes(effort) ? effort : "high", changed: true }
+        }
+        return undefined
+      },
+    }
+    const h = harness(adapter)
+    const created = await h.service.invoke("session.create", {
+      agent: "agy",
+      model: "model-b-high",
+      clientRequestId: "11111111-1111-4111-8111-111111111111",
+    }, "c1", { deviceKey: "dev-1" })
+    const id = (created.result as { session: { id: string; model: string; effort: string } }).session.id
+    expect((created.result as { session: { model: string; effort: string } }).session).toMatchObject({
+      model: "model-b",
+      effort: "high",
+    })
+    // Replaying the same clientRequestId with raw params stays idempotent.
+    const replay = await h.service.invoke("session.create", {
+      agent: "agy",
+      model: "model-b-high",
+      clientRequestId: "11111111-1111-4111-8111-111111111111",
+    }, "c2", { deviceKey: "dev-1" })
+    expect((replay.result as { session: { id: string } }).session.id).toBe(id)
+
+    // Switch to model-a with xhigh effort + 200k window, then to model-b: xhigh and 200k are cleared.
+    await h.service.invoke("session.patch", { id, model: "model-a", effort: "xhigh", contextWindow: 200_000 }, "p1")
+    const switched = await h.service.invoke("session.patch", { id, model: "model-b" }, "p2")
+    expect((switched.result as { session: { model: string; effort: string; contextWindow?: number | null } }).session).toMatchObject({
+      model: "model-b",
+      effort: "",
+    })
+    expect(h.store.getSession(id)?.context_window).toBeNull()
+
+    // Concurrent effort change while session.patch waits on catalog lookup yields conflict.
+    const h2 = harness({
+      ...createFakeAdapter(),
+      spec: { ...FAKE_SPEC, id: "agy-race" },
+      listModels: async () => {
+        entered.resolve()
+        await release.promise
+        return models
+      },
+    })
+    const raceId = h2.store.createSession({ agent: "agy-race", model: "model-a", effort: "low" }).id
+    const racing = h2.service.invoke("session.patch", { id: raceId, model: "model-b" }, "p4")
+    await entered.promise
+    h2.store.patchSession(raceId, { effort: "xhigh" })
+    release.resolve()
+    expect((await racing).error?.code).toBe("conflict")
+    expect(h2.store.getSession(raceId)?.effort).toBe("xhigh")
+  })
+
+  test("turn orchestrator self-heals flattened ids pre-launch and via selectionNormalized without conflict", async () => {
+    const seen: Array<{ model?: string; effort?: string }> = []
+    const catalog = [
+      { id: "base", label: "Base", efforts: ["low", "medium"] },
+      { id: "mid", label: "Mid", efforts: ["medium"] },
+    ]
+    const adapter: AgentAdapter = {
+      ...createFakeAdapter(),
+      spec: { ...FAKE_SPEC, id: "agy" },
+      listModels: async () => catalog,
+      normalizeModelSelection: (model, effort, list) => {
+        if (model === "base-medium" && list?.some((m) => m.id === "base")) {
+          return { model: "base", effort: effort || "medium", changed: true }
+        }
+        return undefined
+      },
+      reply: async (_text, ctx) => {
+        seen.push({ model: ctx.model, effort: ctx.effort })
+        if (ctx.model === "mid") {
+          await ctx.emit({ type: "selectionNormalized", model: "base", effort: "low" })
+        }
+        ctx.assertLaunchCurrent?.()
+        await ctx.emit({ type: "text", id: "t1", text: "ok" })
+        await ctx.emit({ type: "lifecycle", phase: "terminal", terminalStatus: "completed" })
+      },
+    }
+    const h = harness(adapter)
+    h.store.setMeta("model_catalog:agy", JSON.stringify(catalog))
+    const s1 = h.store.createSession({ agent: "agy", model: "base-medium", effort: "" }).id
+    await h.service.invoke("message.send", { sessionId: s1, text: "go" }, "m1")
+    await waitFor(() => h.idle(s1) >= 1)
+    expect(seen[0]).toEqual({ model: "base", effort: "medium" })
+    expect(h.store.getSession(s1)).toMatchObject({ model: "base", effort: "medium" })
+
+    // Stale savedModelCatalog must NOT erase effort pre-launch before live catalog is loaded.
+    const s2 = h.store.createSession({ agent: "agy", model: "mid", effort: "high" }).id
+    await h.service.invoke("message.send", { sessionId: s2, text: "go2" }, "m2")
+    await waitFor(() => h.idle(s2) >= 1)
+    expect(seen[1]).toEqual({ model: "mid", effort: "high" })
+    expect(h.store.getSession(s2)).toMatchObject({ model: "base", effort: "low" })
+
+    // Once live catalog is in memory, unsupported cross-model effort IS stripped pre-launch.
+    await h.service.invoke("models.list", { agent: "agy" }, "ml1")
+    const s3 = h.store.createSession({ agent: "agy", model: "mid", effort: "high" }).id
+    await h.service.invoke("message.send", { sessionId: s3, text: "go3" }, "m3")
+    await waitFor(() => h.idle(s3) >= 1)
+    expect(seen[2]).toEqual({ model: "mid", effort: undefined })
+    expect(h.store.getSession(s3)).toMatchObject({ model: "base", effort: "low" })
+  })
+})

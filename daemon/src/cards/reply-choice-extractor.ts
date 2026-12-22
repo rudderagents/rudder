@@ -1134,9 +1134,44 @@ export function parseReplyChoices(text: string): ParsedReplyChoicesResult | unde
   }
 }
 
+const REPLY_TAIL_WINDOW_CHARS = 32 * 1024
+
+function tailWindowForReplyParsing(text: string): string {
+  if (text.length <= REPLY_TAIL_WINDOW_CHARS) return text
+  const startMin = text.length - REPLY_TAIL_WINDOW_CHARS
+  let cut = text.indexOf("\n\n", startMin)
+  if (cut === -1) cut = text.indexOf("\n", startMin)
+  if (cut === -1) return text.slice(startMin)
+  // Check fence parity before `cut` so slicing never turns an open fenced code block into prose.
+  let openFence: { ch: string; len: number } | null = null
+  let pos = 0
+  while (pos < cut) {
+    const nl = text.indexOf("\n", pos)
+    const end = nl === -1 || nl > cut ? cut : nl
+    const line = text.slice(pos, end)
+    pos = end + 1
+    if (!openFence) {
+      const m = line.match(FENCE_OPEN_RE)
+      if (m) {
+        const marker = m[1]!
+        const ch = marker[0]!
+        const info = m[2] ?? ""
+        if (ch !== "`" || !info.includes("`")) openFence = { ch, len: marker.length }
+      }
+    } else {
+      const trimmed = line.trimStart()
+      let count = 0
+      while (trimmed[count] === openFence.ch) count += 1
+      if (count >= openFence.len && !trimmed.slice(count).trim()) openFence = null
+    }
+  }
+  const slice = text.slice(cut + (text[cut] === "\n" && text[cut + 1] === "\n" ? 2 : 1))
+  return openFence ? `${openFence.ch.repeat(openFence.len)}\n${slice}` : slice
+}
+
 export function extractReplyCard(text: string, options: { messageId: string; locale?: string }): ReplyCard | undefined {
   if (!options.messageId || !mightMatchReplyTail(text, true)) return undefined
-  const blocks = parseBlocks(text)
+  const blocks = parseBlocks(tailWindowForReplyParsing(text))
   if (blocks.length === 0) return undefined
   const last = blocks[blocks.length - 1]!
   if (last.kind !== "list" && last.kind !== "paragraph") return undefined

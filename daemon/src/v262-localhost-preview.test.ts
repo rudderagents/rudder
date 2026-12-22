@@ -3,9 +3,12 @@ import { createAdapterRegistry } from "./adapter"
 import { takeBinaryPayload } from "./binary-frame"
 import { pairDevice, selfPair } from "./pair"
 import {
+  PREVIEW_CHUNK_BYTES,
   PREVIEW_MAX_BYTES,
+  PREVIEW_MAX_TOTAL_BYTES,
   PreviewService,
   detectLocalhostUrls,
+  isSensitiveLoopbackPort,
   parseLsofListeningPorts,
   parseNetstatListeningPorts,
   validatePreviewTarget,
@@ -40,6 +43,7 @@ describe("v262 localhost preview detection & validation", () => {
     expect(() => validatePreviewTarget({ host: "127.0.0.1", port: 7749 }, selfPorts)).toThrow(/rudderd port/)
     expect(() => validatePreviewTarget({ host: "localhost", port: 0 }, selfPorts)).toThrow(/out of range/)
     expect(() => validatePreviewTarget({ host: "localhost", port: 5173, path: "/bad\r\nheader" }, selfPorts)).toThrow(/invalid preview path/)
+    expect(() => validatePreviewTarget({ host: "localhost", port: 5173, path: "/\\evil.example" }, selfPorts)).toThrow(/invalid preview path/)
 
     const valid = validatePreviewTarget({ host: "localhost", port: 5173, path: "/login" }, selfPorts)
     expect(valid.upstreamURL).toBe("http://127.0.0.1:5173/login")
@@ -106,6 +110,18 @@ describe("v262 PreviewService loopback proxy & 1 MiB backpressure cap", () => {
           return new Response(null, {
             status: 302,
             headers: { location: "http://127.0.0.1:7749/health" },
+          })
+        }
+        if (url.pathname === "/redirect-unshared") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://127.0.0.1:19999/secret" },
+          })
+        }
+        if (url.pathname === "/redirect-sensitive") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://127.0.0.1:8787/api/config" },
           })
         }
         if (url.pathname === "/redirect-rel") {
@@ -184,6 +200,10 @@ describe("v262 PreviewService loopback proxy & 1 MiB backpressure cap", () => {
     expect(protoRelRedir.headers.location).toBeUndefined()
     const selfRedir = await service.fetch({ port, path: "/redirect-self", preferBinary: false })
     expect(selfRedir.headers.location).toBeUndefined()
+    const unsharedRedir = await service.fetch({ port, path: "/redirect-unshared", preferBinary: false })
+    expect(unsharedRedir.headers.location).toBeUndefined()
+    const sensitiveRedir = await service.fetch({ port, path: "/redirect-sensitive", preferBinary: false })
+    expect(sensitiveRedir.headers.location).toBeUndefined()
     const relRedir = await service.fetch({ port, path: "/redirect-rel", preferBinary: false })
     expect(relRedir.headers.location).toBe("login")
     const backslashRedir = await service.fetch({ port, path: "/redirect-backslash", preferBinary: false })
@@ -228,6 +248,27 @@ describe("v262 PreviewService loopback proxy & 1 MiB backpressure cap", () => {
     await expect(service.fetch({ port, path: "/hello" })).rejects.toMatchObject({ code: "preview_port_disabled" })
   })
 
+  test("sensitive loopback ports are never auto-shared from chat output unless explicitly allowed", async () => {
+    const store = new Store(":memory:")
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([[8787, "python3"], [6379, "redis-server"], [80, "httpd"]]),
+    })
+    service.noteSessionOutput("s1", "http://127.0.0.1:8787/ http://127.0.0.1:6379/ http://localhost:80/")
+    const listed = await service.listPorts()
+    expect(listed.ports.find((p) => p.port === 8787)?.shared).toBe(false)
+    expect(listed.ports.find((p) => p.port === 6379)?.shared).toBe(false)
+    expect(listed.ports.find((p) => p.port === 80)?.shared).toBe(false)
+    await expect(service.fetch({ port: 8787, path: "/" })).rejects.toMatchObject({ code: "preview_port_disabled" })
+    await expect(service.fetch({ port: 6379, path: "/" })).rejects.toMatchObject({ code: "preview_port_disabled" })
+    await expect(service.fetch({ port: 80, path: "/" })).rejects.toMatchObject({ code: "preview_port_disabled" })
+
+    // Explicit manual allow from Mac settings still works
+    await service.setConfig({ port: 8787, shared: true })
+    const afterAllow = await service.listPorts()
+    expect(afterAllow.ports.find((p) => p.port === 8787)?.shared).toBe(true)
+  })
+
   test("falls back from 127.0.0.1 to [::1] for localhost on ECONNREFUSED", async () => {
     const store = new Store(":memory:")
     const urls: string[] = []
@@ -266,5 +307,231 @@ describe("v262 PreviewService loopback proxy & 1 MiB backpressure cap", () => {
 
     const macPush = await sessions.invoke("preview.push", { port: 5173, path: "/" }, "r4", { deviceKey: mac.sessionKey })
     expect(macPush.type).toBe("result")
+  })
+})
+
+describe("v262 rework: live HTML probe, restart recovery, chunking, Origin/Referer & multi Set-Cookie", () => {
+  let htmlServer: ReturnType<typeof Bun.serve>
+  let jsonServer: ReturnType<typeof Bun.serve>
+  let authServer: ReturnType<typeof Bun.serve>
+  let htmlPort = 0
+  let jsonPort = 0
+  let authPort = 0
+  let lastEchoHeaders: Record<string, string> = {}
+
+  beforeAll(() => {
+    htmlServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/app") {
+          return new Response("<!doctype html><html><head><title>Vite Demo App</title></head><body>ok</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          })
+        }
+        if (url.pathname === "/echo") {
+          lastEchoHeaders = {
+            origin: req.headers.get("origin") ?? "",
+            referer: req.headers.get("referer") ?? "",
+            host: req.headers.get("host") ?? "",
+          }
+          const headers = new Headers({ "content-type": "application/json" })
+          headers.append("set-cookie", "a=1; Path=/; HttpOnly")
+          headers.append("set-cookie", "b=2; Path=/; SameSite=Lax")
+          return new Response(JSON.stringify(lastEchoHeaders), { status: 200, headers })
+        }
+        if (url.pathname === "/bundle.js") {
+          const size = 2 * PREVIEW_CHUNK_BYTES + 512 * 1024
+          const buf = new Uint8Array(size)
+          for (let i = 0; i < size; i += 1) buf[i] = i % 251
+          return new Response(buf, {
+            status: 200,
+            headers: { "content-type": "application/javascript; charset=utf-8" },
+          })
+        }
+        if (url.pathname === "/too-big") {
+          return new Response(new Uint8Array(PREVIEW_MAX_TOTAL_BYTES + 1024).fill(0x5a), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          })
+        }
+        return new Response("<!doctype html><html><title>Home</title><body>hi</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        })
+      },
+    })
+    jsonServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return Response.json({ proxies: {} }, { status: 200 })
+      },
+    })
+    authServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("unauthorized", { status: 401 })
+      },
+    })
+    htmlPort = htmlServer.port!
+    jsonPort = jsonServer.port!
+    authPort = authServer.port!
+  })
+
+  afterAll(() => {
+    htmlServer.stop(true)
+    jsonServer.stop(true)
+    authServer.stop(true)
+  })
+
+  test("preserves https scheme and flags Clash/proxy ports as sensitive", () => {
+    expect(isSensitiveLoopbackPort(9090)).toBe(true)
+    expect(isSensitiveLoopbackPort(7890)).toBe(true)
+    expect(isSensitiveLoopbackPort(7897)).toBe(true)
+    expect(isSensitiveLoopbackPort(10808)).toBe(true)
+    const found = detectLocalhostUrls("https://localhost:5174/dashboard", new Set([7749]))
+    expect(found[0]?.scheme).toBe("https")
+    expect(found[0]?.port).toBe(5174)
+    expect(validatePreviewTarget({ scheme: "https", port: 5174, path: "/dashboard" }, new Set([7749])).upstreamURL)
+      .toBe("https://127.0.0.1:5174/dashboard")
+  })
+
+  test("verifies live HTML only, rejects JSON/401/unlisted ports, recovers after restart, and respects dismiss", async () => {
+    const store = new Store(":memory:")
+    const session = store.createSession({ title: "preview test", agent: "claude", cwd: "/tmp" })
+    const deadPort = 59987
+    store.insertMessage({
+      id: "m1",
+      session_id: session.id,
+      kind: "text",
+      role: "assistant",
+      text: `http://localhost:${htmlPort}/app http://localhost:${jsonPort}/api http://localhost:${authPort}/providers/proxies http://localhost:${deadPort}/`,
+      payload: null,
+      created_at: Date.now(),
+    })
+
+    // Fresh PreviewService simulates rudderd restart (empty detectedByPort map).
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([
+        [htmlPort, "vite"],
+        [jsonPort, "mihomo"],
+        [authPort, "clash"],
+      ]),
+    })
+    const result = await service.listSessionTargets(session.id)
+    expect(result.enabled).toBe(true)
+    expect(result.targets.length).toBe(1)
+    expect(result.targets[0]?.port).toBe(htmlPort)
+    expect(result.targets[0]?.title).toBe("Vite Demo App")
+    expect(result.targets[0]?.verified).toBe(true)
+
+    // After restart recovery, preview.fetch succeeds without manual re-detection.
+    const fetched = await service.fetch({ port: htmlPort, path: "/app", preferBinary: true })
+    expect(fetched.status).toBe(200)
+    expect(Buffer.from(takeBinaryPayload(fetched) ?? new Uint8Array()).toString("utf8")).toContain("Vite Demo App")
+
+    // Dismiss hides target for that session until re-shared.
+    service.dismissSessionTarget(session.id, htmlPort)
+    const afterDismiss = await service.listSessionTargets(session.id)
+    expect(afterDismiss.targets).toEqual([])
+
+    await service.pushToPhones({ sessionId: session.id, port: htmlPort, path: "/app", label: "Vite" })
+    const afterPush = await service.listSessionTargets(session.id)
+    expect(afterPush.targets.length).toBe(1)
+    service.dispose()
+  })
+
+  test("rewrites Origin/Referer, preserves multiple Set-Cookie headers, chunks >1 MiB, and enforces ownerKey", async () => {
+    const store = new Store(":memory:")
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([[htmlPort, "vite"]]),
+    })
+    await service.setConfig({ port: htmlPort, shared: true })
+
+    // Origin/Referer rewriting & multi Set-Cookie
+    const echo = await service.fetch({
+      port: htmlPort,
+      path: "/echo",
+      headers: {
+        origin: `http://p${htmlPort}.preview.rudder.local`,
+        referer: `http://p${htmlPort}.preview.rudder.local/app?tab=1`,
+      },
+      allowChunked: true,
+      ownerKey: "dev-a",
+      preferBinary: true,
+    })
+    expect(echo.status).toBe(200)
+    expect(echo.hasMore).toBe(false)
+    expect(echo.setCookies).toEqual(["a=1; Path=/; HttpOnly", "b=2; Path=/; SameSite=Lax"])
+    expect(echo.headers["set-cookie"]).toBeUndefined()
+    expect(lastEchoHeaders.origin).toBe(`http://localhost:${htmlPort}`)
+    expect(lastEchoHeaders.referer).toBe(`http://localhost:${htmlPort}/app?tab=1`)
+    expect(lastEchoHeaders.host).toBe(`localhost:${htmlPort}`)
+
+    // Chunked transfer of 2.5 MiB JS bundle
+    const first = await service.fetch({
+      port: htmlPort,
+      path: "/bundle.js",
+      allowChunked: true,
+      ownerKey: "dev-a",
+      preferBinary: true,
+    })
+    expect(first.status).toBe(200)
+    expect(first.truncated).toBe(false)
+    expect(first.hasMore).toBe(true)
+    expect(first.streamId).toBeTruthy()
+    const total = first.totalBytes!
+    expect(total).toBe(2 * PREVIEW_CHUNK_BYTES + 512 * 1024)
+
+    // Cross-device ownerKey hijack is blocked.
+    expect(() => service.fetchChunk({
+      streamId: first.streamId!,
+      offset: PREVIEW_CHUNK_BYTES,
+      ownerKey: "dev-b",
+    })).toThrow(/another device/)
+
+    const assembled = new Uint8Array(total)
+    const firstBytes = takeBinaryPayload(first)!
+    assembled.set(firstBytes, 0)
+    let offset = firstBytes.byteLength
+    let hasMore = first.hasMore!
+    while (hasMore) {
+      const next = service.fetchChunk({
+        streamId: first.streamId!,
+        offset,
+        ownerKey: "dev-a",
+        preferBinary: true,
+      })
+      const chunkBytes = takeBinaryPayload(next)!
+      assembled.set(chunkBytes, offset)
+      offset += chunkBytes.byteLength
+      hasMore = next.hasMore
+    }
+    expect(offset).toBe(total)
+    expect(assembled[0]).toBe(0)
+    expect(assembled[PREVIEW_CHUNK_BYTES]).toBe(PREVIEW_CHUNK_BYTES % 251)
+    expect(assembled[total - 1]).toBe((total - 1) % 251)
+
+    // Spool cleaned immediately upon completion.
+    expect(() => service.fetchChunk({
+      streamId: first.streamId!,
+      offset: 0,
+      ownerKey: "dev-a",
+    })).toThrow(/expired or not found/)
+
+    // >16 MiB rejects cleanly with preview_too_large instead of truncating 200 OK.
+    await expect(service.fetch({
+      port: htmlPort,
+      path: "/too-big",
+      allowChunked: true,
+      ownerKey: "dev-a",
+    })).rejects.toMatchObject({ code: "preview_too_large" })
+    service.dispose()
   })
 })

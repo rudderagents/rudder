@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, jest, test } from "bun:test"
-import { interfaceSnapshot, startNetWatch } from "./net-watch"
+import { hasNonTailscaleTunnel, interfaceSnapshot, startNetWatch } from "./net-watch"
 
 afterEach(() => jest.useRealTimers())
 
@@ -85,5 +85,13 @@ describe("interface snapshot", () => {
       utun9: [v6("fe80::1234:5678")],
     }
     expect(interfaceSnapshot(withVirtualAndLinkLocal)).toBe(before)
+  })
+
+  test("hasNonTailscaleTunnel ignores pure Tailscale and link-local tunnels, flags VPN/Fake-IP", () => {
+    expect(hasNonTailscaleTunnel({ en0: [v4("192.168.1.5")] })).toBe(false)
+    expect(hasNonTailscaleTunnel({ utun7: [v4("100.111.123.125"), v6("fe80::1"), v6("fd7a:115c:a1e0::1234")] })).toBe(false)
+    expect(hasNonTailscaleTunnel({ utun4: [v4("198.18.0.1")] })).toBe(true)
+    expect(hasNonTailscaleTunnel({ tun0: [v4("10.8.0.2")] })).toBe(true)
+    expect(hasNonTailscaleTunnel({ utun9: [v6("fd00::1")] })).toBe(true)
   })
 })

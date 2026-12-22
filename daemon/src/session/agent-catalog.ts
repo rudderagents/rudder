@@ -10,7 +10,7 @@ import {
   type SessionServiceHost,
   isDirectory,
 } from "./service-types"
-import { effectiveDefault } from "./effective-settings"
+import { effectiveDefault, invalidateEffectiveCache } from "./effective-settings"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { AgentError, unavailableCode } from "../adapter/agent-error"
@@ -97,6 +97,23 @@ export async function agentList(this: SessionServiceHost, cache?: "prefer-cache"
   return rows.every((row) => row !== undefined) ? rows : []
 }
 
+const catalogEpochs = new WeakMap<SessionServiceHost, Map<string, number>>()
+
+function currentCatalogEpoch(host: SessionServiceHost, agent: string): number {
+  return catalogEpochs.get(host)?.get(agent) ?? 0
+}
+
+function bumpCatalogEpoch(host: SessionServiceHost, agent: string): number {
+  let byAgent = catalogEpochs.get(host)
+  if (!byAgent) {
+    byAgent = new Map()
+    catalogEpochs.set(host, byAgent)
+  }
+  const next = (byAgent.get(agent) ?? 0) + 1
+  byAgent.set(agent, next)
+  return next
+}
+
 // Starts adapter.version() and returns only a value that has already settled: the first hello does not wait for
 // the probe. The registry probes again after an upgrade replaced the binary; a changed answer is published.
 export function noteAgentVersion(this: SessionServiceHost, adapter: AgentAdapter): string | undefined {
@@ -110,6 +127,15 @@ export function noteAgentVersion(this: SessionServiceHost, adapter: AgentAdapter
         const before = this.agentVersions.get(id)
         if (value) this.agentVersions.set(id, value)
         else this.agentVersions.delete(id)
+        if (before !== undefined && value && before !== value) {
+          // Keep persisted `model_catalog:<id>` as offline/empty fallback; drop live caches and adapter state so the upgraded CLI is re-read.
+          bumpCatalogEpoch(this, id)
+          this.modelCatalogs.delete(id)
+          this.modelCatalogFlights.delete(id)
+          invalidateEffectiveCache(adapter)
+          clearEffortRefused(this, id)
+          adapter.forgetDetect?.()
+        }
         if (before !== value) void this.refreshAgents()
       },
       () => {},
@@ -192,21 +218,46 @@ export async function listCommands(this: SessionServiceHost, sessionId: string, 
 
 // One listing per agent at a time. A non-empty answer is reused for a minute, so session.create's window check
 // joins the sheet's models.list instead of starting another.
-export function agentModels(this: SessionServiceHost, agent: string): Promise<AgentModel[] | undefined> {
+export function agentModels(this: SessionServiceHost, agent: string, force = false): Promise<AgentModel[] | undefined> {
   const adapter = this.adapters.get(agent)
   if (!adapter?.listModels) return Promise.resolve(undefined)
-  const cached = this.modelCatalogs.get(agent)
-  if (cached && Date.now() - cached.at < MODEL_LIST_TTL_MS) return Promise.resolve(cached.models)
-  const flight = this.modelCatalogFlights.get(agent)
-  if (flight) return flight
-  const pending = adapter.listModels().then((models) => {
-    if (models.length > 0) {
-      this.modelCatalogs.set(agent, { at: Date.now(), models })
-      if (adapter.prepareModels) this.saveModelCatalog(agent, models)
-      return models
-    }
-    return adapter.prepareModels ? this.savedModelCatalog(agent) : models
-  })
+  if (!force) {
+    const cached = this.modelCatalogs.get(agent)
+    if (cached && Date.now() - cached.at < MODEL_LIST_TTL_MS) return Promise.resolve(cached.models)
+    const flight = this.modelCatalogFlights.get(agent)
+    if (flight) return flight
+  }
+  const epoch = force ? bumpCatalogEpoch(this, agent) : currentCatalogEpoch(this, agent)
+  const fallback = (): AgentModel[] | undefined => {
+    const stale = this.modelCatalogs.get(agent)?.models
+    if (stale?.length) return stale
+    const saved = this.savedModelCatalog(agent)
+    return saved.length ? saved : undefined
+  }
+  const pending = adapter.listModels().then(
+    (models) => {
+      const clean = adapter.sanitizeSavedCatalog ? adapter.sanitizeSavedCatalog(models) : models
+      if (clean.length > 0) {
+        if (currentCatalogEpoch(this, agent) === epoch) {
+          this.modelCatalogs.set(agent, { at: Date.now(), models: clean })
+          this.saveModelCatalog(agent, clean)
+        }
+        return clean
+      }
+      // Keep authoritative empty results (e.g. zero connected providers) instead of serving stale SQLite snapshots.
+      if (adapter.emptyCatalogIsAuthoritative && models.length === 0) return []
+      return fallback() ?? []
+    },
+    (error: unknown) => {
+      if (error instanceof AgentError && error.info.code === "auth_required") throw error
+      const recovered = fallback()
+      if (recovered) {
+        console.warn(`rudderd: ${agent} listModels failed; serving cached catalog: ${error instanceof Error ? error.message : String(error)}`)
+        return recovered
+      }
+      throw error
+    },
+  )
   this.modelCatalogFlights.set(agent, pending)
   // The caller awaits `pending`. This chain only drops the flight, and must not surface the same rejection again.
   void pending.finally(() => {
@@ -218,15 +269,21 @@ export function agentModels(this: SessionServiceHost, agent: string): Promise<Ag
 // These agents name their models only when a session opens. The list real sessions got is kept across restarts, so
 // showing it again needs no new session.
 export function saveModelCatalog(this: SessionServiceHost, agent: string, models: AgentModel[]) {
+  const adapter = this.adapters.get(agent)
+  const clean = adapter?.sanitizeSavedCatalog ? adapter.sanitizeSavedCatalog(models) : models
+  if (clean.length === 0) return
   const key = `model_catalog:${agent}`
-  const value = JSON.stringify(models)
+  const value = JSON.stringify(clean)
   if (this.store.getMeta(key) !== value) this.store.setMeta(key, value)
 }
 
 export function savedModelCatalog(this: SessionServiceHost, agent: string): AgentModel[] {
   try {
     const saved: unknown = JSON.parse(this.store.getMeta(`model_catalog:${agent}`) ?? "[]")
-    return Array.isArray(saved) ? (saved as AgentModel[]) : []
+    if (!Array.isArray(saved)) return []
+    const models = saved as AgentModel[]
+    const adapter = this.adapters.get(agent)
+    return adapter?.sanitizeSavedCatalog ? adapter.sanitizeSavedCatalog(models) : models
   } catch {
     return []
   }
@@ -265,6 +322,7 @@ export function prepareDraftModels(this: SessionServiceHost, key: string, idleKe
   let draft: { sessionId: string; nativeId?: string } = saved ? JSON.parse(saved) : { sessionId: crypto.randomUUID() }
   const prepare = adapter.prepareModels.bind(adapter)
   const result = (async () => {
+    const epoch = currentCatalogEpoch(this, adapter.spec.id)
     if (!saved) this.store.setMeta(key, "pending")
     try {
       const open = () => prepare({ ...draft, cwd, permissionMode, requireNativeSession: !!draft.nativeId })
@@ -276,8 +334,15 @@ export function prepareDraftModels(this: SessionServiceHost, key: string, idleKe
         return open()
       })
       this.store.setMeta(key, JSON.stringify({ sessionId: draft.sessionId, nativeId: prepared.nativeId }))
-      if (prepared.models.length > 0) this.saveModelCatalog(adapter.spec.id, prepared.models)
-      return prepared.models
+      const clean = adapter.sanitizeSavedCatalog ? adapter.sanitizeSavedCatalog(prepared.models) : prepared.models
+      if (clean.length > 0) {
+        if (currentCatalogEpoch(this, adapter.spec.id) === epoch) {
+          this.modelCatalogs.set(adapter.spec.id, { at: Date.now(), models: clean })
+          this.saveModelCatalog(adapter.spec.id, clean)
+        }
+        return clean
+      }
+      return this.savedModelCatalog(adapter.spec.id)
     } catch (error) {
       if (!saved && error instanceof AgentError && error.info.code === "auth_required") {
         this.store.deleteMeta(key)
@@ -340,6 +405,13 @@ export function effortRefusals(this: SessionServiceHost): Record<string, string[
 
 export function effortRefused(this: SessionServiceHost, agent: string): Set<string> {
   return new Set(this.effortRefusals()[agent] ?? [])
+}
+
+function clearEffortRefused(host: SessionServiceHost, agent: string) {
+  const all = host.effortRefusals()
+  if (!(agent in all)) return
+  delete all[agent]
+  host.store.setMeta("effort_refused", JSON.stringify(all))
 }
 
 export function rememberEffortRefused(this: SessionServiceHost, agent: string, model: string) {

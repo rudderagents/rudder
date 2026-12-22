@@ -23,6 +23,9 @@ import {
   saveAttachment,
 } from "../attachments"
 import { resolveSafeAsync, WORKSPACE_ROOT } from "../workspace"
+import { mapConcurrent } from "../worker-pool"
+import { forgetTurnPreviewCacheForSession } from "./history-rpc"
+import { clearActivityTimers } from "./activity"
 import { removeSnapshotArchives, restoreOwnedPaths, type TurnChanges } from "../turn-changes"
 
 export function settingOn(this: SessionServiceHost, key: "auto_resume_limits" | "continue_after_restart"): boolean {
@@ -246,7 +249,17 @@ export async function createSession(this: SessionServiceHost, params: Record<str
   if (draftKey) await this.modelDraftFlights.get(draftKey)
   const requested = params.permissionMode === undefined ? this.defaultPermissionMode() : params.permissionMode
   const permissionMode = this.choosePermissionMode(agent, requested)
-  const model = typeof params.model === "string" ? params.model : ""
+  let model = typeof params.model === "string" ? params.model : ""
+  let effort = typeof params.effort === "string" ? params.effort : ""
+  const adapter = this.adapters.get(agent)
+  if (model && adapter?.normalizeModelSelection) {
+    const catalog = (await this.agentModels(agent).catch(() => undefined)) ?? this.savedModelCatalog(agent)
+    const normalized = adapter.normalizeModelSelection(model, effort || undefined, catalog)
+    if (normalized?.changed) {
+      model = normalized.model
+      if (!effort && normalized.effort !== undefined) effort = normalized.effort
+    }
+  }
   const contextWindow = typeof params.contextWindow === "number" ? params.contextWindow : undefined
   if (contextWindow !== undefined) await this.requireContextWindow(agent, model, contextWindow)
   const speed = typeof params.speed === "string" ? params.speed : ""
@@ -272,7 +285,7 @@ export async function createSession(this: SessionServiceHost, params: Record<str
       // Empty leaves the agent on its own configured default model.
       model,
       contextWindow,
-      effort: typeof params.effort === "string" ? params.effort : "",
+      effort,
       speed,
       permissionMode,
     })
@@ -307,8 +320,10 @@ function evictSessionRuntimeState(host: SessionServiceHost, id: string): void {
   host.agentSpoke.delete(id)
   host.followUpDue.delete(id)
   host.stuckTurns.delete(id)
+  clearActivityTimers(host.health.get(id))
   host.health.delete(id)
   host.replyDeliveries.delete(id)
+  host.lastLiveTailAt.delete(id)
   for (const [toolId, entry] of host.reviewNotes) {
     if (entry.sessionId === id) host.reviewNotes.delete(toolId)
   }
@@ -337,6 +352,8 @@ export async function deleteSession(this: SessionServiceHost, id: string) {
   evictSessionRuntimeState(this, id)
   this.handoff?.forget(id)
   this.preview.forgetSession(id)
+  this.files.forgetSession(id)
+  forgetTurnPreviewCacheForSession(id)
   for (let index = this.rules.length - 1; index >= 0; index -= 1) {
     if (this.rules[index]!.sessionId === id) this.rules.splice(index, 1)
   }
@@ -496,15 +513,15 @@ export async function forkSession(
     lineage,
     prepareAttachments: async (destinationId, ids) => {
       stagedId = destinationId
-      for (const id of ids) {
+      await mapConcurrent([...ids], 8, async (id) => {
         const found = await this.savedAttachment(source, id, { withSize: false })
-        if (!found) continue // Historical images may already have expired from the source.
+        if (!found) return // Historical images may already have expired from the source.
         const { attachment, cwd } = found
         const data = await readPlainFile(attachment.path, ATTACHMENT_LIMIT_BYTES, undefined, true, attachment.access)
         this.store.stageAttachmentCleanup(destinationId, cwd)
         await saveAttachment(cwd, destinationId, attachment.name, data, undefined, undefined, id)
         this.store.rememberAttachmentRoot(destinationId, cwd)
-      }
+      })
     },
   }).catch(async (error: unknown) => {
     if (stagedId) await this.cleanupAttachmentJobs(stagedId)
@@ -791,7 +808,20 @@ export async function warm(this: SessionServiceHost, session: SessionRow) {
   } catch {
     return
   }
-  const model = session.model || fallbackModel || undefined
+  let model = session.model || fallbackModel || undefined
+  let effort = session.effort || undefined
+  const knownCatalog = this.modelCatalogs.get(session.agent)?.models ?? this.savedModelCatalog(session.agent)
+  if (session.model && adapter.normalizeModelSelection) {
+    const normalized = adapter.normalizeModelSelection(session.model, effort, knownCatalog)
+    if (normalized?.changed) {
+      model = normalized.model
+      effort = normalized.effort
+    }
+  }
+  if (model && effort) {
+    const entry = knownCatalog.find((item) => item.id === model)
+    if (entry && !entry.efforts.includes(effort)) effort = undefined
+  }
   try {
     adapter.warm({
       executionIdentity: { sessionId: session.id, turnId: "", generation: session.generation ?? 0, agentId: session.agent,
@@ -800,7 +830,7 @@ export async function warm(this: SessionServiceHost, session: SessionRow) {
       cwd,
       model,
       contextWindow: session.context_window ?? undefined,
-      effort: model && this.effortRefused(session.agent).has(model) ? undefined : session.effort || undefined,
+      effort: model && this.effortRefused(session.agent).has(model) ? undefined : effort,
       speed: session.speed || undefined,
       permissionMode: this.modeForLaunch(session.agent, session.permission_mode || "ask").mode,
       nativeId: session.native_id ?? undefined,

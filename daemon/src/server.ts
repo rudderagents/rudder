@@ -1,7 +1,7 @@
 import { isObject } from "./adapter/json"
 import { encodeRawResultFrame, encodeRpcResponse, LEGACY_RESULT_BYTES } from "./rpc-response"
 import { MAX_FRAME_BYTES } from "./relay/frame"
-import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, loadComputerKey, writeAccountFile } from "./account/claim"
+import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, loadComputerKey, writeAccountFileAsync } from "./account/claim"
 import { AccountClaimError, accountMemberId, cleanComputerName, currentMembership, joinUrl, leaveAccount, requestClaim, watchClaim } from "./account/computer-claim"
 import { ACCOUNT_DEVICES_POLL_MS, AccountDevices, CACHE_KEY } from "./account/device-list"
 import { deviceAddedPayload, deviceAppLocale, recoveryAlertPayload } from "./account/device-notice"
@@ -14,7 +14,7 @@ import { CodePairing, type CodeFailure, isCodeFailure } from "./pair-code"
 import type { Server } from "bun"
 import { existsSync, watch, type FSWatcher } from "node:fs"
 import { access } from "node:fs/promises"
-import { hostname } from "node:os"
+import { hostname, networkInterfaces } from "node:os"
 import { join } from "node:path"
 import { ATTACHMENT_LIMIT_BYTES, tooLarge } from "./attachments"
 import { readBodyCapped } from "./body"
@@ -30,12 +30,14 @@ import { copyOf, type PhoneCopy } from "./phone-copy"
 import { PROTOCOL_MIN, PROTOCOL_VERSION, errorFrame, eventFrame, parseControlFrame, parseFrame, resultFrame, type Frame } from "./protocol"
 import type { UpdateControl } from "./update/control"
 import { cleanDeviceIdentity, cleanDeviceName, currentPairingToken, introductionTokens, mintIntroductionToken, mintPairingToken, pairingTokenIsCurrent, pairUrl, pruneIntroductionTokens, pairDevice, inviteWatch, redeemPairing, selfPair, watchIntroductionTokens, type PairingToken } from "./pair"
-import type { ClientData, RelayConn } from "./relay/conn"
+import { type ClientData, RelayConn } from "./relay/conn"
 import { DEVICE_PASS_TTL_SECONDS, type RelayIdentity } from "./relay/identity"
 import { RelayLink, type RelayLinkState } from "./relay/link"
-import { startNetWatch, type NetWatchHandle } from "./relay/net-watch"
+import { hasNonTailscaleTunnel, startNetWatch, type NetWatchHandle } from "./relay/net-watch"
 import type { RelayStatus } from "./local"
-import { EventHub, type HubOptions, RELAY_REPLAY_CAP } from "./event-hub"
+import { EventHub, type HubOptions, RELAY_REPLAY_CAP, RELAY_SYNC_REPLAY_BURST_BYTES, WANT_TAIL_CAP, type HubSocket } from "./event-hub"
+import { DEFLATE } from "./relay/frame"
+import { LANE_P0, LANE_P1, SocketPriorityQueue, rpcPriority, type Lane } from "./relay/priority-queue"
 import { createPerfSampler, type MachineIdentity } from "./perf"
 import { PerfHub, type PerfSource } from "./perf-hub"
 import { LiveActivityNotifier } from "./live-activity"
@@ -53,7 +55,7 @@ import { attachProjections } from "./projections"
 import { SessionService, type FileAccess } from "./session-service"
 import type { HandoffOptions } from "./handoff"
 import type { DeviceRow, LiveCardRow, Store } from "./store"
-import { BACKPRESSURE_CLOSE, MAX_BUFFERED_BYTES, compressibleResult, deflateFrameAsync, markClosed, replayHighWater, replayNeedsDrain, sendBinaryGuarded, sendGuarded, sendPreparedGuarded, sendReplaying, sendReplayingBinary, shouldDeflateAsync } from "./ws-send"
+import { BACKPRESSURE_CLOSE, MAX_BUFFERED_BYTES, SYNC_COMPRESS_MAX_BYTES, compressibleResult, deflateFrame, deflateFrameAsync, markClosed, replayHighWater, replayNeedsDrain, sendBinaryGuarded, sendGuarded, sendPreparedGuarded, sendReplaying, sendReplayingBinary, shouldDeflateAsync } from "./ws-send"
 import { warmProtectedRoots } from "./workspace"
 import { decodeBinaryFrame, encodeBinaryFrame, isBinaryFrame, takeBinaryPayload } from "./binary-frame"
 import { type HostCandidate, advertisedHost, helloHosts, hostCandidates, linkHosts, type TlsMaterial } from "./tls"
@@ -178,6 +180,59 @@ export function startServer(options: ServerOptions) {
   const socketsByKey = new Map<string, Set<Client>>()
   // Keyed by base; reconciled in place by setRelayBases, so an unchanged base keeps its link and its phones.
   const relayLinks = new Map<string, RelayLink>()
+  let cachedTunnelActive = false
+  try {
+    cachedTunnelActive = hasNonTailscaleTunnel(networkInterfaces())
+  } catch {
+    cachedTunnelActive = false
+  }
+  const lastRelayHealthEmit = new Map<string, { at: number; country: string | null; rttMs: number | null; tunnel: boolean }>()
+  const RELAY_HEALTH_MIN_INTERVAL_MS = 30_000
+  const RELAY_HEALTH_URGENT_DEBOUNCE_MS = 2_000
+  const relayLinkHealthFor = (base: string) => {
+    const link = relayLinks.get(base)
+    if (!link) return null
+    const report = link.report()
+    return {
+      base,
+      node: report.node ?? null,
+      nodeRegion: report.nodeRegion ?? null,
+      daemonRttMs: typeof report.rttMs === "number" ? Math.round(report.rttMs) : null,
+      daemonCountry: report.peerCountry ?? null,
+      tunnelActive: cachedTunnelActive,
+    }
+  }
+  const crossesHealthThreshold = (prev: number | null, next: number | null): boolean => {
+    if (prev === next) return false
+    if (prev === null || next === null) return true
+    if ((prev >= 180) !== (next >= 180)) return true
+    if ((prev < 120) !== (next < 120)) return true
+    const delta = Math.abs(next - prev)
+    return delta >= 60 && delta / Math.max(1, prev) >= 0.35
+  }
+  const maybeEmitRelayHealth = (base: string, force = false) => {
+    const health = relayLinkHealthFor(base)
+    if (!health) return
+    const at = now()
+    const prev = lastRelayHealthEmit.get(base)
+    const countryChanged = prev !== undefined && prev.country !== health.daemonCountry
+    const tunnelChanged = prev !== undefined && prev.tunnel !== health.tunnelActive
+    const rttJump = prev === undefined || crossesHealthThreshold(prev.rttMs, health.daemonRttMs)
+    const elapsed = prev ? at - prev.at : Number.POSITIVE_INFINITY
+    const urgent = countryChanged || tunnelChanged || rttJump
+    if (!force) {
+      if (!prev) {
+        if (health.daemonRttMs === null && health.daemonCountry === null) return
+      } else if (urgent) {
+        if (elapsed < RELAY_HEALTH_URGENT_DEBOUNCE_MS) return
+      } else if (elapsed < RELAY_HEALTH_MIN_INTERVAL_MS) {
+        return
+      }
+    }
+    lastRelayHealthEmit.set(base, { at, country: health.daemonCountry, rttMs: health.daemonRttMs, tunnel: health.tunnelActive })
+    // Live-only event: never enters EventHub replay ring or SQLite.
+    sendLive(eventFrame("relay.health", health), (conn) => conn.data.via === "relay" && conn.data.relayBase === base)
+  }
 
   const hub = new EventHub<Client>(store, options.events)
   const feed = new ChangeFeed(() => store.sessionVersion())
@@ -379,6 +434,9 @@ export function startServer(options: ServerOptions) {
       if (device) broadcast(eventFrame("liveActivity.rotate", { scope: "computer", deviceId: device.id }))
     },
     onTicketDropped: ticketDropped,
+    onLiveStartDropped: (device, reason) =>
+      // Omit `registered: false` so older clients keep their valid push ticket.
+      broadcast(eventFrame("device.push", { deviceId: device.id, liveStartRegistered: false, reason })),
     onEndpointResolved: options.push
       ? (deviceId, ticket, endpoint) => {
           options.push?.applyEndpoint?.(deviceId, ticket, endpoint, "backfill")
@@ -421,9 +479,10 @@ export function startServer(options: ServerOptions) {
     handoff: options.handoff ?? undefined,
     introductions: options.account ? { pending: () => introductions?.pending() ?? [], answer: (id, approve) => introductions!.answer(id, approve) } : undefined,
     // Built only when some socket watches the session.
-    tail: (sessionId) => {
+    isWatched: (sessionId) => hub.watched(sessionId),
+    tail: (sessionId, options) => {
       if (!hub.watched(sessionId)) return
-      const frame = service.tailFrame(sessionId)
+      const frame = service.tailFrame(sessionId, options)
       if (frame) hub.sendTail(sessionId, frame)
     },
     diagnostics: {
@@ -605,6 +664,7 @@ export function startServer(options: ServerOptions) {
   let introductionTimerMs = 0
   let accountDevicesTimer: ReturnType<typeof setTimeout> | null = null
   let accountDevicesTimerMs = 0
+  let idleAccountTimer: ReturnType<typeof setTimeout> | null = null
   const pollIntroductions = () => {
     if (!introductions || accountStopped) return
     pruneIntroductionTokens(store, now())
@@ -641,24 +701,47 @@ export function startServer(options: ServerOptions) {
     }, delayMs)
     accountDevicesTimer.unref?.()
   }
+  const clearActiveAccountTimers = () => {
+    if (introductionTimer) clearTimeout(introductionTimer)
+    introductionTimer = null
+    introductionTimerMs = 0
+    if (accountDevicesTimer) clearTimeout(accountDevicesTimer)
+    accountDevicesTimer = null
+    accountDevicesTimerMs = 0
+  }
+  const clearIdleAccountTimer = () => {
+    if (idleAccountTimer) clearTimeout(idleAccountTimer)
+    idleAccountTimer = null
+  }
+  const scheduleIdleAccountTimer = () => {
+    if (idleAccountTimer) return
+    idleAccountTimer = setTimeout(() => {
+      idleAccountTimer = null
+      if (!accountTimersEnabled()) return
+      pollIntroductions()
+      void accountDevices?.sync()
+      syncAccountTimers()
+    }, ACCOUNT_IDLE_POLL_MS)
+    idleAccountTimer.unref?.()
+  }
   const syncAccountTimers = () => {
     if (!accountTimersEnabled()) {
-      if (introductionTimer) clearTimeout(introductionTimer)
-      introductionTimer = null
-      introductionTimerMs = 0
-      if (accountDevicesTimer) clearTimeout(accountDevicesTimer)
-      accountDevicesTimer = null
-      accountDevicesTimerMs = 0
+      clearActiveAccountTimers()
+      clearIdleAccountTimer()
       return
     }
     const busy = accountTimersBusy()
-    const wantIntroMs = busy ? INTRODUCTION_ACTIVE_POLL_MS : ACCOUNT_IDLE_POLL_MS
-    if (introductions && (!introductionTimer || introductionTimerMs !== wantIntroMs)) {
-      scheduleIntroductionTimer(wantIntroMs)
+    if (!busy) {
+      clearActiveAccountTimers()
+      if (introductions || accountDevices) scheduleIdleAccountTimer()
+      return
     }
-    const wantDevicesMs = busy ? ACCOUNT_DEVICES_POLL_MS : ACCOUNT_IDLE_POLL_MS
-    if (accountDevices && (!accountDevicesTimer || accountDevicesTimerMs !== wantDevicesMs)) {
-      scheduleAccountDevicesTimer(wantDevicesMs)
+    clearIdleAccountTimer()
+    if (introductions && (!introductionTimer || introductionTimerMs !== INTRODUCTION_ACTIVE_POLL_MS)) {
+      scheduleIntroductionTimer(INTRODUCTION_ACTIVE_POLL_MS)
+    }
+    if (accountDevices && (!accountDevicesTimer || accountDevicesTimerMs !== ACCOUNT_DEVICES_POLL_MS)) {
+      scheduleAccountDevicesTimer(ACCOUNT_DEVICES_POLL_MS)
     }
   }
   const syncAccount = () => {
@@ -698,6 +781,11 @@ export function startServer(options: ServerOptions) {
     ...(options.processWatchdog?.intervalMs !== undefined ? { intervalMs: options.processWatchdog.intervalMs } : {}),
   })
   if (options.processWatchdog?.enabled !== false) processWatchdog.start()
+  const unsubWatchdogWake = domainBus.subscribe("process-watchdog-wake", (event) => {
+    if (event.type === "turn.status" && event.status === "running") {
+      processWatchdog.wake()
+    }
+  })
   service.startScheduler()
 
   const deviceLabel = (data: ClientData | undefined) => {
@@ -1031,6 +1119,7 @@ export function startServer(options: ServerOptions) {
       hub.close()
       feed.close()
       perf.close()
+      unsubWatchdogWake()
       processWatchdog.stop()
       unlistenLifecycle?.()
       unsubLoopMonitor()
@@ -1055,8 +1144,11 @@ export function startServer(options: ServerOptions) {
   const openedAt = new WeakMap<Client, number>()
   type SocketSendQueue = { tail: Promise<void>; queuedBytes: number; depth: number; dropped: boolean }
   const socketSendQueues = new WeakMap<Client, SocketSendQueue>()
+  const muxQueues = new WeakMap<Client, SocketPriorityQueue>()
   const inFlightRpcs = new WeakMap<Client, number>()
   const MAX_SOCKET_SEND_QUEUE_DEPTH = 128
+  // Replay bursts can hold up to RELAY_REPLAY_CAP.events (2000) frames; bound memory via maxBytes.
+  const MAX_MUX_QUEUE_DEPTH = 4096
   const MAX_IN_FLIGHT_RPCS_PER_SOCKET = 32
   const RELAY_PACED_RPC_BYTES = 32 * 1024
   // Relay connections keyed with the pairing token. They may only call pair.redeem, so they never join the event hub
@@ -1130,7 +1222,22 @@ export function startServer(options: ServerOptions) {
     }
     const relayed = conn.data.via === "relay"
     // Relay connections are Pro only (link.ts turns free ones away), so every socket may take tails.
-    hub.attach(conn, { directorySync: !!service.directorySync, tails: true, ...(relayed ? { replayCap: RELAY_REPLAY_CAP } : {}) })
+    hub.attach(conn, {
+      directorySync: !!service.directorySync,
+      tails: true,
+      ...(relayed ? { replayCap: RELAY_REPLAY_CAP } : {}),
+      onLive: (pendingIds) => {
+        if (!sockets.has(conn) || pendingIds.length === 0) return
+        let pushed = 0
+        for (const id of pendingIds) {
+          const tail = service.tailFrame(id)
+          if (tail && hub.sendTailTo(conn, id, tail)) {
+            pushed += 1
+            if (pushed >= WANT_TAIL_CAP) break
+          }
+        }
+      },
+    })
     let own = socketsByKey.get(conn.data.key)
     if (!own) {
       own = new Set()
@@ -1151,6 +1258,12 @@ export function startServer(options: ServerOptions) {
       queue.dropped = true
       socketSendQueues.delete(conn)
     }
+    const mux = muxQueues.get(conn)
+    if (mux) {
+      mux.drop()
+      muxQueues.delete(conn)
+    }
+    if (conn instanceof RelayConn) conn.attachMuxQueue(null)
     hub.detach(conn)
     perf.detach(conn)
     syncDirectSweeper()
@@ -1160,7 +1273,10 @@ export function startServer(options: ServerOptions) {
     syncEventLoopMonitor()
     const own = socketsByKey.get(conn.data.key)
     own?.delete(conn)
-    if (own?.size === 0) socketsByKey.delete(conn.data.key)
+    if (own?.size === 0) {
+      socketsByKey.delete(conn.data.key)
+      service.revokePreviewOwner(conn.data.key)
+    }
     store.touchDevice(conn.data.key)
     // Time, close code and socket age, so drops can be told apart (background, network switch, timeout).
     const age = Math.round((Date.now() - (openedAt.get(conn) ?? Date.now())) / 1000)
@@ -1182,6 +1298,12 @@ export function startServer(options: ServerOptions) {
       queue.depth = 0
       socketSendQueues.delete(conn)
     }
+    const mux = muxQueues.get(conn)
+    if (mux) {
+      mux.drop()
+      muxQueues.delete(conn)
+    }
+    if (conn instanceof RelayConn) conn.attachMuxQueue(null)
     markClosed(conn)
     console.warn(`rudderd: closing a phone socket for backpressure (${why})`)
     conn.close(BACKPRESSURE_CLOSE, "backpressure")
@@ -1231,38 +1353,62 @@ export function startServer(options: ServerOptions) {
     return next.then(() => ok)
   }
 
-  function sendQueuedText(conn: Client, raw: string, compress = false): boolean | Promise<boolean> {
-    if (!socketSendQueues.has(conn)) return sendGuarded(conn, raw, { compress })
-    return enqueueSocketSend(conn, Buffer.byteLength(raw, "utf8"), async () => sendGuarded(conn, raw, { compress }))
+  function sendMuxPrepared(conn: Client, raw: string, compress: boolean, preparedDeflated: Buffer | null | undefined, lane: Lane, immediateIfIdle = false): boolean | Promise<boolean> {
+    const mux = muxQueues.get(conn)
+    if (!mux) return sendPreparedGuarded(conn, raw, compress, preparedDeflated, lane)
+    if (compress && conn.data.deflate) {
+      const deflated = preparedDeflated === undefined ? deflateFrame(raw, SYNC_COMPRESS_MAX_BYTES) : preparedDeflated
+      if (deflated) return immediateIfIdle ? mux.sendImmediateIfIdle(deflated, DEFLATE) : mux.enqueue(deflated, DEFLATE, lane)
+    }
+    const bytes = Buffer.from(raw, "utf8")
+    return immediateIfIdle ? mux.sendImmediateIfIdle(bytes, 0) : mux.enqueue(bytes, 0, lane)
   }
 
-  function sendRpc(conn: Client, frame: Frame, compress = false): boolean | Promise<boolean> {
-    return sendQueuedText(conn, encodeRpcResponse(frame, rpcLimit(conn)), compress)
+  function sendQueuedText(conn: Client, raw: string, compress = false, lane: Lane = LANE_P0): boolean | Promise<boolean> {
+    if (conn.data.muxLanes && muxQueues.has(conn)) return sendMuxPrepared(conn, raw, compress, undefined, lane, lane === LANE_P0)
+    if (!socketSendQueues.has(conn)) return sendGuarded(conn, raw, { compress, lane })
+    return enqueueSocketSend(conn, Buffer.byteLength(raw, "utf8"), async () => sendGuarded(conn, raw, { compress, lane }))
   }
 
-  function sendRpcPaced(conn: Client, frame: Frame, compress = false): Promise<boolean> {
+  function sendRpc(conn: Client, frame: Frame, compress = false, lane: Lane = LANE_P0, immediateIfIdle = false): boolean | Promise<boolean> {
     const raw = encodeRpcResponse(frame, rpcLimit(conn))
+    if (conn.data.muxLanes && muxQueues.has(conn)) return sendMuxPrepared(conn, raw, compress, undefined, lane, immediateIfIdle)
+    return sendQueuedText(conn, raw, compress, lane)
+  }
+
+  function sendRpcPaced(conn: Client, frame: Frame, compress = false, lane: Lane = LANE_P1): Promise<boolean> {
+    const raw = encodeRpcResponse(frame, rpcLimit(conn))
+    if (conn.data.muxLanes && muxQueues.has(conn)) {
+      const needsAsyncDeflate = compress && shouldDeflateAsync(conn, raw)
+      if (!needsAsyncDeflate) {
+        return Promise.resolve(sendMuxPrepared(conn, raw, compress, undefined, lane))
+      }
+      return deflateFrameAsync(raw).then((prepared) => {
+        if (!sockets.has(conn)) return false
+        return sendMuxPrepared(conn, raw, compress, prepared, lane)
+      })
+    }
     const byteLength = Buffer.byteLength(raw, "utf8")
     const canReplay = conn.data.via === "relay" && hub.isReplaying(conn)
     const needsDrain = canReplay && replayNeedsDrain(conn, raw, conn.getBufferedAmount?.() ?? 0)
     const needsAsyncDeflate = compress && !needsDrain && shouldDeflateAsync(conn, raw)
     if (!socketSendQueues.has(conn) && !needsAsyncDeflate && !needsDrain) {
-      return Promise.resolve(sendGuarded(conn, raw, { compress }))
+      return Promise.resolve(sendGuarded(conn, raw, { compress, lane }))
     }
     return enqueueSocketSend(conn, byteLength, async () => {
       if (conn.data.via === "relay" && hub.isReplaying(conn)) {
         const already = conn.getBufferedAmount?.() ?? 0
         if (replayNeedsDrain(conn, raw, already)) {
-          return sendReplaying(conn, raw, { compress })
+          return sendReplaying(conn, raw, { compress, lane })
         }
       }
       const prepared = compress && shouldDeflateAsync(conn, raw) ? await deflateFrameAsync(raw) : undefined
       if (!sockets.has(conn)) return false
-      return sendPreparedGuarded(conn, raw, compress, prepared)
+      return sendPreparedGuarded(conn, raw, compress, prepared, lane)
     })
   }
 
-  function sendFileRpc(conn: Client, frame: Frame, preferBinary = Boolean(conn.data.binaryFrames)): Promise<boolean> {
+  function sendFileRpc(conn: Client, frame: Frame, preferBinary = Boolean(conn.data.binaryFrames), lane: Lane = 2): Promise<boolean> {
     const payload = frame.type === "result" ? takeBinaryPayload(frame.result) : undefined
     const limit = rpcLimit(conn)
     if (payload && preferBinary && conn.data.binaryFrames) {
@@ -1272,25 +1418,33 @@ export function startServer(options: ServerOptions) {
           errorFrame(frame.id, "response_too_large", "This response exceeds the transport limit. Open the original on the computer or request a smaller page."),
           limit,
         )
-        if (!socketSendQueues.has(conn)) return Promise.resolve(sendGuarded(conn, err))
-        return enqueueSocketSend(conn, Buffer.byteLength(err, "utf8"), async () => sendGuarded(conn, err))
+        if (conn.data.muxLanes && muxQueues.has(conn)) return Promise.resolve(sendMuxPrepared(conn, err, false, undefined, lane))
+        if (!socketSendQueues.has(conn)) return Promise.resolve(sendGuarded(conn, err, { lane }))
+        return enqueueSocketSend(conn, Buffer.byteLength(err, "utf8"), async () => sendGuarded(conn, err, { lane }))
+      }
+      const mux = muxQueues.get(conn)
+      if (conn.data.muxLanes && mux) {
+        return mux.enqueue(Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength), 0, lane)
       }
       if (conn.data.via !== "relay" || packet.byteLength <= RELAY_PACED_RPC_BYTES) {
-        if (!socketSendQueues.has(conn)) return Promise.resolve(sendBinaryGuarded(conn, packet))
-        return enqueueSocketSend(conn, packet.byteLength, async () => sendBinaryGuarded(conn, packet))
+        if (!socketSendQueues.has(conn)) return Promise.resolve(sendBinaryGuarded(conn, packet, lane))
+        return enqueueSocketSend(conn, packet.byteLength, async () => sendBinaryGuarded(conn, packet, lane))
       }
-      return enqueueSocketSend(conn, packet.byteLength, () => sendReplayingBinary(conn, packet))
+      return enqueueSocketSend(conn, packet.byteLength, () => sendReplayingBinary(conn, packet, { lane }))
     }
     const fallbackFrame = payload && frame.type === "result" && isObject(frame.result)
       ? { ...frame, result: { ...frame.result, binary: false, data: Buffer.from(payload).toString("base64") } }
       : frame
     const raw = encodeRpcResponse(fallbackFrame, limit)
+    if (conn.data.muxLanes && muxQueues.has(conn)) {
+      return Promise.resolve(sendMuxPrepared(conn, raw, false, undefined, lane))
+    }
     const rawBytes = Buffer.byteLength(raw, "utf8")
     if (conn.data.via !== "relay" || rawBytes <= RELAY_PACED_RPC_BYTES) {
-      if (!socketSendQueues.has(conn)) return Promise.resolve(sendGuarded(conn, raw))
-      return enqueueSocketSend(conn, rawBytes, async () => sendGuarded(conn, raw))
+      if (!socketSendQueues.has(conn)) return Promise.resolve(sendGuarded(conn, raw, { lane }))
+      return enqueueSocketSend(conn, rawBytes, async () => sendGuarded(conn, raw, { lane }))
     }
-    return enqueueSocketSend(conn, rawBytes, () => sendReplaying(conn, raw))
+    return enqueueSocketSend(conn, rawBytes, () => sendReplaying(conn, raw, { lane }))
   }
 
   function reply(conn: Client, id: string, code: string, message: string, copy?: PhoneCopy) {
@@ -1463,12 +1617,12 @@ export function startServer(options: ServerOptions) {
         const tail = service.tailFrame(id)
         if (tail && hub.sendTailTo(conn, id, tail)) {
           pushed += 1
-          if (pushed >= 3) break
+          if (pushed >= WANT_TAIL_CAP) break
         }
       }
     }
     // Answered by the hub like events.replay. A socket that never negotiated tailPush is told it watches nothing.
-    // Optional `wantTail` (capped at 3 watched ids) pushes `session.tail` right away when the client's local tail is behind.
+    // Optional `wantTail` (capped at WANT_TAIL_CAP watched ids) pushes `session.tail` right away (or after replay finishes).
     if (frame.method === "session.watch") {
       hub.invoked(conn)
       if (!Array.isArray(params.ids) || params.ids.some((id) => typeof id !== "string")) {
@@ -1480,10 +1634,12 @@ export function startServer(options: ServerOptions) {
         return
       }
       const watching = hub.watch(conn, params.ids as string[])
-      const sent = sendQueuedText(conn, JSON.stringify(resultFrame(frame.id, { watching })))
+      const sent = sendQueuedText(conn, JSON.stringify(resultFrame(frame.id, { watching })), false, LANE_P0)
       const ok = sent instanceof Promise ? await sent : sent
       if (!ok || !stillPaired()) return
-      pushWantedTails(watching, params.wantTail)
+      if (!hub.queueWantTail(conn, watching, params.wantTail)) {
+        pushWantedTails(watching, params.wantTail)
+      }
       return
     }
     if (frame.method === "interest.set") {
@@ -1500,8 +1656,10 @@ export function startServer(options: ServerOptions) {
       }
       const result = hub.setInterest(conn, seq, focus, visible as string[])
       if (result.applied) service.noteInterest(Date.now())
-      const sent = await sendRpcPaced(conn, resultFrame(frame.id, result))
-      if (sent && result.applied) pushWantedTails(result.visible, params.wantTail)
+      const sent = await sendRpcPaced(conn, resultFrame(frame.id, result), false, LANE_P0)
+      if (sent && result.applied && !hub.queueWantTail(conn, result.visible, params.wantTail)) {
+        pushWantedTails(result.visible, params.wantTail)
+      }
       return
     }
     if (frame.method === "hello") {
@@ -1509,8 +1667,11 @@ export function startServer(options: ServerOptions) {
       if (inheritedReplay) await inheritedReplay
       const joined = await memberIfReadable()
       const result = await service.invoke(frame.method, params, frame.id, { deviceKey: conn.data.key, frameBytes: rpcLimit(conn) })
-      while (socketSendQueues.has(conn)) {
-        await socketSendQueues.get(conn)?.tail
+      while (socketSendQueues.has(conn) || muxQueues.get(conn)?.hasPending) {
+        const legacy = socketSendQueues.get(conn)?.tail
+        if (legacy) await legacy
+        const mux = muxQueues.get(conn)
+        if (mux?.hasPending) await mux.waitForDrain()
         if (!sockets.has(conn)) {
           traceHello?.("socket-gone")
           return
@@ -1525,6 +1686,31 @@ export function startServer(options: ServerOptions) {
       // Every hello renegotiates: only a phone that asked for deflate (never Android or an older iPhone) gets DEFLATE frames.
       conn.data.deflate = resume.result.features.includes("deflate")
       conn.data.binaryFrames = resume.result.features.includes("binaryFrames") && (conn.data.via === "relay" || Boolean(conn.data.chunked))
+      conn.data.muxLanes = resume.result.features.includes("muxLanes") && conn.data.via === "relay"
+      if (conn instanceof RelayConn) {
+        if (conn.data.muxLanes) {
+          let mux = muxQueues.get(conn)
+          if (!mux) {
+            mux = new SocketPriorityQueue(conn, {
+              maxDepth: MAX_MUX_QUEUE_DEPTH,
+              maxBytes: Math.max(replayHighWater(conn), MAX_BUFFERED_BYTES),
+              yieldHighWater: () => (hub.isReplaying(conn) ? RELAY_SYNC_REPLAY_BURST_BYTES : replayHighWater(conn)),
+              onOverflow: (why) => {
+                dropSocketForBackpressure(conn, why)
+              },
+            })
+            muxQueues.set(conn, mux)
+          }
+          conn.attachMuxQueue(mux)
+        } else {
+          const prev = muxQueues.get(conn)
+          if (prev) {
+            prev.drop()
+            muxQueues.delete(conn)
+          }
+          conn.attachMuxQueue(null)
+        }
+      }
       if (typeof params.lastEventId === "number") {
         const how = resume.result.resync ? "resync" : `replay to event ${resume.result.eventId}`
         console.log(`rudderd: ${new Date().toISOString()} ${deviceLabel(conn.data)} resumed after event ${params.lastEventId}: ${how}`)
@@ -1536,7 +1722,7 @@ export function startServer(options: ServerOptions) {
         result.result = {
           ...body,
           hosts: currentHosts(),
-          relay: relayInfo(ownId),
+          relay: relayInfo(ownId, conn),
           ...(joined ? { accountMemberId: joined.memberId } : {}),
           ...resume.result,
           protocol: PROTOCOL_VERSION,
@@ -1546,7 +1732,7 @@ export function startServer(options: ServerOptions) {
         }
       }
       traceHello?.("reply-ready")
-      const sent = sendRpc(conn, result)
+      const sent = sendRpc(conn, result, false, LANE_P0, true)
       const queued = sent instanceof Promise ? await sent : sent
       traceHello?.(!queued ? "send-failed" : result.type === "error" ? "error-queued" : "reply-queued")
       if (!queued) return
@@ -1633,11 +1819,20 @@ export function startServer(options: ServerOptions) {
         const compress = !oversized && compressibleResult("session.directorySync", resultFrame(frame.id, null))
         const preparedDeflated = compress && shouldDeflateAsync(conn, rawPage) ? await deflateFrameAsync(rawPage) : undefined
         if (!stillPaired()) return
-        while (socketSendQueues.has(conn)) {
-          await socketSendQueues.get(conn)?.tail
-          if (!stillPaired()) return
+        if (!conn.data.muxLanes) {
+          while (socketSendQueues.has(conn)) {
+            await socketSendQueues.get(conn)?.tail
+            if (!stillPaired()) return
+          }
         }
-        const enqueue = () => sendPreparedGuarded(conn, rawPage, compress, preparedDeflated)
+        const enqueue = (): boolean => {
+          const mux = conn.data.muxLanes ? muxQueues.get(conn) : undefined
+          if (mux) {
+            const sent = sendMuxPrepared(conn, rawPage, compress, preparedDeflated, LANE_P1)
+            return sent instanceof Promise ? !mux.isDropped : sent
+          }
+          return sendPreparedGuarded(conn, rawPage, compress, preparedDeflated, LANE_P1)
+        }
         if ("admit" in result) result.admit(enqueue)
         else enqueue()
       } catch (error) {
@@ -1674,9 +1869,20 @@ export function startServer(options: ServerOptions) {
       return
     }
     if (frame.method === "events.replay") {
-      // Sent synchronously, so the replayed frames reach this socket before any newer live frame.
-      const replay = hub.replayScope(conn, String(params.sessionId ?? ""), params.after)
-      sendRpc(conn, resultFrame(frame.id, { replayed: replay.replayed }))
+      // Sent on LANE_P1 so the replay result never overtakes the replayed message.* frames queued above.
+      const replay = await hub.replayScopeAsync(conn, String(params.sessionId ?? ""), params.after)
+      if (stillPaired()) sendRpc(conn, resultFrame(frame.id, { replayed: replay.replayed }), false, LANE_P1)
+      return
+    }
+    if (frame.method === "relay.probeHealth") {
+      const base = conn.data.via === "relay" ? conn.data.relayBase : undefined
+      if (base) {
+        relayLinks.get(base)?.triggerProbePing()
+        const linkHealth = relayLinkHealthFor(base)
+        if (stillPaired()) sendRpc(conn, resultFrame(frame.id, { linkHealth }), false, LANE_P0)
+      } else if (stillPaired()) {
+        sendRpc(conn, resultFrame(frame.id, { linkHealth: null }), false, LANE_P0)
+      }
       return
     }
     if (PerfHub.handles(frame.method)) {
@@ -1691,7 +1897,7 @@ export function startServer(options: ServerOptions) {
     if (focuses && typeof params.id === "string" && !hub.negotiated(conn, "interest")) hub.focus(conn, params.id)
     const deviceKey = conn.data.key
     if (!stillPaired()) return
-    if (frame.method.startsWith("file.") || frame.method.startsWith("attachment.") || frame.method === "turn.preview" || frame.method === "preview.fetch") {
+    if (frame.method.startsWith("file.") || frame.method.startsWith("attachment.") || frame.method === "turn.preview" || frame.method === "preview.fetch" || frame.method === "preview.fetch.chunk") {
       const preferBinary = Boolean(conn.data.binaryFrames)
       const result = await withFileAccess(deviceKey, (fileAccess) =>
         service.invoke(frame.method!, params, frame.id, {
@@ -1701,11 +1907,11 @@ export function startServer(options: ServerOptions) {
           binaryPayload,
           preferBinary,
         }))
-      if (stillPaired()) await sendFileRpc(conn, result, preferBinary)
+      if (stillPaired()) await sendFileRpc(conn, result, preferBinary, rpcPriority(frame.method))
       return
     }
     const result = await service.invoke(frame.method, params, frame.id, { deviceKey, frameBytes: rpcLimit(conn) })
-    if (stillPaired()) await sendRpcPaced(conn, result, compressibleResult(frame.method, result))
+    if (stillPaired()) await sendRpcPaced(conn, result, compressibleResult(frame.method, result), rpcPriority(frame.method))
     } finally {
       const remaining = (inFlightRpcs.get(conn) ?? 1) - 1
       if (remaining <= 0) inFlightRpcs.delete(conn)
@@ -1810,6 +2016,8 @@ export function startServer(options: ServerOptions) {
           minBackoffMs: relay.minBackoffMs,
           maxBackoffMs: relay.maxBackoffMs,
           onState: (state) => relay.onState?.(base, state),
+          onHealthChange: () => maybeEmitRelayHealth(base),
+          tunnelActive: () => cachedTunnelActive,
           log: (line) => console.log(`rudderd: ${new Date().toISOString()} ${line}`),
           host: {
             // A watch never rides the relay: it talks to /v1/watch only.
@@ -1843,6 +2051,7 @@ export function startServer(options: ServerOptions) {
     for (const base of removed) {
       relayLinks.get(base)?.stop()
       relayLinks.delete(base)
+      lastRelayHealthEmit.delete(base)
     }
     const added = [...wanted].filter((base) => !relayLinks.has(base))
     for (const base of added) {
@@ -1880,6 +2089,15 @@ export function startServer(options: ServerOptions) {
     if (!stopNetWatch) {
       stopNetWatch = startNetWatch(() => {
         allowedHost.invalidate()
+        try {
+          const nextTunnel = hasNonTailscaleTunnel(networkInterfaces())
+          if (nextTunnel !== cachedTunnelActive) {
+            cachedTunnelActive = nextTunnel
+            for (const base of relayLinks.keys()) maybeEmitRelayHealth(base)
+          }
+        } catch {
+          // Keep previous cached tunnel state on transient OS interface read failure.
+        }
         for (const link of relayLinks.values()) link.probeOrReconnect()
         syncAccount()
         options.onNetworkChange?.()
@@ -1935,12 +2153,27 @@ export function startServer(options: ServerOptions) {
    * `pass`: a fresh 7-day slot pass for this device (the relay slot pass notes), renewed on every hello.
    * Null with the relay off: the app tells 「没开」 from 「太旧」 by hello `version`.
    */
-  function relayInfo(deviceId: string | null): { slot: string; deviceId: string; base?: string; bases: string[]; pass: string } | null {
+  function relayInfo(deviceId: string | null, conn?: Client): {
+    slot: string
+    deviceId: string
+    base?: string
+    bases: string[]
+    pass: string
+    linkHealth?: ReturnType<typeof relayLinkHealthFor>
+  } | null {
     const relaySlot = relaySlotNow()
     const relayUrl = relayUrlNow()
     if (!relay || !relaySlot || !deviceId) return null
     const pass = relay.identity.signPass(relaySlot, deviceId, Math.floor(Date.now() / 1000) + DEVICE_PASS_TTL_SECONDS)
-    return { slot: relaySlot, deviceId, ...(relayUrl ? { base: relayUrl } : {}), bases: [...relayLinks.keys()], pass }
+    const linkHealth = conn?.data.via === "relay" && conn.data.relayBase ? relayLinkHealthFor(conn.data.relayBase) : null
+    return {
+      slot: relaySlot,
+      deviceId,
+      ...(relayUrl ? { base: relayUrl } : {}),
+      bases: [...relayLinks.keys()],
+      pass,
+      ...(linkHealth ? { linkHealth } : {}),
+    }
   }
 
   /** The pairing slot pass: it expires with the pairing token it rides beside in the link. */
@@ -2197,7 +2430,7 @@ export function startServer(options: ServerOptions) {
         if (!(await pathExists(join(account.dataDir, ACCOUNT_KEY_FILE)))) return
         const membership = await currentMembership(account)
         if (!membership || accountStopped || startGen !== accountStateGen || (await refreshAccountActive())) return
-        writeAccountFile(account.dataDir, membership.accountId, now())
+        await writeAccountFileAsync(account.dataDir, membership.accountId, now())
         accountFilePresent = true
         const cachedAccountId = (() => {
           try {
@@ -2357,6 +2590,30 @@ async function handleUpload(
   }
 }
 
+const INLINE_SAFE_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "image/avif",
+])
+
+export function attachmentResponseHeaders(mediaType: string, byteLength: number): Record<string, string> {
+  const mime = mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? ""
+  const headers: Record<string, string> = {
+    "content-type": mediaType,
+    "content-length": String(byteLength),
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "sandbox",
+  }
+  if (!INLINE_SAFE_IMAGE_TYPES.has(mime)) {
+    headers["content-disposition"] = "attachment"
+  }
+  return headers
+}
+
 /** `GET /v1/sessions/:id/attachments/:attachmentId` with the device key. The body is the file; the path stays on this computer. */
 async function handleDownload(
   rawSessionId: string,
@@ -2379,7 +2636,7 @@ async function handleDownload(
   const file = await service.readAttachment(sessionId, attachmentId).catch(() => null)
   access.check()
   if (!file) return Response.json({ error: "not found" }, { status: 404 })
-  return new Response(file.data, { headers: { "content-type": file.mediaType, "content-length": String(file.data.byteLength) } })
+  return new Response(file.data, { headers: attachmentResponseHeaders(file.mediaType, file.data.byteLength) })
 }
 
 /**
@@ -2392,7 +2649,7 @@ async function handleTurnPreview(rawSessionId: string, rawTurnId: string, query:
   const file = await service.readTurnPreview(sessionId, turnId, query.get("path") ?? "", query.get("side") ?? "", access.signal).catch(() => null)
   access.check()
   if (!file) return Response.json({ error: "not found" }, { status: 404 })
-  return new Response(file.data, { headers: { "content-type": file.mediaType, "content-length": String(file.data.byteLength) } })
+  return new Response(file.data, { headers: attachmentResponseHeaders(file.mediaType, file.data.byteLength) })
 }
 
 function revokedFileAccess(): Error {
