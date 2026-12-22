@@ -1,0 +1,88 @@
+name: mirror-mac-release
+# Manual cloud-to-cloud mirror that pulls a notarized Mac DMG from rudderagents.com/mac/,
+# verifies its SHA-256, replaces any stale/starter asset on an existing GitHub Release,
+# and optionally publishes the draft release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. mac-v1.0.0)"
+        required: true
+        type: string
+      dmg_url:
+        description: "Source DMG URL on https://rudderagents.com/mac/"
+        required: true
+        type: string
+      asset_name:
+        description: "Release asset filename (e.g. Rudder-1.0.0-mac.dmg)"
+        required: true
+        type: string
+      sha256:
+        description: "Expected lowercase 64-char SHA-256 hex digest"
+        required: true
+        type: string
+      publish:
+        description: "Publish the release after uploading assets"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Validate inputs, verify DMG, and upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          DMG_URL: ${{ inputs.dmg_url }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$TAG" =~ ^mac-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid tag: $TAG" >&2
+            exit 1
+          fi
+          if ! [[ "$DMG_URL" =~ ^https://rudderagents\.com/mac/Rudder-[0-9A-Za-z._-]+-mac\.dmg$ ]]; then
+            echo "Invalid dmg_url: $DMG_URL" >&2
+            exit 1
+          fi
+          if ! [[ "$ASSET_NAME" =~ ^Rudder-[0-9A-Za-z._-]+-mac\.dmg$ ]]; then
+            echo "Invalid asset_name: $ASSET_NAME" >&2
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid sha256: $EXPECTED_SHA256" >&2
+            exit 1
+          fi
+
+          cd "$RUNNER_TEMP"
+          echo "Downloading $DMG_URL -> $ASSET_NAME"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$ASSET_NAME" "$DMG_URL"
+
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$ASSET_NAME" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -n 1)"
+          if [ -z "$release_id" ]; then
+            echo "Release with tag '$TAG' not found in $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          echo "Found release id $release_id for tag $TAG"
+
+          asset_ids="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" --jq ".[] | select(.name==\"$ASSET_NAME\" or .name==\"SHA256SUMS\") | .id")"
+          for id in $asset_ids; do
+            echo "Deleting existing asset $id"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+          done
+
+          gh release upload "$TAG" "$ASSET_NAME" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+
+          if [ "$PUBLISH" = "true" ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
