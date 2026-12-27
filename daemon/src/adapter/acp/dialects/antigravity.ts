@@ -196,6 +196,7 @@ type LogStatusSnapshot = {
 }
 const logStatusCache = new Map<string, LogStatusSnapshot>()
 const logLoadSeq = new Map<string, number>()
+const logCommitSeq = new Map<string, number>()
 
 async function readLogSummaryAsync(sessionId: string, start?: number) {
   if (!NATIVE_ID.test(sessionId)) return undefined
@@ -245,7 +246,7 @@ async function loadLogSnapshotAsync(sessionId: string, start: number | undefined
   const seq = (logLoadSeq.get(sessionId) ?? 0) + 1
   lruSet(logLoadSeq, sessionId, seq, AGY_DB_CACHE_MAX)
   const loaded = await readLogSummaryAsync(sessionId, start)
-  if (logLoadSeq.get(sessionId) !== seq) {
+  if ((logCommitSeq.get(sessionId) ?? 0) > seq) {
     const current = logStatusCache.get(sessionId)
     return current?.unreadable ? undefined : current
   }
@@ -264,6 +265,7 @@ async function loadLogSnapshotAsync(sessionId: string, start: number | undefined
       unreadable: true,
       lastPlannerDoneAfter: new Map(),
     }
+    lruSet(logCommitSeq, sessionId, seq, AGY_DB_CACHE_MAX)
     lruSet(logStatusCache, sessionId, unreadable, AGY_DB_CACHE_MAX)
     return undefined
   }
@@ -285,6 +287,7 @@ async function loadLogSnapshotAsync(sessionId: string, start: number | undefined
     ...(loaded.postCheckpointInputTokens !== undefined ? { postCheckpointInputTokens: loaded.postCheckpointInputTokens } : {}),
     lastPlannerDoneAfter: answers,
   }
+  lruSet(logCommitSeq, sessionId, seq, AGY_DB_CACHE_MAX)
   lruSet(logStatusCache, sessionId, snapshot, AGY_DB_CACHE_MAX)
   return snapshot
 }
