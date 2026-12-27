@@ -55,13 +55,14 @@ def build(target: str, out: Path, *, xwin: bool = False, check_size: bool = Fals
             if candidate.is_dir() and str(candidate) not in path_parts:
                 path_parts.append(str(candidate))
     env["PATH"] = os.pathsep.join(path_parts)
-    uname = os.uname()
-    host_sys = getattr(uname, "sysname", "").lower()
-    host_arch = uname.machine.lower()
-    if target == "aarch64-unknown-linux-gnu" and (host_sys != "linux" or host_arch not in ("aarch64", "arm64")):
-        env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "aarch64-linux-gnu-gcc")
-    elif target == "x86_64-unknown-linux-gnu" and (host_sys != "linux" or host_arch not in ("x86_64", "amd64")):
-        env.setdefault("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "x86_64-linux-gnu-gcc")
+    if target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") and hasattr(os, "uname"):
+        uname = os.uname()
+        host_sys = getattr(uname, "sysname", "").lower()
+        host_arch = uname.machine.lower()
+        if target == "aarch64-unknown-linux-gnu" and (host_sys != "linux" or host_arch not in ("aarch64", "arm64")):
+            env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "aarch64-linux-gnu-gcc")
+        elif target == "x86_64-unknown-linux-gnu" and (host_sys != "linux" or host_arch not in ("x86_64", "amd64")):
+            env.setdefault("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "x86_64-linux-gnu-gcc")
     env["CARGO_PROFILE_RELEASE_STRIP"] = "symbols"
     argv = ["cargo", "xwin", "build"] if xwin else ["cargo", "build"]
     argv += ["--release", "-p", "rudder-launcher", "--target", target]

@@ -1134,7 +1134,8 @@ describe("PushNotifier outbox spin guard", () => {
     }
   })
 
-  test("event=fallback payload shape is accepted by push-gateway worker", async () => {
+  const MONOREPO_GATEWAY = join(import.meta.dir, "../../server/push-gateway/src/index.ts")
+  test.skipIf(!existsSync(MONOREPO_GATEWAY))("event=fallback payload shape is accepted by push-gateway worker", async () => {
     // Load dynamically via runtime URL so rudderd's tsc does not pull Cloudflare Worker globals into its graph.
     const gwIndexUrl = new URL("../../server/push-gateway/src/index.ts", import.meta.url).href
     const gwTicketUrl = new URL("../../server/push-gateway/src/ticket.ts", import.meta.url).href
