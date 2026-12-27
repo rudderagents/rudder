@@ -7,7 +7,23 @@ on:
 permissions:
   contents: read
 jobs:
-  daemon:
+  daemon-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read pinned Bun version
+        id: bun-version
+        run: echo "version=$(tr -d '[:space:]' < packaging/notices/BUN_VERSION)" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.bun-version.outputs.version }}
+      - run: bun install --frozen-lockfile
+        working-directory: daemon
+      - run: bun run scripts/ci-test.ts --suite=linux
+        working-directory: daemon
+        env:
+          CI: "true"
+  daemon-macos:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -19,7 +35,7 @@ jobs:
           bun-version: ${{ steps.bun-version.outputs.version }}
       - run: bun install --frozen-lockfile
         working-directory: daemon
-      - run: bun run check
+      - run: bun run scripts/ci-test.ts --suite=macos
         working-directory: daemon
         env:
           CI: "true"

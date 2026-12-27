@@ -652,31 +652,35 @@ export const TURN_SNAPSHOT_RETENTION = {
 const PRUNE_COOLDOWN_MS = 5 * 60_000
 const lastSnapshotPruneByRoot = new Map<string, number>()
 
-async function measureDirectory(path: string): Promise<{ bytes: number; mtimeMs: number }> {
+async function walkDirectory(path: string): Promise<{ bytes: number; newestFileMs: number }> {
   let bytes = 0
-  let newestMs = 0
-  try {
-    const rootStat = await lstat(path)
-    newestMs = rootStat.mtimeMs
-    const entries = await readdir(path, { withFileTypes: true })
-    for (const entry of entries) {
-      const child = join(path, entry.name)
-      if (entry.isDirectory()) {
-        const sub = await measureDirectory(child)
-        bytes += sub.bytes
-        if (sub.mtimeMs > newestMs) newestMs = sub.mtimeMs
-      } else {
-        const st = await lstat(child).catch(() => null)
-        if (st) {
-          bytes += st.size
-          if (st.mtimeMs > newestMs) newestMs = st.mtimeMs
-        }
+  let newestFileMs = 0
+  const entries = await readdir(path, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    const child = join(path, entry.name)
+    if (entry.isDirectory()) {
+      const sub = await walkDirectory(child)
+      bytes += sub.bytes
+      if (sub.newestFileMs > newestFileMs) newestFileMs = sub.newestFileMs
+    } else {
+      const st = await lstat(child).catch(() => null)
+      if (st) {
+        bytes += st.size
+        if (st.mtimeMs > newestFileMs) newestFileMs = st.mtimeMs
       }
     }
+  }
+  return { bytes, newestFileMs }
+}
+
+async function measureDirectory(path: string): Promise<{ bytes: number; mtimeMs: number }> {
+  try {
+    const rootStat = await lstat(path)
+    const { bytes, newestFileMs } = await walkDirectory(path)
+    return { bytes, mtimeMs: newestFileMs || rootStat.mtimeMs }
   } catch {
     return { bytes: 0, mtimeMs: 0 }
   }
-  return { bytes, mtimeMs: newestMs }
 }
 
 export async function pruneTurnSnapshotArchives(
@@ -711,7 +715,7 @@ export async function pruneTurnSnapshotArchives(
   }
 
   if (totalBytes > maxBytes) {
-    archives.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    archives.sort((a, b) => a.mtimeMs - b.mtimeMs || a.turnDir.localeCompare(b.turnDir))
     for (const entry of archives) {
       if (totalBytes <= maxBytes) break
       await rm(entry.turnDir, { recursive: true, force: true }).catch(() => {})

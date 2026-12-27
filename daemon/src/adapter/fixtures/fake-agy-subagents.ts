@@ -139,10 +139,12 @@ setInterval(() => {
   }
   if (hang) {
     setTimeout(() => {
-      readMail(reported)
-      logSteps([132, 3], [15, 3])
-      endLoop()
       say("\n\nBETA")
+      setTimeout(() => {
+        readMail(reported)
+        logSteps([132, 3], [15, 3])
+        endLoop()
+      }, 40)
     }, 100)
     return
   }
@@ -252,16 +254,20 @@ function handle({ id, method, params }: Frame) {
           hang = true
           running = true
           letter()
-          logSteps([132, 3], [15, 3])
-          endLoop()
           say("DELEGATED")
+          later(40, () => {
+            logSteps([132, 3], [15, 3])
+            endLoop()
+          })
         })
         return
       }
       later(1_600, () => {
-        logSteps([15, 3])
         say("WRAPPED")
-        endLoop()
+        later(40, () => {
+          logSteps([15, 3])
+          endLoop()
+        })
       })
       return
     }

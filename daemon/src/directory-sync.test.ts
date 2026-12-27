@@ -227,8 +227,11 @@ describe("sealed directory", () => {
     }), { scratchDir: dir, snapshotBytes: 4096, hostBytes: 4096 })
     const first = sync.open("a", undefined, direct)
     const second = sync.open("b", undefined, direct)
-    await expect(sync.open("c", undefined, direct)).rejects.toMatchObject({ code: "directory_snapshot_limit" })
-    await Promise.all([first, second].map(p => expect(p).rejects.toThrow("fixture projection failed")))
+    await Promise.all([
+      expect(sync.open("c", undefined, direct)).rejects.toMatchObject({ code: "directory_snapshot_limit" }),
+      expect(first).rejects.toThrow("fixture projection failed"),
+      expect(second).rejects.toThrow("fixture projection failed"),
+    ])
     fail = false
     expect((await sync.open("a", undefined, direct)).nextCursor).toBeNull()
     const row = store.createSession({ agent: "codex", title: "中".repeat(2000) })

@@ -911,11 +911,14 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       if (
         Date.now() - state.heardAt >= SPOKEN_MS &&
         !holdsTurn(turn) &&
-        (await agyDoneAsync(session, -1, wake.since)) &&
-        !(await countRunningAsync(session, turn))
+        (await agyDoneAsync(session, -1, wake.since))
       ) {
-        if (wakes.get(turn) === wake && session.turn === turn && !turn.ctx.signal.aborted) turn.releaseHold?.()
-        return
+        // Invalidate cached subagent list so a wake letter written to a subagent's own mailbox is never missed.
+        runningSubagentsCache.delete(session)
+        if (!(await countRunningAsync(session, turn))) {
+          if (wakes.get(turn) === wake && session.turn === turn && !turn.ctx.signal.aborted) turn.releaseHold?.()
+          return
+        }
       }
       if (wakes.get(turn) !== wake || session.turn !== turn || turn.ctx.signal.aborted) return
       wake.attempt = state.heardAt !== beforeHeard ? 0 : Math.min(wake.attempt + 1, POLL_BACKOFF_MS.length - 1)
@@ -1486,6 +1489,7 @@ function createAntigravitySubagents(host: AcpDialectHost) {
       const needsRefresh = needsLog || needsMail || state.openWork === undefined
       if (needsRefresh && !state.logRefreshing) {
         const run = (async () => {
+          runningSubagentsCache.delete(session)
           await refreshOpenWork(session, state)
           if (NATIVE_ID.test(session.id)) {
             const snapshot = await loadLogSnapshotAsync(session.id, undefined, await logMtimeKeyAsync(logPath(session.id)))

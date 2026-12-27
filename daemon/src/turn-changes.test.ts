@@ -1365,10 +1365,16 @@ test("pruneTurnSnapshotArchives enforces age and byte budgets and removes empty 
   const midAt = (now - 2 * 60 * 60_000) / 1000
   const newAt = (now - 1 * 60 * 60_000) / 1000
   utimesSync(join(oldTurn, "p1.pack"), expiredAt, expiredAt)
+  utimesSync(oldTurn, expiredAt, expiredAt)
+  utimesSync(join(sessA, "turn-old", "objects"), expiredAt, expiredAt)
   utimesSync(join(sessA, "turn-old"), expiredAt, expiredAt)
   utimesSync(join(midTurn, "p2.pack"), midAt, midAt)
+  utimesSync(midTurn, midAt, midAt)
+  utimesSync(join(sessB, "turn-mid", "objects"), midAt, midAt)
   utimesSync(join(sessB, "turn-mid"), midAt, midAt)
   utimesSync(join(newTurn, "p3.pack"), newAt, newAt)
+  utimesSync(newTurn, newAt, newAt)
+  utimesSync(join(sessB, "turn-new", "objects"), newAt, newAt)
   utimesSync(join(sessB, "turn-new"), newAt, newAt)
 
   const prune = (turnChangesMod as {
