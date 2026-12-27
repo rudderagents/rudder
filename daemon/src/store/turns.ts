@@ -29,6 +29,12 @@ export class TurnRepository {
       .get(identity.sessionId, identity.deviceId, identity.clientMessageId) as SendRequestRow | null
   }
 
+  deleteSend(identity: SendIdentity): void {
+    this.ctx.db
+      .query("DELETE FROM message_sends WHERE session_id = ? AND device_id = ? AND client_message_id = ?")
+      .run(identity.sessionId, identity.deviceId, identity.clientMessageId)
+  }
+
   /** Mark the uncertain delivery boundary before entering the external adapter. */
   beginRecoveryDelivery(sessionId: string, clientMessageId: string, turnId: string): boolean {
     return (

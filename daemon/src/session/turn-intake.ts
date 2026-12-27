@@ -262,6 +262,14 @@ function hasSkippedQuestionTurn(host: SessionServiceHost, sessionId: string): bo
   return skippedTurnId !== undefined && skippedTurnId === host.latestTurns.get(sessionId)?.id
 }
 
+function isAutoGoIn(host: SessionServiceHost, sessionId: string, answer: boolean): boolean {
+  return host.backgroundPaused.has(sessionId)
+    || answer
+    || host.openAsks.has(sessionId)
+    || host.asksBlocking(sessionId)
+    || hasSkippedQuestionTurn(host, sessionId)
+}
+
 function hasRunningBackgroundTasks(host: SessionServiceHost, sessionId: string): boolean {
   return host.backgroundTasks.get(sessionId)?.some((task) => task.status === "running") === true
 }
@@ -294,6 +302,8 @@ function validateDirectSendPreflight(
 export async function sendWithAttachments(this: SessionServiceHost, sessionId: string, text: string, fireAt: number | undefined, raw: unknown, agentReportsImages = true, identity?: SendIdentity, queueIndex?: number, origin?: MessageOrigin, owner?: symbol, answer = false, expectedGeneration?: number, replyCardAnswer?: ReplyCardAnswer, actor?: Actor) {
   this.requireMutationFree(sessionId, owner)
   const attachments = raw === undefined || raw === null ? [] : await this.loadSendAttachments(sessionId, raw, expectedGeneration)
+  let preflightedSession: SessionRow | undefined
+  let probedControl: SteerControl | undefined
   const isDirectReplaceCandidate = () =>
     owner === undefined
     && fireAt === undefined
@@ -308,15 +318,120 @@ export async function sendWithAttachments(this: SessionServiceHost, sessionId: s
     && (this.asksBlocking(sessionId) || hasSkippedQuestionTurn(this, sessionId))
   if (isDirectReplaceCandidate()) {
     // Validate before touching any running turn so an invalid send never aborts active work.
-    const session = validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
-    const control = await this.ensureSteerProbe(session.agent)
-    if (control !== "steer") {
+    preflightedSession = validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+    probedControl = await this.ensureSteerProbe(preflightedSession.agent)
+    if (probedControl !== "steer") {
       return this.withSessionMutation(sessionId, async (mutOwner) => {
         if (isDirectReplaceCandidate()) {
           validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
           if (this.asksBlocking(sessionId)) this.supersedeQuestions(sessionId)
           this.skippedQuestionTurns.delete(sessionId)
           await this.stopTurn(sessionId, STOP_GRACE_MS, "queue_promote")
+        }
+        return this.withSessionActor(sessionId, () =>
+          this.sendMessage(sessionId, text, fireAt, attachments, agentReportsImages, identity, queueIndex, origin, mutOwner, answer, { expectedGeneration, replyCardAnswer, actor }),
+        )
+      })
+    }
+  }
+  const isDirectSteerCandidate = () =>
+    owner === undefined
+    && fireAt === undefined
+    && queueIndex === undefined
+    && origin === undefined
+    && !replyCardAnswer
+    && !this.drainLease
+    && this.generating.has(sessionId)
+    && (this.outbound.get(sessionId)?.length ?? 0) === 0
+    && isAutoGoIn(this, sessionId, answer)
+  if (isDirectSteerCandidate()) {
+    const session = preflightedSession ?? validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+    preflightedSession = session
+    const control = probedControl ?? await this.ensureSteerProbe(session.agent)
+    probedControl = control
+    if (control === "steer" && typeof this.adapters.get(session.agent)?.steer === "function") {
+      return this.withSessionMutation(sessionId, async (mutOwner) => {
+        this.requireNotDraining()
+        const currentSession = this.store.getSession(sessionId)
+        if (!currentSession || currentSession.generation !== session.generation || currentSession.agent !== session.agent) {
+          throw Object.assign(new Error("session changed while preparing to steer"), { code: "busy" })
+        }
+        if (this.generating.has(sessionId) && isDirectSteerCandidate() && this.aborts.has(sessionId)) {
+          validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+          const adapter = this.adapters.get(currentSession.agent)
+          if (typeof adapter?.steer === "function") {
+            const nonImages = attachments.filter((attachment) => !imageMediaType(attachment.name))
+            const images = agentImages(attachments)
+            if (identity) {
+              this.store.putSend(identity, { ok: false, uncertain: true, clientMessageId: identity.clientMessageId })
+            }
+            const accepted = await adapter.steer(sessionId, withAttachments(text, nonImages), images.length > 0 ? images : undefined)
+            if (accepted) {
+              return this.withSessionActor(sessionId, () => {
+                const originalTurn = this.latestTurns.get(sessionId)
+                this.supersedeQuestions(sessionId)
+                this.openAsks.delete(sessionId)
+                const steered = this.store.transaction(() => {
+                  const message = this.store.insertMessage({
+                    id: crypto.randomUUID(),
+                    session_id: sessionId,
+                    kind: "text",
+                    role: "user",
+                    text,
+                    payload: JSON.stringify({
+                      steer: "sent",
+                      steerWaiting: true,
+                      turnId: originalTurn?.id,
+                      ...(attachments.length ? { attachments: attachments.map(attachmentPublic) } : {}),
+                      ...(identity ? { clientMessageId: identity.clientMessageId, clientDeviceId: identity.deviceId } : {}),
+                    }),
+                    created_at: Date.now(),
+                  })
+                  const result = {
+                    ok: true,
+                    message: messagePublic(message),
+                    ...(originalTurn ? { turn: turnPublic(originalTurn) } : {}),
+                    ...(identity ? { clientMessageId: identity.clientMessageId } : {}),
+                  }
+                  if (identity) this.store.putSend(identity, result)
+                  return { message, result }
+                })
+                this.broadcast(eventFrame("message.append", messagePublic(steered.message)))
+                this.nameFromSteer(sessionId, text)
+                this.pendingSteer.set(sessionId, steered.message.id)
+                return steered.result
+              })
+            }
+            if (identity) this.store.deleteSend(identity)
+          }
+        }
+        return this.withSessionActor(sessionId, () =>
+          this.sendMessage(sessionId, text, fireAt, attachments, agentReportsImages, identity, queueIndex, origin, mutOwner, answer, { expectedGeneration, replyCardAnswer, actor, skipAutoSteer: true }),
+        )
+      })
+    }
+  }
+  const isDirectYieldCandidate = () =>
+    owner === undefined
+    && fireAt === undefined
+    && queueIndex === undefined
+    && origin !== "agent_continue"
+    && origin !== "stall_resume"
+    && !replyCardAnswer
+    && !this.drainLease
+    && this.generating.has(sessionId)
+    && (this.outbound.get(sessionId)?.length ?? 0) === 0
+    && this.backgroundPaused.has(sessionId)
+    && !this.pausedQueues.has(sessionId)
+    && !this.pendingKind(sessionId)
+  if (isDirectYieldCandidate()) {
+    const session = preflightedSession ?? validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+    const control = probedControl ?? await this.ensureSteerProbe(session.agent)
+    if (control !== "steer" && typeof this.adapters.get(session.agent)?.yieldHeldTurn === "function") {
+      return this.withSessionMutation(sessionId, async (mutOwner) => {
+        if (isDirectYieldCandidate()) {
+          validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+          await this.yieldHeldTurn(sessionId)
         }
         return this.withSessionActor(sessionId, () =>
           this.sendMessage(sessionId, text, fireAt, attachments, agentReportsImages, identity, queueIndex, origin, mutOwner, answer, { expectedGeneration, replyCardAnswer, actor }),
@@ -356,7 +471,7 @@ export async function loadSendAttachments(this: SessionServiceHost, sessionId: s
   return attachments
 }
 
-export function sendMessage(this: SessionServiceHost, sessionId: string, text: string, fireAt?: number, attachments: Attachment[] = [], agentReportsImages = true, identity?: SendIdentity, queueIndex?: number, origin?: MessageOrigin, owner?: symbol, answer = false, { scheduled, expectedGeneration, transfer, replyCardAnswer, actor }: { scheduled?: ScheduledRow; expectedGeneration?: number; transfer?: RecoveryTransfer; replyCardAnswer?: ReplyCardAnswer; actor?: Actor } = {}) {
+export function sendMessage(this: SessionServiceHost, sessionId: string, text: string, fireAt?: number, attachments: Attachment[] = [], agentReportsImages = true, identity?: SendIdentity, queueIndex?: number, origin?: MessageOrigin, owner?: symbol, answer = false, { scheduled, expectedGeneration, transfer, replyCardAnswer, actor, skipAutoSteer }: { scheduled?: ScheduledRow; expectedGeneration?: number; transfer?: RecoveryTransfer; replyCardAnswer?: ReplyCardAnswer; actor?: Actor; skipAutoSteer?: boolean } = {}) {
   this.requireMutationFree(sessionId, owner)
   if (scheduled) {
     this.requireIdle(sessionId)
@@ -393,7 +508,7 @@ export function sendMessage(this: SessionServiceHost, sessionId: string, text: s
     // question): with nothing ahead of it, the phone's message goes in now. Refused or with images, it stays queued.
     // Not while the daemon drains for a handover: no new work starts then.
     // A question card the turn is blocked on would hold a queued message forever; the message replaces the answer.
-    const goesIn = this.backgroundPaused.has(sessionId) || answer || this.openAsks.has(sessionId) || this.asksBlocking(sessionId) || hasSkippedQuestionTurn(this, sessionId)
+    const goesIn = !skipAutoSteer && isAutoGoIn(this, sessionId, answer)
     if (!this.drainLease && queueIndex === undefined && origin === undefined && goesIn && this.outbound.get(sessionId)?.length === 1) {
       queueMicrotask(() => {
         void this.steerQueued(sessionId, queued.queued.id, true).catch(() => undefined)

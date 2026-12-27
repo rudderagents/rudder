@@ -457,6 +457,141 @@ describe("the session while a subagent outlives the speech", () => {
     await until(() => h.texts.length === 2)
   })
 
+  test("steerable background-paused send steers directly without queue.upsert and keeps steerWaiting", async () => {
+    const steered: string[] = []
+    let finish = () => {}
+    const adapter: AgentAdapter = {
+      spec: { ...spec("qwen"), id: "steerable", capabilities: { ...spec("qwen").capabilities, steer: true } },
+      async reply(_text, next) {
+        next.emit({ type: "native", nativeId: "native-1" })
+        next.emit({ type: "text", id: "reply-1", text: "started" })
+        next.emit({ type: "background", open: 1, paused: true, tasks: [{ id: "t", kind: "subagent", title: "Sleep", startedAt: 1, status: "running" }] })
+        await new Promise<void>((resolve) => {
+          finish = resolve
+          next.signal.addEventListener("abort", () => resolve())
+        })
+      },
+      async steer(_sessionId, text) {
+        steered.push(text)
+        return true
+      },
+    }
+    const h = serve("steerable", adapter)
+    await h.send("first")
+    await h.waitFor(waiting)
+    const framesBefore = h.frames.length
+    const clientMessageId = crypto.randomUUID()
+    const reply = await h.service.invoke("message.send", { sessionId: h.id, text: "follow up", clientMessageId }, "phone")
+    expect(reply).toMatchObject({ type: "result", result: { ok: true, clientMessageId, message: { text: "follow up" } } })
+    expect((reply.result as Record<string, unknown>).queued).toBeUndefined()
+    expect(steered).toEqual(["follow up"])
+    const added = h.frames.slice(framesBefore)
+    expect(added.filter((frame) => frame.name === "queue.upsert")).toHaveLength(0)
+    const msg = h.store.listMessages(h.id).find((row) => row.text === "follow up")
+    expect(JSON.parse(msg?.payload ?? "{}")).toMatchObject({ steer: "sent", steerWaiting: true, clientMessageId })
+    finish()
+    await h.waitFor((row) => row.status === "idle")
+  })
+
+  test("steerable background-paused send falls back to one clean queue entry when steer returns false", async () => {
+    let finish = () => {}
+    const adapter: AgentAdapter = {
+      spec: { ...spec("qwen"), id: "steerable", capabilities: { ...spec("qwen").capabilities, steer: true } },
+      async reply(_text, next) {
+        next.emit({ type: "native", nativeId: "native-1" })
+        next.emit({ type: "text", id: "reply-1", text: "started" })
+        next.emit({ type: "background", open: 1, paused: true, tasks: [{ id: "t", kind: "subagent", title: "Sleep", startedAt: 1, status: "running" }] })
+        await new Promise<void>((resolve) => {
+          finish = resolve
+          next.signal.addEventListener("abort", () => resolve())
+        })
+      },
+      async steer() {
+        return false
+      },
+    }
+    const h = serve("steerable", adapter)
+    await h.send("first")
+    await h.waitFor(waiting)
+    const framesBefore = h.frames.length
+    const clientMessageId = crypto.randomUUID()
+    const reply = await h.service.invoke("message.send", { sessionId: h.id, text: "queued once", clientMessageId }, "phone")
+    expect(reply).toMatchObject({ type: "result", result: { ok: true, clientMessageId, queued: { text: "queued once" } } })
+    const queueFrames = h.frames.slice(framesBefore).filter((frame) => frame.name === "queue.upsert")
+    expect(queueFrames).toHaveLength(1)
+    const receipt = h.store.db
+      .query<{ result: string }, [string, string]>("SELECT result FROM message_sends WHERE session_id = ? AND client_message_id = ?")
+      .get(h.id, clientMessageId)
+    expect(receipt).not.toBeNull()
+    expect(JSON.parse(receipt!.result)).toMatchObject({ ok: true, queued: { text: "queued once" } })
+    expect(JSON.parse(receipt!.result).uncertain).toBeUndefined()
+    finish()
+    await until(() => h.asks().includes("queued once"))
+  })
+
+  test("steerable background-paused send clears uncertain receipt when steer returns false and fallback throws", async () => {
+    let finish = () => {}
+    let bumpGeneration = () => {}
+    const h = serve("steerable", {
+      spec: { ...spec("qwen"), id: "steerable", capabilities: { ...spec("qwen").capabilities, steer: true } },
+      async reply(_text, next) {
+        next.emit({ type: "native", nativeId: "native-1" })
+        next.emit({ type: "text", id: "reply-1", text: "started" })
+        next.emit({ type: "background", open: 1, paused: true, tasks: [{ id: "t", kind: "subagent", title: "Sleep", startedAt: 1, status: "running" }] })
+        await new Promise<void>((resolve) => {
+          finish = resolve
+          next.signal.addEventListener("abort", () => resolve())
+        })
+      },
+      async steer() {
+        bumpGeneration()
+        return false
+      },
+    })
+    bumpGeneration = () => {
+      h.store.db.run("UPDATE sessions SET generation = generation + 1 WHERE id = ?", [h.id])
+    }
+    await h.send("first")
+    await h.waitFor(waiting)
+    const clientMessageId = crypto.randomUUID()
+    const reply = await h.service.invoke("message.send", { sessionId: h.id, text: "retry me", clientMessageId, expectedGeneration: 0 }, "phone")
+    expect(reply).toMatchObject({ type: "error", error: { code: "stale_generation" } })
+    const receipt = h.store.db
+      .query<{ result: string }, [string, string]>("SELECT result FROM message_sends WHERE session_id = ? AND client_message_id = ?")
+      .get(h.id, clientMessageId)
+    expect(receipt).toBeNull()
+    finish()
+    await h.waitFor((row) => row.status === "idle")
+  })
+
+  test("non-steerable background-paused send yields directly without queue.upsert unless an approval is pending", async () => {
+    const direct = held()
+    await direct.send("first")
+    await direct.waitFor(waiting)
+    const framesBefore = direct.frames.length
+    const clientMessageId = crypto.randomUUID()
+    const reply = await direct.service.invoke("message.send", { sessionId: direct.id, text: "direct next", clientMessageId }, "phone")
+    expect(reply).toMatchObject({ type: "result", result: { ok: true, clientMessageId, message: { text: "direct next" } } })
+    expect((reply.result as Record<string, unknown>).queued).toBeUndefined()
+    expect(direct.frames.slice(framesBefore).filter((frame) => frame.name === "queue.upsert")).toHaveLength(0)
+    await until(() => direct.texts.length === 2)
+    expect(direct.texts).toEqual(["first", "direct next"])
+
+    const pending = held()
+    await pending.send("first")
+    await pending.waitFor(waiting)
+    const answer = pending.ask()
+    await pending.waitFor((row) => row.pending === "permission")
+    const pendingBefore = pending.frames.length
+    const queuedReply = await pending.service.invoke("message.send", { sessionId: pending.id, text: "waits approval" }, "phone")
+    expect(queuedReply).toMatchObject({ type: "result", result: { ok: true, queued: { text: "waits approval" } } })
+    expect(pending.frames.slice(pendingBefore).filter((frame) => frame.name === "queue.upsert").length).toBeGreaterThanOrEqual(1)
+    const permission = pending.frames.findLast((frame) => frame.name === "permission.asked")!.payload as { id: string }
+    await pending.service.invoke("permission.respond", { id: permission.id, optionId: "yes" }, "p")
+    await answer
+    await until(() => pending.texts.length === 2)
+  })
+
   test("after a background approval the turn and the live card run again while the session is idle", async () => {
     const h = held()
     await h.send("first")

@@ -8,8 +8,7 @@ permissions:
   contents: read
 jobs:
   daemon:
-    needs: [protocol]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Read pinned Bun version
@@ -25,7 +24,7 @@ jobs:
         env:
           CI: "true"
   protocol:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: swift test --package-path protocol/swift

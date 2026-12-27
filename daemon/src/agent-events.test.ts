@@ -1911,17 +1911,21 @@ describe("steer and plan", () => {
     expect(queue()).toHaveLength(1)
     await h.service.invoke("queue.remove", { sessionId: id, id: String((queue()[0] as { id: string }).id) }, "m1r")
 
+    const beforeAnswer = h.events.length
     await h.service.invoke("message.send", { sessionId: id, text: "选 1：Keep both", answer: true }, "m2")
     await waitFor(() => steered.length === 1)
     expect(steered).toEqual(["选 1：Keep both"])
     expect(waitingOf()).toBe(true)
+    expect(h.events.slice(beforeAnswer).filter((frame) => frame.name === "queue.upsert")).toHaveLength(0)
 
     ask()
     await Bun.sleep(5)
+    const beforeOpenAsk = h.events.length
     await h.service.invoke("message.send", { sessionId: id, text: "Keep one" }, "m3")
     await waitFor(() => steered.length === 2)
     expect(waitingOf()).toBe(true)
     expect(queue()).toHaveLength(0)
+    expect(h.events.slice(beforeOpenAsk).filter((frame) => frame.name === "queue.upsert")).toHaveLength(0)
     release()
     await h.waitIdle(id, 1)
   })
@@ -1943,11 +1947,15 @@ describe("steer and plan", () => {
       const id = await h.create({ agent: "steerable" })
       await h.turn(id, "start")
       await waitFor(() => h.rows(id, "question").length === 1)
+      const framesBefore = h.events.length
       if (via === "steer") await h.service.invoke("message.steer", { sessionId: id, action: "steer", text: "合并" }, "s1")
       else await h.service.invoke("message.send", { sessionId: id, text: "合并" }, "m1")
       await waitFor(() => answered !== "unset")
       expect(answered).toBeNull()
       expect(steered).toEqual(["合并"])
+      if (via === "send") {
+        expect(h.events.slice(framesBefore).filter((frame) => frame.name === "queue.upsert")).toHaveLength(0)
+      }
       const question = messagePublic(h.rows(id, "question")[0]!).question
       expect(question).toMatchObject({ status: "cancelled", cancelReason: "superseded" })
       expect(parseSteer(h.store.getMessage(String(h.rows(id).at(-1)!.id))?.payload ?? null)?.waiting).toBe(true)
