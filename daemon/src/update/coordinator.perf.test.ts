@@ -21,6 +21,8 @@ test("a full check-verify-decide-persist pass blocks the event loop < 5 ms", asy
     control: { autoUpdate: { enabled: true } },
   })
   const sig = Buffer.from(ed25519.sign(new TextEncoder().encode(body), key.secretKey)).toString("base64")
+  // Warm up ed25519 verification JIT before measuring steady-state event-loop lag.
+  ed25519.verify(ed25519.sign(new Uint8Array(1), key.secretKey), new Uint8Array(1), key.publicKey)
   const memFetch = (async (url: string) => new Response(String(url).endsWith(".sig") ? sig : body)) as unknown as typeof fetch
   const state = await UpdateStateStore.open(dir)
   const source = new ReleaseSource({ state, fetch: memFetch, url: "https://x.test/manifest.json", keys: [key.publicKey], log: () => {} })

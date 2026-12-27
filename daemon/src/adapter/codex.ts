@@ -2660,12 +2660,12 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
   }
 
   async function releaseRetiringWriter(conn: CodexConnection, threadId: string, ctx: AdapterContext): Promise<boolean> {
-    const retiring = [...drainingStates].map((state) => state.conn).filter((old) => old !== conn && !old.closed)
+    const retiring = [...drainingStates].filter((state) => state.conn !== conn)
     if (retiring.length === 0) return false
     const { signal, sessionId } = ctx
     if (!options.lockHolders && !resolvedBinaryCached("lsof")) {
-      lifecycleLog?.recordHandoff(options.spec.id, sessionId, "waiting", retiring[0]?.pid)
-      await waitForProcessRelease(() => retiring.every((old) => old.closed), signal)
+      lifecycleLog?.recordHandoff(options.spec.id, sessionId, "waiting", retiring[0]?.conn.pid)
+      await waitForProcessRelease(() => retiring.every((state) => !drainingStates.has(state)), signal)
       lifecycleLog?.recordHandoff(options.spec.id, sessionId, "released", conn.pid)
       return true
     }
@@ -2675,9 +2675,9 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
     let pollDelayMs = writerReleasePollMs
     while (true) {
       signal.throwIfAborted()
-      const activeRetiring = retiring.filter((old) => !old.closed)
+      const activeRetiring = retiring.filter((state) => drainingStates.has(state)).map((state) => state.conn)
       const inMemoryOwners = activeRetiring.filter(
-        (old) => old.loaded.has(threadId) || Boolean(unloading.get(old)?.has(threadId)),
+        (old) => !old.closed && (old.loaded.has(threadId) || Boolean(unloading.get(old)?.has(threadId))),
       )
       // Skip spawning lsof while retiring connections still report the thread loaded or unloading in memory.
       let owners = inMemoryOwners
@@ -2691,7 +2691,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
         owners = activeRetiring.filter((old) => pids?.includes(old.pid))
       }
       if (owners.length === 0) {
-        for (const old of retiring) unsubscribedThreads.get(old)?.delete(threadId)
+        for (const state of retiring) unsubscribedThreads.get(state.conn)?.delete(threadId)
         if (waited) lifecycleLog?.recordHandoff(options.spec.id, sessionId, "released", conn.pid)
         return waited
       }
@@ -2700,8 +2700,9 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
         waited = true
       }
       for (const old of owners) {
+        if (old.closed || stateByConn.get(old)?.closing) continue
         if (turns.get(threadId)?.conn === old || lateAsks.get(threadId)?.some((ask) => ask.conn === old)) continue
-        if (claimedByAnother(old, threadId, {}) || stateByConn.get(old)?.closing) continue
+        if (claimedByAnother(old, threadId, {})) continue
         await waitUntilSettledOrAbort(unloadThread(old, threadId), signal)
         signal.throwIfAborted()
       }

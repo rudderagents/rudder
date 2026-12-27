@@ -60,7 +60,7 @@ function discoverTests(dirName: string): string[] {
   return results
 }
 
-function runCommand(label: string, args: string[]): void {
+function runCommand(label: string, args: string[], failures?: string[]): void {
   console.log(`\n==> ${label}`)
   const result = Bun.spawnSync(args, {
     cwd: rootDir,
@@ -70,22 +70,24 @@ function runCommand(label: string, args: string[]): void {
   })
   if (result.exitCode !== 0) {
     console.error(`ci-test: "${label}" failed with exit code ${result.exitCode}`)
+    if (failures) {
+      failures.push(`${label} (exit ${result.exitCode})`)
+      return
+    }
     process.exit(result.exitCode || 1)
   }
 }
 
-function runBatches(label: string, files: string[], batchSize: number): void {
+function runBatches(label: string, files: string[], batchSize: number, failures: string[]): void {
   const totalBatches = Math.ceil(files.length / batchSize)
   for (let i = 0; i < files.length; i += batchSize) {
     const batch = files.slice(i, i + batchSize)
     const index = Math.floor(i / batchSize) + 1
-    runCommand(`${label} batch ${index}/${totalBatches} (${batch.length} files)`, [
-      "bun",
-      "test",
-      "--timeout",
-      TEST_TIMEOUT_MS,
-      ...batch,
-    ])
+    runCommand(
+      `${label} batch ${index}/${totalBatches} (${batch.length} files)`,
+      ["bun", "test", "--timeout", TEST_TIMEOUT_MS, ...batch],
+      failures,
+    )
   }
 }
 
@@ -111,23 +113,26 @@ validateKnownPaths()
 
 const allTests = [...discoverTests("src"), ...discoverTests("scripts")].sort()
 const perfTests = allTests.filter(isPerfTest)
+const failures: string[] = []
 
 if (suite === "linux") {
   runCommand("typecheck", ["bun", "run", "typecheck"])
   runCommand("lint", ["bun", "run", "lint"])
   const linuxTests = allTests.filter((relPath) => !MACOS_ONLY_TESTS.has(relPath) && !isPerfTest(relPath))
   console.log(`ci-test (linux): ${linuxTests.length} standard files + ${perfTests.length} isolated perf files`)
-  runBatches("linux", linuxTests, LINUX_BATCH_SIZE)
+  runBatches("linux", linuxTests, LINUX_BATCH_SIZE, failures)
   for (const perfFile of perfTests) {
-    runCommand(`perf (isolated) ${perfFile}`, ["bun", "test", "--timeout", TEST_TIMEOUT_MS, perfFile])
+    runCommand(`perf (isolated) ${perfFile}`, ["bun", "test", "--timeout", TEST_TIMEOUT_MS, perfFile], failures)
   }
 } else {
   const macTests = [...new Set([...MACOS_ONLY_TESTS, ...MACOS_DARWIN_BRANCH_TESTS])]
     .filter((relPath) => !isPerfTest(relPath))
     .sort()
-  console.log(`ci-test (macos): ${macTests.length} macOS/Darwin files + ${perfTests.length} isolated perf files`)
-  runBatches("macos", macTests, MACOS_BATCH_SIZE)
-  for (const perfFile of perfTests) {
-    runCommand(`perf (isolated) ${perfFile}`, ["bun", "test", "--timeout", TEST_TIMEOUT_MS, perfFile])
-  }
+  console.log(`ci-test (macos): ${macTests.length} macOS/Darwin files (perf benchmarks run on linux)`)
+  runBatches("macos", macTests, MACOS_BATCH_SIZE, failures)
+}
+
+if (failures.length > 0) {
+  console.error(`\nci-test: ${failures.length} step(s) failed:\n${failures.map((item) => `  - ${item}`).join("\n")}`)
+  process.exit(1)
 }
