@@ -2209,7 +2209,10 @@ describe("task D4: pairing window & introduction token lifecycle", () => {
       expect(res.type).toBe("result")
       expect(store.deviceById(oldPhone.deviceId)?.push_token).toBeNull()
       expect(store.deviceById(newPhone.deviceId)?.device_identity).toBe(sharedId)
-      await Bun.sleep(30)
+      const dropDeadline = Date.now() + 1_000
+      while (store.liveCard(oldPhone.sessionKey) !== null && Date.now() < dropDeadline) {
+        await Bun.sleep(10)
+      }
       expect(store.liveCard(oldPhone.sessionKey)).toBeNull()
     } finally {
       started.server.stop(true)

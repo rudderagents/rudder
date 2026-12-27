@@ -1033,6 +1033,7 @@ describe("stat and the preview cache stop redoing whole-file work", () => {
           "/tmp/../etc/rudder-nonexistent-secret",
           "~/../etc/hosts",
           "~/Library/Safari/History.db",
+          "~/Library/Safari/NonExistentRudderProbe.db",
           "~/Library/Application Support/Google/Chrome/Default/Cookies",
           "../rel-escape.mp4",
         ]) {

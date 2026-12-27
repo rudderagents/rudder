@@ -177,23 +177,29 @@ function handle({ id, method, params }: Frame) {
     const promptText = (params?.prompt ?? []).map((block) => block.text).join("\n")
     hang = false
     if (promptText.includes("SILENT_DONE")) {
-      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ALL DONE" } })
       logSteps([132, 3], [15, 3])
-      return endLoop()
+      endLoop()
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ALL DONE" } })
+      return
     }
     if (promptText.includes("SILENT_HUNG")) {
       if (multiSession) {
         send({ method: "session/update", params: { sessionId: targetSession, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CUT OFF MID" } } } })
         return
       }
+      logSteps([15, 8])
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CUT OFF MID" } })
-      return logSteps([15, 8])
+      return
     }
     if (promptText.includes("HANG")) {
+      if (promptText.includes("HANG_BUSY")) {
+        logSteps([132, 3], [132, 2])
+      } else {
+        logSteps([132, 3], [15, 3])
+        endLoop()
+      }
       say("ANSWERED")
-      if (promptText.includes("HANG_BUSY")) return logSteps([132, 3], [132, 2])
-      logSteps([132, 3], [15, 3])
-      return endLoop()
+      return
     }
     if (promptText.includes("ASYNC_MAIL")) {
       const cmd = { toolCallId: "call_async", name: "run_command", kind: "execute", title: "capture", rawInput: { CommandLine: "capture", WaitMsBeforeAsync: 100 } }

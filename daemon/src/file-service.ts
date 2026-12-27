@@ -169,12 +169,12 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   }
   await warmProtectedRoots()
   assertNotProtected([candidate])
-  if (isSystemSensitivePath(candidate, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+  if (isSensitivePath(candidate, windows, cwd)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   const resolvedParent = await realpathDeepAsync(dirname(candidate)).catch(() => null)
   if (resolvedParent) {
     const resolvedCandidate = join(resolvedParent, basename(candidate))
     assertNotProtected([resolvedCandidate])
-    if (isSystemSensitivePath(resolvedCandidate, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+    if (isSensitivePath(resolvedCandidate, windows, cwd)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   }
   const linkStat = await lstat(candidate).catch(() => null)
   if (linkStat?.isSymbolicLink()) {
@@ -182,12 +182,12 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
     if (linkTarget) {
       const targetPath = isAbsolute(linkTarget) ? linkTarget : join(resolvedParent ?? dirname(candidate), linkTarget)
       assertNotProtected([targetPath])
-      if (isSystemSensitivePath(targetPath, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+      if (isSensitivePath(targetPath, windows, cwd)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
       const targetParent = await realpathDeepAsync(dirname(targetPath)).catch(() => null)
       if (targetParent) {
         const resolvedTarget = join(targetParent, basename(targetPath))
         assertNotProtected([resolvedTarget])
-        if (isSystemSensitivePath(resolvedTarget, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+        if (isSensitivePath(resolvedTarget, windows, cwd)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
       }
     }
   }
@@ -240,6 +240,11 @@ function isSystemSensitivePath(path: string, windows: boolean): boolean {
   return false
 }
 
+function isSensitivePath(path: string, windows: boolean, cwd?: string): boolean {
+  return isSystemSensitivePath(path, windows)
+    || (!(cwd && isSensitiveUserLibraryPath(cwd, windows)) && isSensitiveUserLibraryPath(path, windows))
+}
+
 export function isSensitiveUserLibraryPath(path: string, windows: boolean): boolean {
   if (windows) {
     const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase()
@@ -285,13 +290,13 @@ export async function locateReplyPicture(cwd: string, input: string, options: { 
   try {
     await warmProtectedRoots()
     assertNotProtected([input])
-    if (isSystemSensitivePath(input, windows)) throw fail(`${name} is outside the session folder`, "forbidden")
+    if (isSensitivePath(input, windows, cwd)) throw fail(`${name} is outside the session folder`, "forbidden")
     // Resolve the parent before lstat(input) so firmlinks or ancestor symlinks into protected roots
     // return forbidden without leaking whether the leaf exists.
     const resolvedParent = await realpathDeepAsync(dirname(input)).catch(() => null)
     if (resolvedParent) {
       assertNotProtected([join(resolvedParent, name)])
-      if (isSystemSensitivePath(join(resolvedParent, name), windows)) throw fail(`${name} is outside the session folder`, "forbidden")
+      if (isSensitivePath(join(resolvedParent, name), windows, cwd)) throw fail(`${name} is outside the session folder`, "forbidden")
     }
     if (!(await lstat(input)).isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
     path = await realpath(input)
@@ -299,7 +304,7 @@ export async function locateReplyPicture(cwd: string, input: string, options: { 
       throw fail(`${name} is outside the session folder`, "forbidden")
     }
     assertNotProtected([input, path])
-    if (isSystemSensitivePath(path, windows)) throw fail(`${name} is outside the session folder`, "forbidden")
+    if (isSensitivePath(path, windows, cwd)) throw fail(`${name} is outside the session folder`, "forbidden")
     const parent = dirname(path)
     anchor = { path: parent, identity: await lstat(parent) }
   } catch (error) {

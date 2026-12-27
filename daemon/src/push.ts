@@ -297,7 +297,7 @@ export function outboxDeliveryId(deviceId: string, payload: PushPayload): string
 
 /** Hands sealed payloads to the push gateway for every device that registered a ticket. */
 export class PushNotifier {
-  private readonly fetch: typeof fetch
+  readonly fetch: typeof fetch
   private readonly retryDelayMs: number
   private readonly requestTimeoutMs: number
   private readonly log: (line: string) => void

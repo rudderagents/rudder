@@ -488,11 +488,13 @@ export function startServer(options: ServerOptions) {
   }
   const live = new LiveActivityNotifier(store, {
     gateway: options.push?.gateway ?? null,
+    fetch: options.push?.fetch,
     onTicketDropped: ticketDropped,
   })
   const arbiter = new NotificationArbiter({ store, notifyPolicy })
   const card = new LiveCardNotifier(store, {
     gateway: options.push?.gateway ?? null,
+    fetch: options.push?.fetch,
     agentLabel: (agentId) => adapters.get(agentId)?.spec.label,
     machineName: () => store.getMeta("machine_name") || hostname(),
     // The phone that owns the card hears it (hello `senderId`) and starts a new one; ActivityKit caps a card at 8 hours.
