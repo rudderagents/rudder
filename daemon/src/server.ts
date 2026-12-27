@@ -2544,6 +2544,8 @@ export function startServer(options: ServerOptions) {
 
   function stopAccountDevices() {
     accountStopped = true
+    accountDevices?.stop()
+    introductions?.clearPending()
     accountDirWatcher?.close()
     accountDirWatcher = null
     syncAccountTimers()

@@ -135,6 +135,7 @@ export class AccountDevices {
   private inflight: Promise<DeviceListResult> | null = null
   private inflightEpoch = 0
   private accountEpoch = 0
+  private stopped = false
   private lastAttempt = 0
   private lastFailed = false
   private cacheSnapshot: Cache | null = null
@@ -175,6 +176,11 @@ export class AccountDevices {
       this.cacheSnapshot = null
       return null
     }
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.bumpEpoch()
   }
 
   bumpEpoch(): number {
@@ -231,6 +237,7 @@ export class AccountDevices {
   }
 
   sync(): Promise<DeviceListResult> {
+    if (this.stopped) return Promise.resolve(failed("stopped"))
     const epoch = this.accountEpoch
     if (!this.inflight || this.inflightEpoch !== epoch) {
       const run = this.run(epoch).finally(() => {
@@ -243,6 +250,7 @@ export class AccountDevices {
   }
 
   private async run(epoch: number): Promise<DeviceListResult> {
+    if (this.stopped) return failed("stopped")
     const { store, dataDir } = this.deps
     const log = this.deps.log ?? ((line: string) => console.log(line))
     if (!(await readAccountIdAsync(dataDir))) return failed("not joined")
@@ -251,7 +259,7 @@ export class AccountDevices {
     this.lastAttempt = startedAt
     const settled = () => store.devicesWithAccountMember().filter((device) => device.created_at <= startedAt)
     const result = await fetchAccountDevices(this.deps)
-    if (epoch !== this.accountEpoch || !(await readAccountIdAsync(dataDir))) {
+    if (this.stopped || epoch !== this.accountEpoch || !(await readAccountIdAsync(dataDir))) {
       return failed("account changed")
     }
     this.lastFailed = result.kind === "failed"

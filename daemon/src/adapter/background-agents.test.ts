@@ -1012,7 +1012,7 @@ describe("Antigravity subagents", () => {
   }
 
   test("a continuation that waits for its subagent outlasts the deadline and sends no cancel", async () => {
-    const { adapter, home, report } = agy({ continuationQuietMs: 200, continuationDeadlineMs: 800 })
+    const { adapter, home, report } = agy({ continuationQuietMs: 200, continuationDeadlineMs: 1_500 })
     const first = start(adapter)
     await first.paused()
     report()

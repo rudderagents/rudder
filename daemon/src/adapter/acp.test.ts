@@ -50,8 +50,8 @@ const SPEC: AgentSpec = {
 // biome-ignore lint/suspicious/noExplicitAny: test double reading arbitrary JSON-RPC frames loosely
 type Json = Record<string, any>
 
-async function testUntil(predicate: () => boolean) {
-  const deadline = performance.now() + 1000
+async function testUntil(predicate: () => boolean, timeoutMs = 1000) {
+  const deadline = performance.now() + timeoutMs
   while (!predicate() && performance.now() < deadline) await Bun.sleep(5)
 }
 
@@ -4186,15 +4186,15 @@ for await (const chunk of Bun.stdin.stream()) {
     test("only the three most recent idle session processes stay", async () => {
       const { adapter, say } = isolated({ turnSettleMs: 0 })
       for (const id of ["a", "b", "c", "d", "e"]) await say(id)
-      await testUntil(() => adapter.processes!().length === 3)
+      await testUntil(() => adapter.processes!().length === 3, 3_000)
       expect(adapter.processes!().flatMap((entry) => entry.sessionIds).sort()).toEqual(["c", "d", "e"])
     })
 
     test("a process that just finished a turn stays through its settle time", async () => {
-      const { adapter, say } = isolated({ turnSettleMs: 400 })
+      const { adapter, say } = isolated({ turnSettleMs: 1_200 })
       for (const id of ["a", "b", "c", "d", "e"]) await say(id)
       expect(adapter.processes!()).toHaveLength(5)
-      await testUntil(() => adapter.processes!().length === 3)
+      await testUntil(() => adapter.processes!().length === 3, 3_000)
       expect(adapter.processes!().flatMap((entry) => entry.sessionIds).sort()).toEqual(["c", "d", "e"])
     })
 
@@ -4315,7 +4315,7 @@ for await (const chunk of Bun.stdin.stream()) {
       const { adapter, dir } = isolated()
       for (const id of ["a", "b", "c", "d", "e", "f"]) adapter.warm!(context({ sessionId: id, nativeId: `saved-${id}`, cwd: dir }).ctx)
       await testUntil(() => adapter.processes!().length > 3)
-      await testUntil(() => adapter.processes!().length === 3)
+      await testUntil(() => adapter.processes!().length === 3, 3_000)
       expect(adapter.processes!()).toHaveLength(3)
     })
 

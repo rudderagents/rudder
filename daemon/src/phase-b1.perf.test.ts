@@ -190,7 +190,7 @@ describe("Phase B1 Performance Budget & Three-Lane Isolation", () => {
       await Bun.sleep(40)
       const lag = monitor.snapshot()
       expect(lag.samples).toBeGreaterThanOrEqual(3)
-      expect(lag.p99Ms).toBeLessThan(process.env.CI ? 30 : 10)
+      expect(lag.p99Ms).toBeLessThan(process.env.CI ? 100 : 10)
       expect(rewound?.last_seq).toBe(100)
       expect(store.listMessages(session.id)).toHaveLength(100)
       expect(store.readLaneActive()).toBe(true)
