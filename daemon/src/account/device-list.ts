@@ -253,13 +253,17 @@ export class AccountDevices {
     if (this.stopped) return failed("stopped")
     const { store, dataDir } = this.deps
     const log = this.deps.log ?? ((line: string) => console.log(line))
-    if (!(await readAccountIdAsync(dataDir))) return failed("not joined")
+    const initialAccount = await readAccountIdAsync(dataDir)
+    if (this.stopped || epoch !== this.accountEpoch) return failed("stopped")
+    if (!initialAccount) return failed("not joined")
     // A device paired while the request is in flight is missing from the answer through no fault of its own.
     const startedAt = this.now()
     this.lastAttempt = startedAt
     const settled = () => store.devicesWithAccountMember().filter((device) => device.created_at <= startedAt)
     const result = await fetchAccountDevices(this.deps)
-    if (this.stopped || epoch !== this.accountEpoch || !(await readAccountIdAsync(dataDir))) {
+    if (this.stopped || epoch !== this.accountEpoch) return failed("account changed")
+    const currentAccount = await readAccountIdAsync(dataDir)
+    if (this.stopped || epoch !== this.accountEpoch || !currentAccount) {
       return failed("account changed")
     }
     this.lastFailed = result.kind === "failed"

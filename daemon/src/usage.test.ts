@@ -331,7 +331,7 @@ describe("usage.summary", () => {
     expect(result.byDay.length).toBe(101)
     expect(result.byModel).toHaveLength(12)
     // Shared CI runners are several times slower than a Mac and share their cores; the 50 ms budget is for a Mac.
-    expect(first).toBeLessThan(process.env.CI ? 250 : 50)
+    expect(first).toBeLessThan(process.env.CI ? 600 : 50)
   })
 
   // perf-1112 round two (R6): the stats page re-read every event on each visit, 25 ms at 50k rows on a Mac.

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
@@ -1438,6 +1438,15 @@ describe("Antigravity subagents", () => {
       ...(opts.inputTokens !== undefined ? [pbB(9, pbV(2, opts.inputTokens))] : []),
       ...(opts.errors ?? []).map((err) => pbB(28, pbB(3, err))),
     )
+  let syntheticDbMtimeOffsetMs = 0
+  const flushAndBumpDbMtime = (db: Database, dbPath: string) => {
+    db.run("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+    syntheticDbMtimeOffsetMs += 10
+    const nextMs = Math.max(Date.now(), statSync(dbPath).mtimeMs) + syntheticDbMtimeOffsetMs
+    const ts = new Date(nextMs)
+    utimesSync(dbPath, ts, ts)
+  }
   const writeStep = (dbPath: string, stepType: number, status: number, metadata?: Uint8Array) => {
     const db = new Database(dbPath)
     db.run("PRAGMA busy_timeout = 2000")
@@ -1448,7 +1457,7 @@ describe("Antigravity subagents", () => {
       metadata ?? null,
     ])
     const idx = (db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id
-    db.close()
+    flushAndBumpDbMtime(db, dbPath)
     return idx
   }
   const updateStep = (dbPath: string, idx: number, status: number, metadata?: Uint8Array) => {
@@ -1456,7 +1465,7 @@ describe("Antigravity subagents", () => {
     db.run("PRAGMA busy_timeout = 2000")
     if (metadata !== undefined) db.run("UPDATE steps SET status = ?, metadata = ? WHERE idx = ?", [status, metadata, idx])
     else db.run("UPDATE steps SET status = ? WHERE idx = ?", [status, idx])
-    db.close()
+    flushAndBumpDbMtime(db, dbPath)
   }
 
   test("silent watcher streams CHECKPOINT compaction running to done with matching id and token counts", async () => {
