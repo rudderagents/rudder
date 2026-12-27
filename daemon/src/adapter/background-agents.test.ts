@@ -4,6 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createAcpAdapter } from "./acp"
+import { _setSilentWatchMsForTest } from "./acp/dialects/antigravity"
+import { AntigravityProcessLogReader } from "./acp/dialects/antigravity-process-log"
 import { createCodexAdapter } from "./codex"
 import { BUILTIN_AGENTS } from "./index"
 import { CodexChildren } from "./codex-children"
@@ -658,7 +660,7 @@ describe("the session while a subagent outlives the speech", () => {
 })
 
 describe("Antigravity subagents", () => {
-  function agy(extra: { continuationQuietMs?: number; continuationDeadlineMs?: number; idleCloseMs?: number; diskVersion?: () => string; unansweredPromptCheckMs?: number } = {}, env: string[] = []) {
+  function agy(extra: { continuationQuietMs?: number; continuationDeadlineMs?: number; idleCloseMs?: number; diskVersion?: () => string; unansweredPromptCheckMs?: number; sessionProcess?: boolean } = {}, env: string[] = []) {
     const home = mkdtempSync(join(tmpdir(), "rudder-agy-home-"))
     const before = process.env.HOME
     process.env.HOME = home
@@ -759,6 +761,96 @@ describe("Antigravity subagents", () => {
       now = realNow()
       spy.mockRestore()
     }
+  }, 20_000)
+
+  test("progressedAt ignores USER_INPUT (14), ERROR_MESSAGE (17), and SYSTEM_MESSAGE (101) steps and emits preserveQuietSince retries", async () => {
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const identity = { sessionId: "s1", turnId: "t", generation: 0, agentId: "antigravity" }
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const path = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+
+    const appendStep = (stepType: number, status = 3) => {
+      const db = new Database(path)
+      db.run("INSERT INTO steps (step_type, status, step_payload) VALUES (?, ?, ?)", [stepType, status, new Uint8Array(12)])
+      db.run("PRAGMA wal_checkpoint(TRUNCATE)")
+      db.close()
+      for (const suffix of ["-wal", "-shm"]) rmSync(`${path}${suffix}`, { force: true })
+    }
+
+    // Seed mark and establish a baseline real progress timestamp.
+    expect(await adapter.progressedAt!(identity)).toBeUndefined()
+    appendStep(132)
+    const t0 = await adapter.progressedAt!(identity)
+    expect(typeof t0).toBe("number")
+    await Bun.sleep(20)
+
+    // USER_INPUT (14) written by a new prompt must not look like model progress.
+    appendStep(14)
+    expect(await adapter.progressedAt!(identity)).toBe(t0)
+    await Bun.sleep(20)
+
+    // ERROR_MESSAGE (17) must not advance progress, and emits retrying attempt 1 with preserveQuietSince.
+    appendStep(17)
+    expect(await adapter.progressedAt!(identity)).toBe(t0)
+    expect(run.events.filter((e) => e.type === "retry")).toEqual([
+      { type: "retry", attempt: 1, delayMs: 330_000, preserveQuietSince: true },
+    ])
+    await Bun.sleep(20)
+
+    // SYSTEM_MESSAGE (101, e.g. Stop hook block) must neither advance progress nor break the error streak or double-emit.
+    appendStep(101)
+    expect(await adapter.progressedAt!(identity)).toBe(t0)
+    expect(run.events.filter((e) => e.type === "retry")).toHaveLength(1)
+    await Bun.sleep(20)
+
+    // Second ERROR_MESSAGE (17) increments attempt to 2 without moving progressedAt.
+    appendStep(17)
+    expect(await adapter.progressedAt!(identity)).toBe(t0)
+    expect(run.events.filter((e) => e.type === "retry")).toEqual([
+      { type: "retry", attempt: 1, delayMs: 330_000, preserveQuietSince: true },
+      { type: "retry", attempt: 2, delayMs: 330_000, preserveQuietSince: true },
+    ])
+    await Bun.sleep(20)
+
+    // Real PLANNER_RESPONSE (15) and CHECKPOINT (23) steps still advance progressedAt.
+    appendStep(15)
+    const t1 = await adapter.progressedAt!(identity)
+    expect(t1).toBeGreaterThan(t0!)
+    await Bun.sleep(20)
+    appendStep(23)
+    const t2 = await adapter.progressedAt!(identity)
+    expect(t2).toBeGreaterThan(t1!)
+
+    // Leave trailing ERROR_MESSAGE steps on the prior turn and confirm a new turn ignores stale errors <= startStep.
+    appendStep(17)
+    appendStep(17)
+    run.abort.abort()
+    await run.done.catch(() => {})
+
+    const next = start(adapter, { nativeId: run.nativeId() }, "PING")
+    await until(() => next.texts().includes("PING"))
+    expect(await adapter.progressedAt!(identity)).toBe(t2)
+    expect(next.events.filter((e) => e.type === "retry")).toEqual([])
+    // Leave an unpolled PLANNER_RESPONSE (15) + trailing ERROR_MESSAGE (17) at the end of `next` before ending it.
+    appendStep(15)
+    appendStep(17)
+    next.abort.abort()
+    await next.done.catch(() => {})
+
+    // On the next turn, beforeTurn must sync marks to the pre-turn baseline so the very first progressedAt poll does not
+    // treat the prior turn's unpolled PLANNER_RESPONSE as new progress, USER_INPUT breaks the prior error streak, and attempt 1 emits immediately.
+    const third = start(adapter, { nativeId: run.nativeId() }, "PING")
+    await until(() => third.texts().includes("PING"))
+    appendStep(14)
+    appendStep(101)
+    appendStep(17)
+    expect(await adapter.progressedAt!(identity)).toBe(t2)
+    expect(third.events.filter((e) => e.type === "retry")).toEqual([
+      { type: "retry", attempt: 1, delayMs: 330_000, preserveQuietSince: true },
+    ])
+    third.abort.abort()
+    await third.done.catch(() => {})
   }, 20_000)
 
   test("a subagent the last process took down is not counted by the next one", async () => {
@@ -1179,6 +1271,360 @@ describe("Antigravity subagents", () => {
       tasks: [{ kind: "command", title: "Check build", status: "done" }],
     })
     expect(run.texts()).toEqual(["SCHEDULED", "\n\nFIRED"])
+  }, 20_000)
+
+  const encVarint = (value: number): number[] => {
+    const bytes: number[] = []
+    let v = value
+    while (v >= 0x80) {
+      bytes.push((v % 128) | 0x80)
+      v = Math.floor(v / 128)
+    }
+    bytes.push(v)
+    return bytes
+  }
+  const pbV = (field: number, value: number) => new Uint8Array([...encVarint(field * 8), ...encVarint(value)])
+  const pbB = (field: number, data: Uint8Array | string) => {
+    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data
+    return new Uint8Array([...encVarint(field * 8 + 2), ...encVarint(bytes.length), ...bytes])
+  }
+  const joinPb = (...chunks: Uint8Array[]) => {
+    const out = new Uint8Array(chunks.reduce((sum, c) => sum + c.length, 0))
+    let at = 0
+    for (const c of chunks) {
+      out.set(c, at)
+      at += c.length
+    }
+    return out
+  }
+  const stepMeta = (opts: { createdSec?: number; inputTokens?: number; errors?: string[] }) =>
+    joinPb(
+      ...(opts.createdSec !== undefined ? [pbB(1, pbV(1, opts.createdSec))] : []),
+      ...(opts.inputTokens !== undefined ? [pbB(9, pbV(2, opts.inputTokens))] : []),
+      ...(opts.errors ?? []).map((err) => pbB(28, pbB(3, err))),
+    )
+  const writeStep = (dbPath: string, stepType: number, status: number, metadata?: Uint8Array) => {
+    const db = new Database(dbPath)
+    db.run("PRAGMA busy_timeout = 2000")
+    db.run("INSERT INTO steps (step_type, status, step_payload, metadata) VALUES (?, ?, ?, ?)", [
+      stepType,
+      status,
+      new Uint8Array(12),
+      metadata ?? null,
+    ])
+    const idx = (db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id
+    db.close()
+    return idx
+  }
+  const updateStep = (dbPath: string, idx: number, status: number, metadata?: Uint8Array) => {
+    const db = new Database(dbPath)
+    db.run("PRAGMA busy_timeout = 2000")
+    if (metadata !== undefined) db.run("UPDATE steps SET status = ?, metadata = ? WHERE idx = ?", [status, metadata, idx])
+    else db.run("UPDATE steps SET status = ? WHERE idx = ?", [status, idx])
+    db.close()
+  }
+
+  test("silent watcher streams CHECKPOINT compaction running to done with matching id and token counts", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+
+    const cpIdx = writeStep(dbPath, 23, 2, stepMeta({ createdSec: 1_798_186_587, inputTokens: 614_748 }))
+    await until(() => run.events.some((e) => e.type === "compaction" && e.state === "running"), 3_000)
+    const started = run.events.find((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction" && e.state === "running")!
+    expect(started).toMatchObject({
+      state: "running",
+      trigger: "auto",
+      startedAt: 1_798_186_587_000,
+      tokensBefore: 614_748,
+    })
+
+    updateStep(dbPath, cpIdx, 3)
+    writeStep(dbPath, 15, 3, stepMeta({ inputTokens: 36_711 }))
+    await until(() => run.events.some((e) => e.type === "compaction" && e.state === "done"), 3_000)
+    const ended = run.events.find((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction" && e.state === "done")!
+    expect(ended).toMatchObject({
+      id: started.id,
+      state: "done",
+      trigger: "auto",
+      tokensBefore: 614_748,
+      tokensAfter: 36_711,
+    })
+    run.abort.abort()
+    await run.done.catch(() => {})
+  }, 20_000)
+
+  test("CallWithRetry mid-compaction emits retry and progressedAt does not wipe it via double-counted CHECKPOINT", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const identity = { sessionId: "s1", turnId: "t", generation: 0, agentId: "antigravity" }
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+    const pid = adapter.processes!()[0]!.pid
+    const logDir = join(home, ".gemini/antigravity-cli/log")
+    mkdirSync(logDir, { recursive: true })
+    const pidLog = join(logDir, `acp-server-20261225_161019-${pid}.log`)
+    writeFileSync(pidLog, "")
+
+    // Establish pre-compaction progress baseline.
+    expect(await adapter.progressedAt!(identity)).toBeUndefined()
+    writeStep(dbPath, 132, 3)
+    const baselineAt = await adapter.progressedAt!(identity)
+    expect(typeof baselineAt).toBe("number")
+    await Bun.sleep(20)
+
+    // Silent watcher emits running compaction and syncs marks so the CHECKPOINT is not double-counted later.
+    writeStep(dbPath, 23, 2, stepMeta({ createdSec: 1_798_186_587, inputTokens: 614_748 }))
+    await until(() => run.events.some((e) => e.type === "compaction" && e.state === "running"), 3_000)
+
+    // Append a transport-level CallWithRetry line (no ERROR_MESSAGE row in SQLite).
+    appendFileSync(
+      pidLog,
+      'I1225 16:19:00.765108 2848 retry.go:64] CallWithRetry: attempt 1 failed (write: broken pipe), retrying in 1s\n',
+    )
+    await until(() => run.events.some((e) => e.type === "retry"), 8_000)
+    expect(run.events.filter((e) => e.type === "retry")).toEqual([
+      { type: "retry", attempt: 1, delayMs: 330_000, reason: "write: broken pipe", preserveQuietSince: true },
+    ])
+
+    // Subsequent progressedAt polls must not advance past baselineAt (which would clear the retry banner).
+    expect(await adapter.progressedAt!(identity)).toBe(baselineAt)
+    await Bun.sleep(20)
+    expect(await adapter.progressedAt!(identity)).toBe(baselineAt)
+    run.abort.abort()
+    await run.done.catch(() => {})
+  }, 20_000)
+
+  test("aborting mid-compaction emits closing compaction done event with matching id", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+
+    writeStep(dbPath, 23, 2, stepMeta({ createdSec: 1_798_186_587, inputTokens: 614_748 }))
+    await until(() => run.events.some((e) => e.type === "compaction" && e.state === "running"), 3_000)
+    run.abort.abort()
+    await run.done.catch(() => {})
+
+    const compactions = run.events.filter((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction")
+    expect(compactions).toHaveLength(2)
+    expect(compactions[0]!.state).toBe("running")
+    expect(compactions[1]).toMatchObject({ id: compactions[0]!.id, state: "done", trigger: "auto" })
+  }, 20_000)
+
+  test("closes running compaction immediately when ACP thought or message output arrives", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home, report } = agy({ unansweredPromptCheckMs: 60_000 })
+    const run = start(adapter, {}, "STUCK")
+    await until(() => run.texts().includes("STARTED"))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+
+    writeStep(dbPath, 23, 2, stepMeta({ createdSec: 1_798_186_587, inputTokens: 614_748 }))
+    await adapter.progressedAt!({ sessionId: "s1", turnId: "t", generation: 0, agentId: "antigravity" })
+    await until(() => run.events.some((e) => e.type === "compaction" && e.state === "running"), 3_000)
+    const started = run.events.find((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction" && e.state === "running")!
+
+    // Trigger fake agy to emit "\n\nBETA" without marking step 23 DONE in SQLite.
+    report()
+    await until(() => run.texts().some((text) => text.includes("BETA")), 5_000)
+    const compactions = run.events.filter((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction")
+    expect(compactions).toHaveLength(2)
+    expect(compactions[1]).toMatchObject({ id: started.id, state: "done", trigger: "auto" })
+    run.abort.abort()
+    await run.done.catch(() => {})
+  }, 20_000)
+
+  test("Turn 2 ignores stale completed CHECKPOINT and prior CallWithRetry lines from Turn 1", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const first = start(adapter, {}, "SILENT_HUNG")
+    await until(() => first.texts().some((text) => text.includes("CUT OFF MID")))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${first.nativeId()}.db`)
+    const pid = adapter.processes!()[0]!.pid
+    const logDir = join(home, ".gemini/antigravity-cli/log")
+    mkdirSync(logDir, { recursive: true })
+    writeFileSync(
+      join(logDir, `acp-server-20261225_161019-${pid}.log`),
+      "I1225 16:15:00.000000 1 retry.go:64] CallWithRetry: attempt 2 failed (old turn retry), retrying in 2s\n",
+    )
+    writeStep(dbPath, 23, 3, stepMeta({ inputTokens: 614_748 }))
+    first.abort.abort()
+    await first.done.catch(() => {})
+
+    const second = start(adapter, { nativeId: first.nativeId() }, "SILENT_HUNG")
+    await until(() => second.texts().some((text) => text.includes("CUT OFF MID")))
+    await Bun.sleep(200)
+    expect(second.events.filter((e) => e.type === "compaction")).toEqual([])
+    expect(second.events.filter((e) => e.type === "retry")).toEqual([])
+    second.abort.abort()
+    await second.done.catch(() => {})
+  }, 20_000)
+
+  test("falls back to active-step metadata field 28 retries and skips DONE steps", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+
+    const prIdx = writeStep(dbPath, 15, 2, stepMeta({ errors: ["stream idle timeout"] }))
+    await until(() => run.events.some((e) => e.type === "retry"), 3_000)
+    expect(run.events.filter((e) => e.type === "retry")).toEqual([
+      { type: "retry", attempt: 1, delayMs: 330_000, preserveQuietSince: true },
+    ])
+    updateStep(dbPath, prIdx, 3)
+    run.abort.abort()
+    await run.done.catch(() => {})
+
+    const next = start(adapter, { nativeId: run.nativeId() }, "SILENT_HUNG")
+    await until(() => next.texts().some((text) => text.includes("CUT OFF MID")))
+    await Bun.sleep(200)
+    expect(next.events.filter((e) => e.type === "retry")).toEqual([])
+    next.abort.abort()
+    await next.done.catch(() => {})
+  }, 20_000)
+
+  test("silent watcher skips disk polls while streaming and stops after cleanupTurn", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const pollSpy = spyOn(AntigravityProcessLogReader.prototype, "poll")
+    cleanups.push(() => pollSpy.mockRestore())
+    const { adapter } = agy({ unansweredPromptCheckMs: 60_000 })
+    const run = start(adapter, {}, "FG_CMD")
+    await run.done
+    const callsAtEnd = pollSpy.mock.calls.length
+    expect(callsAtEnd).toBe(0)
+    await Bun.sleep(150)
+    expect(pollSpy.mock.calls.length).toBe(callsAtEnd)
+  }, 20_000)
+
+  test("skips per-PID CallWithRetry polling when multiple sessions share one process", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ sessionProcess: false, unansweredPromptCheckMs: 60_000 }, ["AGY_MULTI_SESSION=1"])
+    const run1 = start(adapter, { sessionId: "s1" }, "SILENT_HUNG")
+    const run2 = start(adapter, { sessionId: "s2" }, "SILENT_HUNG")
+    await until(() => run1.texts().some((text) => text.includes("CUT OFF MID")) && run2.texts().some((text) => text.includes("CUT OFF MID")))
+    expect(adapter.processes!().length).toBe(1)
+    const pid = adapter.processes!()[0]!.pid
+    const logDir = join(home, ".gemini/antigravity-cli/log")
+    mkdirSync(logDir, { recursive: true })
+    writeFileSync(
+      join(logDir, `acp-server-20261225_161019-${pid}.log`),
+      "I1225 16:19:00.765108 2848 retry.go:64] CallWithRetry: attempt 1 failed (write: broken pipe), retrying in 1s\n",
+    )
+    await Bun.sleep(250)
+    expect(run1.events.filter((e) => e.type === "retry")).toEqual([])
+    expect(run2.events.filter((e) => e.type === "retry")).toEqual([])
+    run1.abort.abort()
+    run2.abort.abort()
+    await Promise.all([run1.done.catch(() => {}), run2.done.catch(() => {})])
+  }, 20_000)
+
+  test("progressedAt-first poll on retry-induced mark change returns baselineAt instead of wiping retry banner", async () => {
+    _setSilentWatchMsForTest([60_000])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const identity = { sessionId: "s1", turnId: "t", generation: 0, agentId: "antigravity" }
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+
+    expect(await adapter.progressedAt!(identity)).toBeUndefined()
+    const prIdx = writeStep(dbPath, 15, 2)
+    const baselineAt = await adapter.progressedAt!(identity)
+    expect(typeof baselineAt).toBe("number")
+    await Bun.sleep(20)
+
+    updateStep(dbPath, prIdx, 2, stepMeta({ errors: ["stream idle timeout"] }))
+    const afterRetryAt = await adapter.progressedAt!(identity)
+    expect(run.events.filter((e) => e.type === "retry")).toEqual([
+      { type: "retry", attempt: 1, delayMs: 330_000, preserveQuietSince: true },
+    ])
+    expect(afterRetryAt).toBe(baselineAt)
+    run.abort.abort()
+    await run.done.catch(() => {})
+  }, 20_000)
+
+  test("emits CallWithRetry written after per-PID log truncation even when new offset is smaller", async () => {
+    _setSilentWatchMsForTest([30, 40, 50])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home } = agy({ unansweredPromptCheckMs: 60_000 })
+    const run = start(adapter, {}, "SILENT_HUNG")
+    await until(() => run.texts().some((text) => text.includes("CUT OFF MID")))
+    const pid = adapter.processes!()[0]!.pid
+    const logDir = join(home, ".gemini/antigravity-cli/log")
+    mkdirSync(logDir, { recursive: true })
+    const pidLog = join(logDir, `acp-server-20261225_161019-${pid}.log`)
+    writeFileSync(pidLog, "")
+
+    appendFileSync(
+      pidLog,
+      `${"z".repeat(400)}\nI1225 16:19:00.000000 1 retry.go:64] CallWithRetry: attempt 1 failed (first pipe), retrying in 1s\n`,
+    )
+    await until(() => run.events.filter((e) => e.type === "retry").length >= 1, 8_000)
+
+    writeFileSync(
+      pidLog,
+      "I1225 16:20:00.000000 1 retry.go:64] CallWithRetry: attempt 2 failed (after rotate), retrying in 2s\n",
+    )
+    await until(() => run.events.some((e) => e.type === "retry" && e.reason === "after rotate"), 8_000)
+    expect(run.events.filter((e) => e.type === "retry").at(-1)).toMatchObject({
+      type: "retry",
+      attempt: 2,
+      reason: "after rotate",
+      preserveQuietSince: true,
+    })
+    run.abort.abort()
+    await run.done.catch(() => {})
+  }, 20_000)
+
+  test("streaming chunk does not trigger ghost retry from same active step metadata field 28", async () => {
+    _setSilentWatchMsForTest([60_000])
+    cleanups.push(() => _setSilentWatchMsForTest())
+    const { adapter, home, report } = agy({ unansweredPromptCheckMs: 60_000 })
+    const identity = { sessionId: "s1", turnId: "t", generation: 0, agentId: "antigravity" }
+    const run = start(adapter, {}, "STUCK")
+    await until(() => run.texts().includes("STARTED"))
+    const dbPath = join(home, ".gemini/antigravity-cli/conversations", `${run.nativeId()}.db`)
+    const pid = adapter.processes!()[0]!.pid
+    const logDir = join(home, ".gemini/antigravity-cli/log")
+    mkdirSync(logDir, { recursive: true })
+    const pidLog = join(logDir, `acp-server-20261225_161019-${pid}.log`)
+    writeFileSync(pidLog, "")
+    const prIdx = writeStep(dbPath, 15, 2)
+    await adapter.progressedAt!(identity)
+
+    appendFileSync(
+      pidLog,
+      "I1225 16:19:00.000000 1 retry.go:64] CallWithRetry: attempt 1 failed (transient reset), retrying in 1s\n",
+    )
+    const deadline = Date.now() + 8_000
+    while (!run.events.some((e) => e.type === "retry")) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for initial retry")
+      await adapter.progressedAt!(identity)
+      await Bun.sleep(100)
+    }
+    expect(run.events.filter((e) => e.type === "retry")).toHaveLength(1)
+
+    // Streaming output arrives, then pauses while the same active step still carries its historical field 28 error.
+    report()
+    await until(() => run.texts().some((text) => text.includes("BETA")), 5_000)
+    updateStep(dbPath, prIdx, 2, stepMeta({ errors: ["transient reset"] }))
+    await adapter.progressedAt!(identity)
+    expect(run.events.filter((e) => e.type === "retry")).toHaveLength(1)
+    run.abort.abort()
+    await run.done.catch(() => {})
   }, 20_000)
 })
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -1073,5 +1073,249 @@ await new Promise(() => {});
     adapter.forgetDetect!()
     const cleared = await adapter.listModels!()
     expect(cleared.some((m) => m.isDefault)).toBe(false)
+  })
+
+  test("listCommands discovers project/user skills and commands, coalesces concurrent probes, reuses live pool, and executes slash commands", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-oc-skills-")))
+    dirs.push(dir)
+    const projA = join(dir, "projA")
+    const projB = join(dir, "projB")
+    const fakeHome = join(dir, "home")
+    mkdirSync(projB, { recursive: true })
+    mkdirSync(join(projA, ".opencode", "commands"), { recursive: true })
+    writeFileSync(join(projA, ".opencode", "commands", "mycmd.md"), "---\ndescription: My cmd\n---\nbody")
+    mkdirSync(join(projA, ".opencode", "skills", "proj-sk"), { recursive: true })
+    writeFileSync(join(projA, ".opencode", "skills", "proj-sk", "SKILL.md"), "---\nname: proj-sk\ndescription: Proj skill\n---\n")
+    mkdirSync(join(fakeHome, ".config", "opencode", "commands"), { recursive: true })
+    writeFileSync(join(fakeHome, ".config", "opencode", "commands", "ucmd.md"), "---\ndescription: User cmd\n---\nbody")
+    const prevXdg = process.env.XDG_CONFIG_HOME
+    process.env.XDG_CONFIG_HOME = join(fakeHome, ".config")
+
+    const spawnCountFile = join(dir, "spawns.txt")
+    const reqLogFile = join(dir, "reqs.jsonl")
+    const skillStatusFile = join(dir, "skill-status.txt")
+    writeFileSync(spawnCountFile, "0")
+    writeFileSync(reqLogFile, "")
+    writeFileSync(skillStatusFile, "200")
+    const serverScript = join(dir, "fake-oc-commands.ts")
+    writeFileSync(
+      serverScript,
+      `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const spawnCountFile = ${JSON.stringify(spawnCountFile)};
+const reqLogFile = ${JSON.stringify(reqLogFile)};
+const skillStatusFile = ${JSON.stringify(skillStatusFile)};
+const projA = ${JSON.stringify(projA)};
+const fakeHome = ${JSON.stringify(fakeHome)};
+writeFileSync(spawnCountFile, String(Number(readFileSync(spawnCountFile, "utf8")) + 1));
+let sseController: ReadableStreamDefaultController<Uint8Array> | undefined;
+const enc = new TextEncoder();
+const emit = (type: string, properties: unknown) => {
+  sseController?.enqueue(enc.encode("data: " + JSON.stringify({ type, properties }) + "\\n\\n"));
+};
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(req) {
+    const url = new URL(req.url);
+    const bodyText = req.method === "POST" || req.method === "PATCH" ? await req.text() : "";
+    appendFileSync(reqLogFile, JSON.stringify({ method: req.method, path: url.pathname, search: url.search, dir: decodeURIComponent(req.headers.get("x-opencode-directory") ?? ""), body: bodyText ? JSON.parse(bodyText) : undefined }) + "\\n");
+    if (url.pathname === "/global/health") return Response.json({ healthy: true, version: "1.14.19" });
+    if (url.pathname === "/event") {
+      return new Response(new ReadableStream({
+        start(c) {
+          sseController = c;
+          c.enqueue(enc.encode("data: " + JSON.stringify({ type: "server.connected", properties: {} }) + "\\n\\n"));
+        },
+        cancel() { sseController = undefined; },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }
+    if (url.pathname === "/command") {
+      const target = url.searchParams.get("directory") ?? "";
+      if (target.endsWith("projB")) return Response.json([{ name: "bcmd", source: "command", description: "B cmd" }]);
+      await Bun.sleep(40);
+      return Response.json([
+        { name: "mycmd", source: "command", description: "My cmd" },
+        { name: "ucmd", source: "command", description: "User cmd" },
+        { name: "proj-sk", source: "skill", description: "Proj skill" },
+        { name: "builtin-sk", source: "skill", description: "Builtin skill" },
+        { name: "srv:tool", source: "mcp", description: "MCP cmd" },
+        { name: "failcmd", source: "command", description: "Fail cmd" },
+      ]);
+    }
+    if (url.pathname === "/skill") {
+      if (readFileSync(skillStatusFile, "utf8").trim() === "404") return new Response("missing", { status: 404 });
+      return Response.json([
+        { name: "proj-sk", location: projA + "/.opencode/skills/proj-sk/SKILL.md" },
+        { name: "builtin-sk", location: "<built-in>" },
+      ]);
+    }
+    if (url.pathname === "/session" && req.method === "POST") return Response.json({ id: "ses_cmd" });
+    if (url.pathname === "/session/ses_cmd" && req.method === "PATCH") return Response.json({});
+    if (url.pathname === "/session/ses_cmd/prompt_async") {
+      const parsed = JSON.parse(bodyText);
+      queueMicrotask(() => {
+        emit("message.updated", { sessionID: "ses_cmd", info: { id: parsed.messageID, role: "user", sessionID: "ses_cmd" } });
+        emit("message.updated", { sessionID: "ses_cmd", info: { id: "ast_1", role: "assistant", parentID: parsed.messageID, sessionID: "ses_cmd" } });
+        emit("session.status", { sessionID: "ses_cmd", status: { type: "idle" } });
+      });
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === "/session/ses_cmd/command") {
+      const parsed = JSON.parse(bodyText);
+      if (parsed.command === "failcmd") return new Response("cmd boom", { status: 400 });
+      queueMicrotask(() => {
+        emit("message.updated", { sessionID: "ses_cmd", info: { id: parsed.messageID, role: "user", sessionID: "ses_cmd" } });
+        emit("message.updated", { sessionID: "ses_cmd", info: { id: "ast_2", role: "assistant", parentID: parsed.messageID, sessionID: "ses_cmd" } });
+        emit("session.status", { sessionID: "ses_cmd", status: { type: "idle" } });
+      });
+      return Response.json({ info: { id: "ast_2", role: "assistant", parentID: parsed.messageID }, parts: [] });
+    }
+    if (url.pathname === "/session/status") return Response.json({ ses_cmd: { type: "idle" } });
+    return Response.json({});
+  },
+});
+console.log("opencode server listening on http://127.0.0.1:" + server.port);
+await new Promise(() => {});
+`,
+    )
+    const adapter = createOpencodeAdapter({ spec, command: [process.execPath, serverScript] })
+    adapters.push(adapter)
+    try {
+      // Concurrent cold calls coalesce onto 1 temp server.
+      const [first, second] = await Promise.all([adapter.listCommands!(projA), adapter.listCommands!(projA)])
+      expect(first).toEqual(second)
+      expect(Number(readFileSync(spawnCountFile, "utf8"))).toBe(1)
+      expect(first).toEqual([
+        { name: "builtin-sk", insert: "/builtin-sk", kind: "skill", description: "Builtin skill", source: "agent" },
+        { name: "failcmd", insert: "/failcmd", kind: "command", description: "Fail cmd", source: "agent" },
+        { name: "mycmd", insert: "/mycmd", kind: "command", description: "My cmd", source: "project" },
+        { name: "proj-sk", insert: "/proj-sk", kind: "skill", description: "Proj skill", source: "project" },
+        { name: "srv:tool", insert: "/srv:tool", kind: "command", description: "MCP cmd", source: "plugin:srv" },
+        { name: "ucmd", insert: "/ucmd", kind: "command", description: "User cmd", source: "user" },
+      ])
+
+      // HTTP 404 on /skill degrades gracefully.
+      writeFileSync(skillStatusFile, "404")
+      const fallback = (await adapter.listCommands!(projA))!
+      expect(fallback.find((c) => c.name === "proj-sk")?.source).toBe("agent")
+      expect(Number(readFileSync(spawnCountFile, "utf8"))).toBe(2)
+
+      // Ordinary prompt sends zero GET /command requests.
+      writeFileSync(reqLogFile, "")
+      const events: AgentEvent[] = []
+      const ctx: AdapterContext = {
+        sessionId: "s-cmd",
+        cwd: projA,
+        model: "deepseek/flash",
+        effort: "high",
+        permissionMode: "ask",
+        signal: new AbortController().signal,
+        emit: (e) => {
+          events.push(e)
+        },
+        askPermission: async () => null,
+        askQuestion: async () => null,
+      }
+      await adapter.reply("hello world", ctx)
+      const normalReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      expect(normalReqs.some((r) => r.path === "/command")).toBe(false)
+      expect(normalReqs.some((r) => r.path.endsWith("/prompt_async"))).toBe(true)
+
+      // Foreign directory uses an isolated temp server instead of risking poisoning projA's live pool.
+      const beforeForeign = Number(readFileSync(spawnCountFile, "utf8"))
+      const bList = (await adapter.listCommands!(projB))!
+      expect(bList.map((c) => c.name)).toEqual(["bcmd"])
+      expect(Number(readFileSync(spawnCountFile, "utf8"))).toBe(beforeForeign + 1)
+      expect(adapter.hasLiveProcess!()).toBe(true)
+
+      // Exact directory reuses the live pool without spawning another server.
+      const beforeExact = Number(readFileSync(spawnCountFile, "utf8"))
+      const aAgain = (await adapter.listCommands!(projA))!
+      expect(aAgain.find((c) => c.name === "mycmd")?.source).toBe("project")
+      expect(Number(readFileSync(spawnCountFile, "utf8"))).toBe(beforeExact)
+
+      // Path starting with `/` does not query GET /command.
+      writeFileSync(reqLogFile, "")
+      await adapter.reply("/usr/local/bin/tool explain", { ...ctx, nativeId: "ses_cmd" })
+      const pathReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      expect(pathReqs.some((r) => r.path === "/command")).toBe(false)
+      expect(pathReqs.some((r) => r.path.endsWith("/prompt_async"))).toBe(true)
+
+      // Unknown slash command hits pool.knownCommands primed by listCommands, then refreshes after TTL and falls back to prompt_async.
+      writeFileSync(reqLogFile, "")
+      await adapter.reply("/unknown arg", { ...ctx, nativeId: "ses_cmd" })
+      const cachedUnknownReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      expect(cachedUnknownReqs.some((r) => r.path === "/command")).toBe(false)
+      expect(cachedUnknownReqs.some((r) => r.path.endsWith("/prompt_async"))).toBe(true)
+
+      writeFileSync(reqLogFile, "")
+      const origNowUnknown = Date.now
+      Date.now = () => origNowUnknown() + 31_000
+      try {
+        await adapter.reply("/unknown expired", { ...ctx, nativeId: "ses_cmd" })
+      } finally {
+        Date.now = origNowUnknown
+      }
+      const unknownReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      expect(unknownReqs.some((r) => r.path === "/command")).toBe(true)
+      expect(unknownReqs.some((r) => r.path.endsWith("/prompt_async"))).toBe(true)
+
+      // Known slash command runs POST /session/{id}/command with expected payload.
+      writeFileSync(reqLogFile, "")
+      await adapter.reply("/mycmd hello arg", { ...ctx, nativeId: "ses_cmd" })
+      const cmdReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      const cmdPost = cmdReqs.find((r) => r.path === "/session/ses_cmd/command")
+      expect(cmdPost?.body).toMatchObject({
+        command: "mycmd",
+        arguments: "hello arg",
+        agent: "build",
+        model: "deepseek/flash",
+        variant: "high",
+      })
+      expect(cmdPost?.body?.messageID).toMatch(/^msg_/)
+
+      // Command HTTP error fails the turn without poisoning the live pool.
+      await expect(adapter.reply("/failcmd", { ...ctx, nativeId: "ses_cmd" })).rejects.toThrow("cmd boom")
+      expect(adapter.hasLiveProcess!()).toBe(true)
+
+      // Aborting before/during GET /command does not poison the pool or fall through to prompt_async.
+      writeFileSync(reqLogFile, "")
+      const abortCtl = new AbortController()
+      abortCtl.abort()
+      await expect(adapter.reply("/mycmd after-abort", { ...ctx, nativeId: "ses_cmd", signal: abortCtl.signal })).rejects.toThrow()
+      const abortReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      expect(abortReqs.some((r) => r.path.endsWith("/prompt_async"))).toBe(false)
+      expect(adapter.hasLiveProcess!()).toBe(true)
+
+      // Mid-flight abort while GET /command is pending (after 30s TTL expires) ends interrupted without poisoning the pool or sending prompt_async.
+      writeFileSync(reqLogFile, "")
+      const midEvents: AgentEvent[] = []
+      const origNow = Date.now
+      Date.now = () => origNow() + 65_000
+      try {
+        const midAbort = new AbortController()
+        const inflight = adapter.reply("/mycmd mid-flight", {
+          ...ctx,
+          nativeId: "ses_cmd",
+          signal: midAbort.signal,
+          emit: (e) => {
+            midEvents.push(e)
+          },
+        })
+        await Bun.sleep(10)
+        midAbort.abort()
+        await inflight
+      } finally {
+        Date.now = origNow
+      }
+      expect(midEvents.some((e) => e.type === "lifecycle" && e.phase === "terminal" && e.terminalStatus === "interrupted")).toBe(true)
+      const midReqs = readFileSync(reqLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+      expect(midReqs.some((r) => r.path === "/command")).toBe(true)
+      expect(midReqs.some((r) => r.path.endsWith("/prompt_async"))).toBe(false)
+      expect(adapter.hasLiveProcess!()).toBe(true)
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = prevXdg
+    }
   })
 })

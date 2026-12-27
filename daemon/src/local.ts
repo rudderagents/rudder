@@ -335,6 +335,16 @@ function localHandler(options: LocalControlOptions): (request: Request) => Promi
     if (url.pathname === "/local/devices" && request.method === "GET") {
       return Response.json({ machine: options.machine(), devices: describeDevices(store, options.isConnected) })
     }
+    if (url.pathname === "/local/pushes" && request.method === "GET") {
+      const rawParam = url.searchParams.get("limit")
+      const rawLimit = rawParam === null || rawParam.trim() === "" ? 30 : Number(rawParam)
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 30
+      return Response.json({
+        machine: options.machine(),
+        entries: store.notificationAudit.listRecent(limit),
+        duplicates: store.notificationAudit.listDuplicateAudibles(limit),
+      })
+    }
     if (url.pathname === "/local/devices/revoke" && request.method === "POST") {
       const text = await readBodyCapped(request, 4096).catch(() => undefined)
       if (text === undefined) return Response.json({ error: "request too large" }, { status: 413 })

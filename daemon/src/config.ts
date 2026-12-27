@@ -64,6 +64,7 @@ export const ACCOUNT_API = (process.env.RUDDER_ACCOUNT_API ?? "https://api.rudde
 export const BLOB_API = (process.env.RUDDER_BLOB_API ?? "https://api.rudderagents.com").replace(/\/+$/, "")
 export const DEFAULT_BLOB_BASES = [
   BLOB_API,
+  "https://relay-cn.rudderagents.cn",
   "https://relay-hk.rudderagents.com",
   "https://relay.rudderagents.com",
 ] as const

@@ -34,6 +34,7 @@ import {
 import { DeviceRepository } from "./store/devices"
 import { LiveCardRepository } from "./store/live-cards"
 import { MessageRepository } from "./store/messages"
+import { NotificationAuditRepository } from "./store/notification-audit"
 import { OutboxRepository } from "./store/outbox"
 import { SessionRepository } from "./store/sessions"
 import { TurnRepository } from "./store/turns"
@@ -77,6 +78,17 @@ export { DeviceRepository } from "./store/devices"
 export { LiveCardRepository } from "./store/live-cards"
 export { MessageRepository } from "./store/messages"
 export {
+  AUDIBLE_DECISIONS,
+  type AuditDecision,
+  type DuplicateAudibleRow,
+  hashEndpointKey,
+  NOTIFICATION_AUDIT_MAX_ROWS,
+  NOTIFICATION_AUDIT_RETENTION_MS,
+  type NotificationAuditInput,
+  NotificationAuditRepository,
+  type NotificationAuditRow,
+} from "./store/notification-audit"
+export {
   OUTBOX_DEFAULT_TTL_MS,
   OUTBOX_SETTLED_RETENTION_MS,
   type OutboxEnqueueInput,
@@ -97,10 +109,24 @@ function restrictToOwner(dbPath: string) {
   }
 }
 
+export const SUPPORTED_SCHEMA_EPOCH = 0
+export const SCHEMA_USER_VERSION = 1
+
+export class SchemaTooNewError extends Error {
+  constructor(
+    readonly dbEpoch: number,
+    readonly supportedEpoch: number = SUPPORTED_SCHEMA_EPOCH,
+  ) {
+    super(`database schema epoch ${dbEpoch} is newer than supported epoch ${supportedEpoch}`)
+    this.name = "SchemaTooNewError"
+  }
+}
+
 export class Store {
   readonly db: Database
   readonly path: string
   readonly outbox: OutboxRepository
+  readonly notificationAudit: NotificationAuditRepository
   readonly liveCards: LiveCardRepository
   readonly devices: DeviceRepository
   readonly turns: TurnRepository
@@ -138,21 +164,44 @@ export class Store {
       directoryEpoch: () => this.directoryEpoch(),
     }
     this.outbox = new OutboxRepository(ctx)
+    this.notificationAudit = new NotificationAuditRepository(ctx)
     this.liveCards = new LiveCardRepository(ctx)
     this.turns = new TurnRepository(ctx)
     this.messages = new MessageRepository(ctx, (sessionId) => this.turns.runningTurnId(sessionId))
     this.devices = new DeviceRepository(ctx, this.outbox)
     this.sessions = new SessionRepository(ctx, this.outbox, this.messages)
+    // Check meta.schema_epoch before any DDL or PRAGMA that writes pages so an older binary never mutates a newer DB.
+    this.assertSupportedSchemaEpoch()
+    const pageCount = (this.db.query("PRAGMA page_count").get() as { page_count: number }).page_count
+    if (pageCount === 0) {
+      this.db.exec("PRAGMA auto_vacuum=INCREMENTAL")
+    }
     this.db.exec("PRAGMA journal_mode=WAL")
     if (path !== ":memory:") restrictToOwner(path)
     // NORMAL is durable under WAL except for the last commits on power loss; FULL fsyncs every write.
     this.db.exec("PRAGMA synchronous=NORMAL")
     this.db.exec("PRAGMA busy_timeout=2000")
     this.db.exec("PRAGMA journal_size_limit=67108864")
+    // Raise auto-checkpoint threshold (16 MB vs 64 MB journal cap) so ptrmap writes under incremental
+    // auto-vacuum do not trigger a synchronous WAL checkpoint mid-batch; runMaintenance checkpoints passively.
+    this.db.exec("PRAGMA wal_autocheckpoint=4000")
     this.migrate()
     this.db.query("INSERT INTO meta(key, value) VALUES ('schema_epoch', '0') ON CONFLICT(key) DO NOTHING").run()
+    this.db.query("INSERT INTO meta(key, value) VALUES ('db_id', ?) ON CONFLICT(key) DO NOTHING").run(crypto.randomUUID())
     this.readCommandTitles()
     this.readAttachmentTitles()
+  }
+
+  private assertSupportedSchemaEpoch() {
+    const hasMeta = this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get() !== null
+    if (!hasMeta) return
+    const row = this.db.query("SELECT value FROM meta WHERE key = 'schema_epoch'").get() as { value: string } | null
+    if (!row) return
+    const dbEpoch = Number.parseInt(row.value, 10)
+    if (Number.isFinite(dbEpoch) && dbEpoch > SUPPORTED_SCHEMA_EPOCH) {
+      this.db.close()
+      throw new SchemaTooNewError(dbEpoch, SUPPORTED_SCHEMA_EPOCH)
+    }
   }
 
   private readCommandTitles() {
@@ -188,7 +237,6 @@ export class Store {
   }
 
   private migrate() {
-    const SCHEMA_USER_VERSION = 1
     const userVersion = (this.db.query("PRAGMA user_version").get() as { user_version: number }).user_version
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS meta (
@@ -388,6 +436,23 @@ export class Store {
       CREATE INDEX IF NOT EXISTS push_outbox_due ON push_outbox(status, next_attempt_at);
       CREATE INDEX IF NOT EXISTS push_outbox_status_updated ON push_outbox(status, updated_at);
       CREATE INDEX IF NOT EXISTS push_outbox_session ON push_outbox(session_id);
+      CREATE TABLE IF NOT EXISTS notification_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        event_id TEXT,
+        session_id TEXT,
+        device_id TEXT,
+        endpoint_hash TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        delivery_id TEXT,
+        gateway_status TEXT
+      );
+      CREATE INDEX IF NOT EXISTS notification_audit_created ON notification_audit(created_at DESC);
+      CREATE INDEX IF NOT EXISTS notification_audit_event_endpoint ON notification_audit(event_id, endpoint_hash) WHERE event_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS notification_audit_delivery ON notification_audit(delivery_id) WHERE delivery_id IS NOT NULL;
     `)
     const purgeColumns = this.db.query("PRAGMA table_info(pending_session_purges)").all() as Array<{ name: string }>
     if (!purgeColumns.some((column) => column.name === "id")) {
@@ -428,6 +493,7 @@ export class Store {
     this.ensureColumn("devices", "last_seen_at", "last_seen_at INTEGER")
     this.ensureColumn("devices", "push_prefs", "push_prefs TEXT")
     this.ensureColumn("devices", "live_start", "live_start TEXT")
+    this.ensureColumn("devices", "locale", "locale TEXT")
     this.ensureColumn("devices", "push_platform", "push_platform TEXT")
     this.ensureColumn("devices", "kind", "kind TEXT NOT NULL DEFAULT 'phone'")
     this.ensureColumn("devices", "account_member_id", "account_member_id TEXT")
@@ -564,6 +630,7 @@ export class Store {
     if (userVersion < SCHEMA_USER_VERSION) {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_USER_VERSION}`)
     }
+    this.notificationAudit.prune()
   }
 
   private migrateSync(userVersion: number, targetVersion: number) {
@@ -589,6 +656,7 @@ export class Store {
       const expected = this.syncTriggerStatements()
       const current = !triggerCheck ? new Map(existingTriggers().map((row) => [row.name, normalizeSql(row.sql)])) : null
       const triggerDrifted =
+        userVersion === targetVersion &&
         current !== null &&
         (["sync_session_update", "sync_message_update"] as const).some((name) => current.get(name) !== normalizeSql(expected[name]))
       const droppedForBackfill = !triggerCheck && (revAdded || counterAdded || versionAdded || triggerDrifted)
@@ -1139,6 +1207,10 @@ export class Store {
     return this.messages.newestMessageSeq(sessionId)
   }
 
+  newestToolSeq(sessionId: string, afterSeq: number | null): number | null {
+    return this.messages.newestToolSeq(sessionId, afterSeq)
+  }
+
   latestSentSteer(sessionId: string): string | null {
     return this.messages.latestSentSteer(sessionId)
   }
@@ -1373,6 +1445,10 @@ export class Store {
     this.devices.setDeviceLiveStart(sessionKey, start)
   }
 
+  setDeviceLocale(sessionKey: string, locale: string) {
+    this.devices.setDeviceLocale(sessionKey, locale)
+  }
+
   setDevicePushPlatform(sessionKey: string, platform: string) {
     this.devices.setDevicePushPlatform(sessionKey, platform)
   }
@@ -1387,6 +1463,10 @@ export class Store {
 
   setDevicePushEndpoint(deviceId: string, ticket: string, endpoint: string, mode: "claim" | "backfill"): DeviceRow[] {
     return this.devices.setDevicePushEndpoint(deviceId, ticket, endpoint, mode)
+  }
+
+  claimDeviceIdentity(deviceId: string, deviceIdentity: string): DeviceRow[] {
+    return this.devices.claimDeviceIdentity(deviceId, deviceIdentity)
   }
 
   deleteAllIntroductionTokens(): number {
@@ -1551,5 +1631,22 @@ export class Store {
 
   usageAsync() {
     return this.sessions.usageAsync()
+  }
+
+  /** Periodic idle maintenance: prunes expired records and reclaims freelist pages without stalling hot paths. */
+  runMaintenance(now = Date.now()): { sendsDeleted: number; scheduledDeleted: number } {
+    const sendCutoff = now - SEND_RECORD_DAYS * 86_400_000
+    const scheduledCutoff = now - 30 * 86_400_000
+    const sendsDeleted = this.db
+      .query("DELETE FROM message_sends WHERE queued = 0 AND device_id != 'daemon:limit' AND updated_at < ?")
+      .run(sendCutoff).changes
+    const scheduledDeleted = this.db
+      .query("DELETE FROM scheduled WHERE status != 'pending' AND created_at < ?")
+      .run(scheduledCutoff).changes
+    this.pruneTombstones()
+    this.notificationAudit.prune()
+    this.db.exec("PRAGMA incremental_vacuum(200)")
+    this.db.exec("PRAGMA wal_checkpoint(PASSIVE)")
+    return { sendsDeleted, scheduledDeleted }
   }
 }

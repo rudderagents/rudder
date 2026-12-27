@@ -26,7 +26,7 @@ const TITLE_COPY: Record<AppLocale, Record<"important" | "critical", (machine: s
   de: { important: (m) => `Wichtiges Update für „${m}“`, critical: (m) => `„${m}“ benötigt ein Update` },
   fr: { important: (m) => `Mise à jour importante pour « ${m} »`, critical: (m) => `« ${m} » doit être mis à jour` },
   ja: { important: (m) => `「${m}」の重要なアップデート`, critical: (m) => `「${m}」の更新が必要です` },
-  ko: { important: (m) => `“${m}” 중요 업데이트`, critical: (m) => `“${m}” 업데이트가 필요합니다` },
+  ko: { important: (m) => `“${m}” 중요 업데이트`, critical: (m) => `“${m}” 업데이트가 필요해요` },
   "es-419": { important: (m) => `Actualización importante para «${m}»`, critical: (m) => `«${m}» necesita una actualización` },
 }
 

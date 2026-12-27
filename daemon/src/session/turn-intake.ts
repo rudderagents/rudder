@@ -257,10 +257,73 @@ export function sendResult(this: SessionServiceHost, stored: string): Record<str
   return { ...result, ...(turn ? { turn: turnPublic(turn) } : {}) }
 }
 
+function hasSkippedQuestionTurn(host: SessionServiceHost, sessionId: string): boolean {
+  const skippedTurnId = host.skippedQuestionTurns.get(sessionId)
+  return skippedTurnId !== undefined && skippedTurnId === host.latestTurns.get(sessionId)?.id
+}
+
+function hasRunningBackgroundTasks(host: SessionServiceHost, sessionId: string): boolean {
+  return host.backgroundTasks.get(sessionId)?.some((task) => task.status === "running") === true
+}
+
+function validateDirectSendPreflight(
+  host: SessionServiceHost,
+  sessionId: string,
+  text: string,
+  attachments: Attachment[],
+  agentReportsImages: boolean,
+  expectedGeneration?: number,
+): SessionRow {
+  const session = host.store.getSession(sessionId)
+  if (!session) throw Object.assign(new Error("session not found"), { code: "not_found" })
+  host.requireSendGeneration(session, expectedGeneration)
+  if (!text.trim() && attachments.length === 0) throw Object.assign(new Error("text required"), { code: "invalid" })
+  host.handoff?.gate(sessionId)
+  const decision = modelAcceptsImages(session.agent, session.model, agentReportsImages)
+  const images = agentImages(attachments)
+  if (images.length > 0 && !decision.accepts) {
+    throw Object.assign(new Error(`${session.model || session.agent} does not accept images`), { code: "invalid" })
+  }
+  if (images.length > decision.cap) {
+    throw Object.assign(new Error(`at most ${decision.cap} images`), { code: "invalid" })
+  }
+  return session
+}
+
 // `attachments`: ids from POST /v1/sessions/:id/attachments. The agent gets their paths after the text.
 export async function sendWithAttachments(this: SessionServiceHost, sessionId: string, text: string, fireAt: number | undefined, raw: unknown, agentReportsImages = true, identity?: SendIdentity, queueIndex?: number, origin?: MessageOrigin, owner?: symbol, answer = false, expectedGeneration?: number, replyCardAnswer?: ReplyCardAnswer, actor?: Actor) {
   this.requireMutationFree(sessionId, owner)
   const attachments = raw === undefined || raw === null ? [] : await this.loadSendAttachments(sessionId, raw, expectedGeneration)
+  const isDirectReplaceCandidate = () =>
+    owner === undefined
+    && fireAt === undefined
+    && queueIndex === undefined
+    && origin !== "agent_continue"
+    && origin !== "stall_resume"
+    && !replyCardAnswer
+    && !this.drainLease
+    && this.generating.has(sessionId)
+    && (this.outbound.get(sessionId)?.length ?? 0) === 0
+    && !hasRunningBackgroundTasks(this, sessionId)
+    && (this.asksBlocking(sessionId) || hasSkippedQuestionTurn(this, sessionId))
+  if (isDirectReplaceCandidate()) {
+    // Validate before touching any running turn so an invalid send never aborts active work.
+    const session = validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+    const control = await this.ensureSteerProbe(session.agent)
+    if (control !== "steer") {
+      return this.withSessionMutation(sessionId, async (mutOwner) => {
+        if (isDirectReplaceCandidate()) {
+          validateDirectSendPreflight(this, sessionId, text, attachments, agentReportsImages, expectedGeneration)
+          if (this.asksBlocking(sessionId)) this.supersedeQuestions(sessionId)
+          this.skippedQuestionTurns.delete(sessionId)
+          await this.stopTurn(sessionId, STOP_GRACE_MS, "queue_promote")
+        }
+        return this.withSessionActor(sessionId, () =>
+          this.sendMessage(sessionId, text, fireAt, attachments, agentReportsImages, identity, queueIndex, origin, mutOwner, answer, { expectedGeneration, replyCardAnswer, actor }),
+        )
+      })
+    }
+  }
   return this.withSessionActor(sessionId, () =>
     this.sendMessage(sessionId, text, fireAt, attachments, agentReportsImages, identity, queueIndex, origin, owner, answer, { expectedGeneration, replyCardAnswer, actor }),
   )
@@ -330,7 +393,7 @@ export function sendMessage(this: SessionServiceHost, sessionId: string, text: s
     // question): with nothing ahead of it, the phone's message goes in now. Refused or with images, it stays queued.
     // Not while the daemon drains for a handover: no new work starts then.
     // A question card the turn is blocked on would hold a queued message forever; the message replaces the answer.
-    const goesIn = this.backgroundPaused.has(sessionId) || answer || this.openAsks.has(sessionId) || this.asksBlocking(sessionId)
+    const goesIn = this.backgroundPaused.has(sessionId) || answer || this.openAsks.has(sessionId) || this.asksBlocking(sessionId) || hasSkippedQuestionTurn(this, sessionId)
     if (!this.drainLease && queueIndex === undefined && origin === undefined && goesIn && this.outbound.get(sessionId)?.length === 1) {
       queueMicrotask(() => {
         void this.steerQueued(sessionId, queued.queued.id, true).catch(() => undefined)
@@ -515,6 +578,7 @@ export function startAcceptedTurn(this: SessionServiceHost, turn: TurnRow, text:
   const abort = new AbortController()
   this.aborts.set(sessionId, abort)
   this.openAsks.delete(sessionId)
+  this.skippedQuestionTurns.delete(sessionId)
   const agentText = withAttachments(text, attachments.filter(a => !imageMediaType(a.name)))
   const generationTask = this.generate(sessionId, agentText, abort, agentImages(attachments))
   this.turns.set(sessionId, generationTask)

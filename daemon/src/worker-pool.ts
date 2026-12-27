@@ -275,9 +275,6 @@ export type CpuWorkerRequest =
       kind: "antigravityLogSummary"
       dbPath: string
       start?: number
-      loopLastStepField: number
-      plannerResponseStep: number
-      stepDone: number
     }
   | {
       kind: "parseClaudeTranscript"
@@ -423,7 +420,11 @@ export class CpuWorkerPool {
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<Uint8Array>
   exec(
-    req: { kind: "antigravityLogSummary"; dbPath: string; start?: number; loopLastStepField: number; plannerResponseStep: number; stepDone: number },
+    req: {
+      kind: "antigravityLogSummary"
+      dbPath: string
+      start?: number
+    },
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<AntigravityLogSummaryResult | undefined>
   exec(
@@ -500,16 +501,10 @@ export class CpuWorkerPool {
 
   antigravityLogSummary(
     dbPath: string,
-    start: number | undefined,
-    loopLastStepField: number,
-    plannerResponseStep: number,
-    stepDone: number,
+    start?: number,
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<AntigravityLogSummaryResult | undefined> {
-    return this.exec(
-      { kind: "antigravityLogSummary", dbPath, start, loopLastStepField, plannerResponseStep, stepDone },
-      options,
-    )
+    return this.exec({ kind: "antigravityLogSummary", dbPath, start }, options)
   }
 
   parseClaudeTranscript(

@@ -19,7 +19,9 @@ const home = process.env.HOME!
 const sessionId = "11111111-1111-4111-8111-111111111111"
 const subagent = "22222222-2222-4222-8222-222222222222"
 const brain = join(home, ".gemini/antigravity-cli/brain", sessionId, ".system_generated")
-type Frame = { id?: number; method?: string; params?: { prompt?: { text: string }[] } }
+type Frame = { id?: number; method?: string; params?: { sessionId?: string; prompt?: { text: string }[] } }
+const multiSession = process.env.AGY_MULTI_SESSION === "1"
+const openBySession = new Map<string, number>()
 const send = (frame: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`)
 const update = (fields: object) => send({ method: "session/update", params: { sessionId, update: fields } })
 const say = (text: string) => {
@@ -163,8 +165,15 @@ function handle({ id, method, params }: Frame) {
   }
   if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } }, agentInfo: { name: "Antigravity ACP Server", version: "1.5.24" } } })
   else if (method === "session/prompt") {
-    if (open !== undefined) send({ id: open, result: { stopReason: "end_turn" } })
-    open = id
+    const targetSession = multiSession && params?.sessionId ? params.sessionId : sessionId
+    if (multiSession) {
+      const prev = openBySession.get(targetSession)
+      if (prev !== undefined) send({ id: prev, result: { stopReason: "end_turn" } })
+      if (id !== undefined) openBySession.set(targetSession, id)
+    } else {
+      if (open !== undefined) send({ id: open, result: { stopReason: "end_turn" } })
+      open = id
+    }
     const promptText = (params?.prompt ?? []).map((block) => block.text).join("\n")
     hang = false
     if (promptText.includes("SILENT_DONE")) {
@@ -173,6 +182,10 @@ function handle({ id, method, params }: Frame) {
       return endLoop()
     }
     if (promptText.includes("SILENT_HUNG")) {
+      if (multiSession) {
+        send({ method: "session/update", params: { sessionId: targetSession, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CUT OFF MID" } } } })
+        return
+      }
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CUT OFF MID" } })
       return logSteps([15, 8])
     }
@@ -312,12 +325,23 @@ function handle({ id, method, params }: Frame) {
       say("EDITED")
     }, 4_000)
   } else if (method === "session/cancel") {
+    if (multiSession && params?.sessionId) {
+      const target = openBySession.get(params.sessionId)
+      if (target !== undefined) {
+        openBySession.delete(params.sessionId)
+        send({ id: target, result: { stopReason: "cancelled" } })
+      }
+      return
+    }
     writeFileSync(join(home, "cancelled"), "")
     running = false
     if (existsSync(join(brain, "subagents"))) state("SUBAGENT_STATE_KILLED")
     send({ id: open, result: { stopReason: "cancelled" } })
     open = undefined
-  } else if (id !== undefined) send({ id, result: method?.startsWith("session/") ? { sessionId } : {} })
+  } else if (id !== undefined) {
+    const returnedSessionId = multiSession && method === "session/new" ? crypto.randomUUID() : sessionId
+    send({ id, result: method?.startsWith("session/") ? { sessionId: returnedSessionId } : {} })
+  }
 }
 
 let buffer = ""

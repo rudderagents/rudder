@@ -1,6 +1,6 @@
-import { stat } from "node:fs/promises"
+import { realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { readClaudeDiagnostics } from "./diagnostics"
 import { openExternalUrl } from "../platform/open-url"
 import { urlElicitation } from "./url-elicitation"
@@ -11,7 +11,7 @@ import { callMatch } from "../v32"
 import { AgentError, classifyAgentFailure, stderrTail } from "./agent-error"
 import { phoneCopy } from "../phone-copy"
 import { BackgroundTracker, exitCodeIn, subagentResultAsync } from "./background"
-import { nativeClaudeCommands, type ClaudeNativeCommand } from "../commands"
+import { claudeCatalogueStamp, claudeLocalMetadata, nativeClaudeCommands, type ClaudeNativeCommand } from "../commands"
 import { fileContains } from "../file-search"
 import { findTranscriptAsync } from "../handoff/claude-scan"
 import { claudeHandoffDirs } from "../handoff/dirs"
@@ -294,11 +294,24 @@ function parseNativeCommands(response: Json, cwd: string): ClaudeNativeCommand[]
   const commands: ClaudeNativeCommand[] = []
   for (const raw of response.commands) {
     const command = obj(raw)
-    if (typeof command.name !== "string" || !command.name.trim() || /\p{Cc}/u.test(command.name) ||
-        (command.description !== undefined && typeof command.description !== "string")) {
+    if (
+      typeof command.name !== "string" ||
+      !command.name.trim() ||
+      /\p{Cc}/u.test(command.name) ||
+      (command.description !== undefined && typeof command.description !== "string") ||
+      (command.source !== undefined && typeof command.source !== "string") ||
+      (command.builtin !== undefined && typeof command.builtin !== "boolean") ||
+      (command.descriptionEnding !== undefined && typeof command.descriptionEnding !== "string")
+    ) {
       throw new Error(`Claude initialize returned invalid commands metadata for ${cwd}`)
     }
-    commands.push({ name: command.name, description: command.description })
+    commands.push({
+      name: command.name,
+      description: command.description,
+      ...(command.source !== undefined ? { source: command.source } : {}),
+      ...(command.builtin !== undefined ? { builtin: command.builtin } : {}),
+      ...(command.descriptionEnding !== undefined ? { descriptionEnding: command.descriptionEnding } : {}),
+    })
   }
   return commands
 }
@@ -325,13 +338,18 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
   const PROBE_POOL_IDLE_MS = 45_000
   const PROBE_POOL_MAX = 4
   const commandCache = new Map<string, { at: number; commands: Promise<AgentCommand[]> }>()
+  let probeGeneration = 0
+  let canonicalTmpdir: string | undefined
   type ProbeEntry = {
     proc: ClaudeProcess
     stamp: string
+    commandsStamp?: string
+    rawCwds: Set<string>
     inflight: number
     timer?: ReturnType<typeof setTimeout>
   }
   const probePools = new Map<string, ProbeEntry>()
+  const detachedProbes = new Set<ProbeEntry>()
   const probeCreates = new Map<string, Promise<ProbeEntry>>()
   const PROBE_WAITER_TIMEOUT_MS = 30_000
   const probeWaiters: Array<{ resolve: () => void; timer: ReturnType<typeof setTimeout> }> = []
@@ -356,9 +374,16 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       entry.timer.unref?.()
       probeWaiters.push(entry)
     })
+  const currentProbeStamp = () => `${currentFingerprint()}\0${probeGeneration}`
+  const resolveProbeKey = async (cwd: string): Promise<string> => {
+    const key = await realpath(cwd).catch(() => resolve(cwd))
+    if (cwd === tmpdir()) canonicalTmpdir = key
+    return key
+  }
   const stopProbeEntry = async (cwd: string, entry: ProbeEntry) => {
     clearTimeout(entry.timer)
     entry.timer = undefined
+    detachedProbes.delete(entry)
     if (probePools.get(cwd) === entry) {
       probePools.delete(cwd)
       wakeProbeWaiters()
@@ -366,8 +391,13 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     await entry.proc.stop().catch(() => undefined)
   }
   const hasWarmProbe = (cwd = tmpdir()) => {
-    const entry = probePools.get(cwd)
-    return Boolean(entry?.proc.usable && entry.stamp === currentFingerprint())
+    const stamp = currentProbeStamp()
+    const direct = probePools.get(cwd === tmpdir() && canonicalTmpdir ? canonicalTmpdir : cwd)
+    if (direct?.proc.usable && direct.stamp === stamp) return true
+    for (const candidate of probePools.values()) {
+      if (candidate.proc.usable && candidate.stamp === stamp && candidate.rawCwds.has(cwd)) return true
+    }
+    return false
   }
   const findLiveIdleSession = (cwd?: string) =>
     [...sessions.values()].find((s) => (!cwd || s.cwd === cwd) && !s.turn && !s.closing && !probingSessions.has(s) && s.proc.usable)
@@ -380,68 +410,93 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     }
     return probePools.size < PROBE_POOL_MAX
   }
-  const ensureProbeEntry = async (cwd: string, timeoutMs: number, stamp: string): Promise<ProbeEntry> => {
-    const pendingCreate = probeCreates.get(cwd)
-    if (pendingCreate) return pendingCreate
-    const createPromise = (async (): Promise<ProbeEntry> => {
+  const probeMatches = (entry: ProbeEntry | undefined, stamp: string, commandsStamp?: string): boolean =>
+    Boolean(entry && entry.proc.usable && entry.stamp === stamp && (commandsStamp === undefined || entry.commandsStamp === commandsStamp))
+  const detachProbeEntry = (cwd: string, entry: ProbeEntry) => {
+    clearTimeout(entry.timer)
+    entry.timer = undefined
+    detachedProbes.add(entry)
+    if (probePools.get(cwd) === entry) {
+      probePools.delete(cwd)
+      wakeProbeWaiters()
+    }
+  }
+  const ensureProbeEntry = async (cwd: string, rawCwd: string, timeoutMs: number, stamp: string, commandsStamp?: string): Promise<ProbeEntry> => {
+    while (true) {
+      const pendingCreate = probeCreates.get(cwd)
+      if (pendingCreate) {
+        const created = await pendingCreate
+        if (probeMatches(created, stamp, commandsStamp)) return created
+        continue
+      }
       let current = probePools.get(cwd)
-      if (current && (!current.proc.usable || current.stamp !== stamp)) {
-        await stopProbeEntry(cwd, current)
-        current = undefined
-      }
-      if (current) return current
-      if (disposing) throw new Error("Claude adapter disposed")
-      while (probePools.size >= PROBE_POOL_MAX && !evictIdleProbeSlot()) {
-        if (disposing) throw new Error("Claude adapter disposed")
-        await waitForProbeSlot()
-        current = probePools.get(cwd)
-        if (current && current.proc.usable && current.stamp === stamp) return current
-      }
-      if (disposing) throw new Error("Claude adapter disposed")
-      const proc = new ClaudeProcess(argv(PROBE_FLAGS), cwd, () => undefined, PROBE_ENV, timeoutMs)
-      const created: ProbeEntry = { proc, stamp, inflight: 0 }
-      probePools.set(cwd, created)
-      void proc.closed.then(() => {
-        if (probePools.get(cwd) === created) {
-          clearTimeout(created.timer)
-          probePools.delete(cwd)
-          wakeProbeWaiters()
+      if (current && probeMatches(current, stamp, commandsStamp)) return current
+      const createPromise = (async (): Promise<ProbeEntry> => {
+        if (current && !probeMatches(current, stamp, commandsStamp)) {
+          // Detach if busy so sibling callers finish on the old CLI without losing it mid-request.
+          if (current.inflight > 0) detachProbeEntry(cwd, current)
+          else await stopProbeEntry(cwd, current)
+          current = undefined
         }
+        if (disposing) throw new Error("Claude adapter disposed")
+        while (probePools.size >= PROBE_POOL_MAX && !evictIdleProbeSlot()) {
+          if (disposing) throw new Error("Claude adapter disposed")
+          await waitForProbeSlot()
+          current = probePools.get(cwd)
+          if (current && probeMatches(current, stamp, commandsStamp)) return current
+        }
+        if (disposing) throw new Error("Claude adapter disposed")
+        const entryCommandsStamp = commandsStamp ?? (await claudeCatalogueStamp(cwd).catch(() => undefined))
+        if (disposing) throw new Error("Claude adapter disposed")
+        const proc = new ClaudeProcess(argv(PROBE_FLAGS), cwd, () => undefined, PROBE_ENV, timeoutMs)
+        const created: ProbeEntry = { proc, stamp, commandsStamp: entryCommandsStamp, rawCwds: new Set([rawCwd, cwd]), inflight: 0 }
+        probePools.set(cwd, created)
+        void proc.closed.then(() => {
+          detachedProbes.delete(created)
+          if (probePools.get(cwd) === created) {
+            clearTimeout(created.timer)
+            probePools.delete(cwd)
+            wakeProbeWaiters()
+          }
+        })
+        return created
+      })().finally(() => {
+        if (probeCreates.get(cwd) === createPromise) probeCreates.delete(cwd)
       })
-      return created
-    })().finally(() => {
-      if (probeCreates.get(cwd) === createPromise) probeCreates.delete(cwd)
-    })
-    probeCreates.set(cwd, createPromise)
-    return createPromise
+      probeCreates.set(cwd, createPromise)
+      return createPromise
+    }
   }
   const withProbeProcess = async <T>(
     cwd: string,
     timeoutMs: number,
     fn: (proc: ClaudeProcess) => Promise<T>,
-    options: { evictIfSoleCaller?: boolean } = {},
+    options: { evictIfSoleCaller?: boolean; commandsStamp?: string } = {},
   ): Promise<T> => {
     if (disposing) throw new Error("Claude adapter disposed")
-    const stamp = currentFingerprint()
+    const key = await resolveProbeKey(cwd)
+    if (disposing) throw new Error("Claude adapter disposed")
+    const stamp = currentProbeStamp()
     let entry: ProbeEntry | undefined
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const existing = probePools.get(cwd)
-      if (existing && existing.proc.usable && existing.stamp === stamp && !probeCreates.has(cwd)) {
+      const existing = probePools.get(key)
+      if (existing && probeMatches(existing, stamp, options.commandsStamp) && !probeCreates.has(key)) {
         entry = existing
         break
       }
-      const created = await ensureProbeEntry(cwd, timeoutMs, stamp)
+      const created = await ensureProbeEntry(key, cwd, timeoutMs, stamp, options.commandsStamp)
       if (disposing) throw new Error("Claude adapter disposed")
-      if (probePools.get(cwd) === created && created.proc.usable) {
+      if (probePools.get(key) === created && probeMatches(created, stamp, options.commandsStamp)) {
         entry = created
         break
       }
     }
     if (!entry) throw new Error("Claude probe process exited immediately after spawn")
+    entry.rawCwds.add(cwd)
     clearTimeout(entry.timer)
     entry.timer = undefined
-    probePools.delete(cwd)
-    probePools.set(cwd, entry)
+    probePools.delete(key)
+    probePools.set(key, entry)
     entry.inflight += 1
     let transportFailure = false
     try {
@@ -449,40 +504,41 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     } catch (error) {
       transportFailure = !entry.proc.usable || error instanceof RpcTimeoutError
       const shouldEvict = transportFailure || (options.evictIfSoleCaller === true && entry.inflight === 1)
-      if (shouldEvict && probePools.get(cwd) === entry) {
+      if (shouldEvict && probePools.get(key) === entry) {
         if (entry.inflight > 1) {
           // Detach so siblings do not lose the process mid-request; stop once inflight reaches 0.
-          clearTimeout(entry.timer)
-          entry.timer = undefined
-          probePools.delete(cwd)
-          wakeProbeWaiters()
+          detachProbeEntry(key, entry)
         } else {
-          await stopProbeEntry(cwd, entry)
+          await stopProbeEntry(key, entry)
         }
       }
       throw error
     } finally {
       entry.inflight -= 1
       if (entry.inflight === 0) wakeProbeWaiters()
-      if (!entry.proc.usable || disposing || probePools.get(cwd) !== entry) {
-        if (entry.inflight === 0) void stopProbeEntry(cwd, entry)
-      } else if (probePools.get(cwd) === entry && entry.inflight === 0) {
+      if (!entry.proc.usable || disposing || probePools.get(key) !== entry) {
+        if (entry.inflight === 0) void stopProbeEntry(key, entry)
+      } else if (probePools.get(key) === entry && entry.inflight === 0) {
         const ref = entry
         entry.timer = setTimeout(() => {
-          if (probePools.get(cwd) === ref && ref.inflight === 0) void stopProbeEntry(cwd, ref)
+          if (probePools.get(key) === ref && ref.inflight === 0) void stopProbeEntry(key, ref)
         }, PROBE_POOL_IDLE_MS)
         entry.timer.unref?.()
       }
     }
   }
-  const probeCommands = async (cwd: string): Promise<AgentCommand[]> => {
+  const probeCommands = async (cwd: string, commandsStamp: string): Promise<AgentCommand[]> => {
     const probeTimeoutMs = Math.min(MODELS_TIMEOUT_MS, requestTimeoutMs === REQUEST_TIMEOUT_MS ? MODELS_TIMEOUT_MS : requestTimeoutMs)
-    return withProbeProcess(
-      cwd,
-      probeTimeoutMs,
-      async (proc) => nativeClaudeCommands(parseNativeCommands(await proc.request({ subtype: "initialize" }, probeTimeoutMs), cwd)),
-      { evictIfSoleCaller: true },
-    )
+    const [native, metadata] = await Promise.all([
+      withProbeProcess(
+        cwd,
+        probeTimeoutMs,
+        async (proc) => parseNativeCommands(await proc.request({ subtype: "initialize" }, probeTimeoutMs), cwd),
+        { evictIfSoleCaller: true, commandsStamp },
+      ),
+      claudeLocalMetadata(cwd),
+    ])
+    return nativeClaudeCommands(native, metadata)
   }
   // Sessions whose process has no running turn, least recently used first; `warmed` is the part no turn has used yet.
   const resting = new Set<string>()
@@ -1201,23 +1257,33 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       }
     },
     async listCommands(cwd) {
-      const warm = [...sessions.values()].find(session => session.cwd === cwd && session.commands && session.proc.usable)
-      if (warm?.commands) return nativeClaudeCommands(warm.commands)
-      // Do not re-send `initialize` to a live session whose constructor already initializes it; fall through to probe pool.
+      const realCwd = await realpath(cwd).catch(() => resolve(cwd))
+      const catalogueStamp = await claudeCatalogueStamp(realCwd)
       const now = Date.now()
       for (const [oldKey, oldEntry] of commandCache) {
         if (now - oldEntry.at >= COMMANDS_CACHE_MS) commandCache.delete(oldKey)
       }
-      const key = `${binaryStampCached(command)}\0${cwd}`
+      const key = `${probeGeneration}\0${binaryStampCached(command)}\0${catalogueStamp}\0${realCwd}`
       const hit = commandCache.get(key)
       if (hit) {
         commandCache.delete(key)
         commandCache.set(key, hit)
         return hit.commands
       }
+      const warm = [...sessions.values()].find(
+        (session) =>
+          session.commands &&
+          session.proc.usable &&
+          session.commandsStamp === catalogueStamp &&
+          (session.cwd === cwd || session.cwd === realCwd || session.realCwd === realCwd),
+      )
+      // Do not re-send `initialize` to a live session whose constructor already initializes it; coalesce via commandCache.
       const entry = {
         at: now,
-        commands: probeCommands(cwd).catch((error: unknown) => {
+        commands: (warm?.commands
+          ? claudeLocalMetadata(realCwd).then((metadata) => nativeClaudeCommands(warm.commands!, metadata))
+          : probeCommands(realCwd, catalogueStamp)
+        ).catch((error: unknown) => {
           if (commandCache.get(key) === entry) commandCache.delete(key)
           throw error
         }),
@@ -1262,9 +1328,15 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     forgetDetect() {
       invalidateBinaryCache(command)
       modelsGeneration += 1
+      probeGeneration += 1
       modelsCache = undefined
       modelsChecking = undefined
       aliases.clear()
+      commandCache.clear()
+      for (const [k, entry] of [...probePools.entries()]) {
+        if (entry.inflight > 0) detachProbeEntry(k, entry)
+        else void stopProbeEntry(k, entry)
+      }
     },
     listModels() {
       return ensureModels()
@@ -1518,6 +1590,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     },
     async dispose() {
       disposing = true
+      commandCache.clear()
       const pendingWarms = [...warming.values()].map((entry) => {
         entry.controller.abort()
         return entry.promise.catch(() => undefined)
@@ -1526,6 +1599,8 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       await Promise.all(pendingProbeCreates)
       const probes = [...probePools.entries()]
       probePools.clear()
+      const detached = [...detachedProbes]
+      detachedProbes.clear()
       wakeProbeWaiters()
       const live = [...sessions.values(), ...drainingSessions]
       sessions.clear()
@@ -1535,6 +1610,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
       await Promise.all([
         ...pendingWarms,
         ...probes.map(([cwd, entry]) => stopProbeEntry(cwd, entry)),
+        ...detached.map((entry) => entry.proc.stop().catch(() => undefined)),
         ...live.map((session) => {
           clearTimeout(session.idle)
           return Promise.all([session.closing ?? session.proc.stop(), session.disposeUpstream()])
@@ -1715,6 +1791,8 @@ class ClaudeSession {
   mode: RudderPermissionMode
   // The catalogue this process's initialize answered with; unset for an older CLI or a malformed answer.
   commands?: ClaudeNativeCommand[]
+  commandsStamp?: string
+  realCwd?: string
   // Set by the first system/init: the CLI accepted the session id.
   confirmed = false
   // system/init `model`: the full id this process runs (the effective model of a CLI without get_settings).
@@ -1764,13 +1842,22 @@ class ClaudeSession {
     this.proc = new ClaudeProcess(argv, init.cwd, (frame) => this.frame(frame), { ...process.env, ...SESSION_ENV }, init.defaultTimeoutMs)
     this.proc.onTimeout = init.onTimeout
     // Answered before any user line (no model call). Without session_state this is an older CLI: no state events.
+    const initStampPromise = realpath(init.cwd)
+      .catch(() => resolve(init.cwd))
+      .then(async (realCwd) => {
+        this.realCwd = realCwd
+        return claudeCatalogueStamp(realCwd).catch(() => undefined)
+      })
     this.proc.request({ subtype: "initialize" }).then(
-      (response) => {
+      async (response) => {
         if (typeof response.session_state === "string") this.stateEvents = true
+        const stamp = await initStampPromise
         try {
           this.commands = parseNativeCommands(response, this.cwd)
+          this.commandsStamp = stamp
         } catch {
           this.commands = undefined
+          this.commandsStamp = undefined
         }
       },
       () => undefined,
@@ -2832,9 +2919,9 @@ const CONTEXT_FULL = "Claude stopped: the prompt exceeds the model's context win
 function terminalReasonText(reason: unknown): string | undefined {
   switch (reason) {
     case "api_error":
-      return "Claude gave up after repeated API errors."
+      return "Claude stopped after repeated API errors."
     case "malformed_tool_use_exhausted":
-      return "Claude gave up after repeated malformed tool calls."
+      return "Claude stopped after repeated malformed tool calls."
     case "budget_exhausted":
       return "Claude stopped: the turn's token budget was exhausted."
     case "structured_output_retry_exhausted":

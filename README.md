@@ -80,8 +80,9 @@ Each coding agent runs locally via the official CLI you already use and connects
       <b>Android</b><br>
       <sub>Coming soon</sub>
       <br><br>
-      <b>Linux · Windows · Terminal Mac</b><br>
-      <code>brew install rudderagents/tap/rudder</code>
+      <b>Terminal Mac (Homebrew)</b><br>
+      <code>brew install rudderagents/tap/rudder</code><br>
+      <sub>macOS only · Linux / Windows see below</sub>
       <br><br>
       <sub><a href="#cli-daemon">See CLI installation &amp; usage →</a></sub>
     </td>
@@ -90,7 +91,7 @@ Each coding agent runs locally via the official CLI you already use and connects
 
 > **What is open and what is not.** The computer daemon (`daemon/`), launcher (`crates/rudder-launcher/`), and protocol definitions (`daemon/src/protocol.ts`, `protocol/swift/` = the `RudderProtocol` Swift package) are open source under the [Apache License 2.0](#license). **Rudder for Mac** (free companion app, Apple Developer ID signed and notarized, attached to release [`mac-v1.0.0`](https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0) for convenient download), the **iPhone / Apple Watch** app, **Android** app, relay service, and push gateway are closed-source products distributed separately. See [NETWORK.md](NETWORK.md) for every outbound connection the daemon makes.
 >
-> **Free vs Pro.** Direct connections over your LAN or Tailscale are free for up to 3 computers. **Rudder Pro** adds the end-to-end encrypted relay for away-from-desk access and up to 10 computers.
+> **Free vs Pro.** Direct connections over your LAN or Tailscale are free for up to 3 computers and up to 3 concurrent sessions. **Rudder Pro** adds the end-to-end encrypted relay so you can check progress, reply to agents, and approve actions away from your desk without configuring remote networking, plus up to 10 computers, more simultaneous sessions, and extra themes and icons.
 
 ## Features
 
@@ -178,7 +179,7 @@ Install and sign in to each agent on your computer; availability and features de
   rudder
   ```
   Supports macOS 13 (Ventura) or later. Homebrew selects the signed, notarized binary for Apple silicon or Intel.
-- **Linux**: The public Homebrew formula supports Linux x64 and arm64; check the [release assets](https://github.com/rudderagents/homebrew-tap/releases) for published tarballs. Leave `rudder` (or `bun start`) running in a terminal or supervise it with your own service manager.
+- **Linux**: The public Homebrew package currently supports macOS only; check the [release assets](https://github.com/rudderagents/homebrew-tap/releases) for Linux x64 and arm64 tarballs or build from this repository. Leave `rudder` (or `bun start`) running in a terminal or supervise it with your own service manager.
 - **Windows**: Windows x64 and arm64 packages (the `rudder.exe` launcher and `runtime\rudder.exe` seed runtime) are built directly from this repository in GitHub Actions (`.github/workflows/windows.yml`). Signed Windows releases will be published once SignPath Foundation enrollment completes (see [Code signing policy](#code-signing-policy)). Once installed, `rudder install`, `rudder status`, and `rudder uninstall` manage the logon Scheduled Task.
 
 ### Core commands
@@ -254,7 +255,7 @@ Only one daemon serves a data directory. If the socket accepts connections but d
 |---|---|
 | `RUDDER_RELAY=off` (or `rudder relay off`) | no relay key is created and nothing connects out to the relay |
 | `RUDDER_PUSH_GATEWAY=off` | no lock-screen notifications are sent |
-| `RUDDER_UPDATE_CHECK=off` | no daily check for a newer Homebrew release |
+| `RUDDER_UPDATE_CHECK=off` | disable update checks |
 
 A computer added to a Rudder account still contacts the account service. Run `rudder logout` to remove it from the account.
 
@@ -324,9 +325,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution process and DCO sign
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-macOS releases are signed with Apple Developer ID (`Team ID: RU6YBAV7ZA`) and notarized by Apple. Windows binaries are built in GitHub Actions (`.github/workflows/windows.yml`) and are enrolling with SignPath Foundation; unsigned CI artifacts are never distributed as signed releases. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing scope, team roles, and verification steps, [Privacy Policy](https://rudderagents.com/privacy/) for privacy terms, and [NETWORK.md](NETWORK.md) for every outbound connection the daemon makes.
+macOS releases are signed with Apple Developer ID (`Team ID: RU6YBAV7ZA`) and notarized by Apple. Windows binaries are built in GitHub Actions (`.github/workflows/windows.yml`); SignPath Foundation enrollment is in progress, and unsigned CI artifacts are never distributed as signed releases. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing scope, team roles, and verification steps, [Privacy Policy](https://rudderagents.com/privacy/) for privacy terms, and [NETWORK.md](NETWORK.md) for every outbound connection the daemon makes.
 
 ## Security
 

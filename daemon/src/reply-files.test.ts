@@ -167,13 +167,13 @@ describe("file.stat with the reply's messageId", () => {
     expect((await service.invoke("file.stat", { sessionId, path: "set-signedout-dark-zh.png" }, "s")).error?.code).toBe("not_found")
   })
 
-  test("a non-picture named in the reply's outside folder stays forbidden or missing, with and without messageId", async () => {
+  test("a bare non-picture stays missing while an explicit absolute path in an outside non-hidden folder resolves", async () => {
     const text = `${ownerReply(join(shots, "shots"))}\n\n\`notes.txt\` and \`${join(shots, "shots", "notes.txt")}\``
     const { service, sessionId, messageId } = await serviceWithReply(text)
     expect((await service.invoke("file.stat", { sessionId, path: "notes.txt", messageId }, "s")).error?.code).toBe("not_found")
     const absolute = join(shots, "shots", "notes.txt")
-    expect((await service.invoke("file.stat", { sessionId, path: absolute, messageId }, "s")).error?.code).toBe("forbidden")
-    expect((await service.invoke("file.stat", { sessionId, path: absolute }, "s")).error?.code).toBe("forbidden")
+    expect((await service.invoke("file.stat", { sessionId, path: absolute, messageId }, "s")).error).toBeUndefined()
+    expect((await service.invoke("file.stat", { sessionId, path: absolute }, "s")).error).toBeUndefined()
   })
 
   test("a real picture in an external hidden folder resolves with and without messageId", async () => {

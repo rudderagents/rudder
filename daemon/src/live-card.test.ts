@@ -497,7 +497,8 @@ describe("live card", () => {
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
     const done = h.posts.find((post) => post.contentState.phase === "done")!
     expect(done.event).toBe("update")
-    expect(done.alert).toEqual({ titleKey: "完成", bodyKey: "这一轮结束了" })
+    expect(done.priority).toBe(10)
+    expect(done.alert).toBeUndefined()
     expect(open(done.contentState.resultSealed, "result", a)).toBe("登录后回跳改成读 next 参数。")
     expect(done.contentState.changes).toEqual({ added: 26, removed: 2, files: 3 })
     expect(Number(done.contentState.dismissAt) - Number(done.contentState.endedAt)).toBeCloseTo(300, 3)
@@ -614,8 +615,11 @@ describe("live card", () => {
     expect(h.posts.at(-1)!.priority).toBe(5)
   })
 
-  test("a done turn while another runs goes to the notification", async () => {
-    const h = harness()
+  test("a done turn while another runs is absorbed silently while the card is deliverable", async () => {
+    const absorbed: Array<{ deviceKey: string; sessionId: string; kind: string; reason: string }> = []
+    const h = harness(undefined, {
+      onNoticeAbsorbed: (info) => absorbed.push(info),
+    })
     const a = h.session("A")
     const b = h.session("B")
     h.card.turnStarted(a, "a")
@@ -623,7 +627,40 @@ describe("live card", () => {
     h.register()
     await waitFor(() => h.posts.length >= 1)
     h.card.status(a, "idle", { phase: "done" })
-    expect(h.card.takeResult(a, () => {}).size).toBe(0)
+    // Approved policy (2026-12-23): non-focused done is absorbed when a phone holds an active deliverable card.
+    expect(h.card.takeResult(a, () => {}).size).toBe(1)
+    expect(absorbed).toEqual([{ deviceKey: SESSION_KEY, sessionId: a, kind: "done", reason: "card_active_absorbs_done" }])
+  })
+
+  test("a focused done turn updates silently at priority 10 with no alert, deliveryId, or fallback", async () => {
+    const absorbed: Array<{ deviceKey: string; sessionId: string; kind: string; reason: string }> = []
+    const h = harness(undefined, {
+      onNoticeAbsorbed: (info) => absorbed.push(info),
+    })
+    const a = h.session("A")
+    h.card.turnStarted(a, "a")
+    h.register()
+    await waitFor(() => h.posts.length >= 1)
+    let fallbackPrepared = 0
+    let fallbackSent = 0
+    h.card.status(a, "idle", { phase: "done", result: "All done.", atomicFallback: true })
+    expect(
+      h.card.takeResult(a, () => fallbackSent++, {
+        prepare: () => {
+          fallbackPrepared += 1
+          return { ciphertext: "c2VhbGVk", collapseId: "done-1" }
+        },
+      }).size,
+    ).toBe(1)
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
+    const done = h.posts.find((post) => post.contentState.phase === "done")!
+    expect(done.priority).toBe(10)
+    expect(done.alert).toBeUndefined()
+    expect(done.deliveryId).toBeUndefined()
+    expect((done as unknown as { fallback?: unknown }).fallback).toBeUndefined()
+    expect(fallbackPrepared).toBe(0)
+    expect(fallbackSent).toBe(0)
+    expect(absorbed).toEqual([{ deviceKey: SESSION_KEY, sessionId: a, kind: "done", reason: "done_silent" }])
   })
 
   test("a question alerts with 等你回答, and without an alert on a gateway that predates it", async () => {
@@ -665,9 +702,9 @@ describe("live card", () => {
     expect(alerted[1]!.alert).toEqual({ title: "Needs approval", body: "An action is waiting for your approval" })
     // Remembered: the next alert goes plain at once.
     h.card.settle(id, "req-1")
-    h.card.status(id, "idle", { phase: "done" })
-    await waitFor(() => h.posts.some((post) => post.contentState.phase === "done" && post.alert))
-    expect(h.posts.find((post) => post.contentState.phase === "done" && post.alert)!.alert).toEqual({ title: "Done", body: "This turn finished" })
+    h.card.status(id, "idle", { phase: "failed", result: "boom" })
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "failed" && post.alert))
+    expect(h.posts.find((post) => post.contentState.phase === "failed" && post.alert)!.alert).toEqual({ title: "Failed", body: "This turn did not finish" })
     expect(h.posts.filter((post) => post.alert?.titleKey !== undefined)).toHaveLength(1)
   })
 
@@ -1104,7 +1141,7 @@ function scripted(id: string, reply: AgentAdapter["reply"]): AgentAdapter {
 }
 
 describe("one channel per thing (B-3)", () => {
-  test("only the phones without a delivered result card receive a completion banner", async () => {
+  test("only the phones without a delivered result card receive a failure banner", async () => {
     const store = new Store(":memory:")
     const failedKey = "a1".repeat(32)
     const noCardKey = "b1".repeat(32)
@@ -1116,10 +1153,51 @@ describe("one channel per thing (B-3)", () => {
     const fetchGateway = (async (_url, init) => {
       const body = JSON.parse(String(init?.body)) as Posted & { ticket: string; ciphertext?: string }
       if (body.ciphertext) banners.push(body.ticket)
-      else if (body.event === "update" && body.contentState.phase === "done") {
+      else if (body.event === "update" && body.contentState.phase === "failed") {
         if (body.token === failedToken) return new Response("{}", { status: 410 })
         await Bun.sleep(20)
         successfulResults.push(body.ticket)
+      }
+      return new Response("{}")
+    }) as typeof fetch
+    const gateway = "https://push.example"
+    const card = new LiveCardNotifier(store, { gateway, fetch: fetchGateway, log: () => {} })
+    const push = new PushNotifier(store, { gateway, fetch: fetchGateway })
+    store.putDevice({ id: "failed", session_key: failedKey, name: "Second phone", created_at: 1, push_token: failedTicket })
+    store.putDevice({ id: "healthy", session_key: SESSION_KEY, name: "Main phone", created_at: 1, push_token: TICKET })
+    store.putDevice({ id: "no-card", session_key: noCardKey, name: "Third phone", created_at: 1, push_token: noCardTicket })
+    const adapter = scripted("claude", async () => {
+      throw new Error("boom")
+    })
+    const service = new SessionService(store, adapter, () => {}, { push: (payload, options) => void push.notify(payload, options), card })
+    const created = await service.invoke("session.create", { title: "Result", agent: "claude" }, "c1")
+    const sessionId = (created.result as { session: { id: string } }).session.id
+    card.register({ activityId: "failed", pushToken: failedToken, keepSeconds: 300, locale: "zh", deviceKey: failedKey })
+    card.register({ activityId: "healthy", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    try {
+      await service.invoke("message.send", { sessionId, text: "go" }, "s1")
+      await waitFor(() => successfulResults.includes(TICKET) && banners.length >= 2)
+      expect(banners.sort()).toEqual([failedTicket, noCardTicket].sort())
+    } finally {
+      await card.abandonAll()
+    }
+  })
+
+  test("successful done sends zero banners to all devices even with failed or missing cards", async () => {
+    const store = new Store(":memory:")
+    const failedKey = "a1".repeat(32)
+    const noCardKey = "b1".repeat(32)
+    const failedToken = "a2".repeat(32)
+    const failedTicket = "ticket-failed-aaaaaaaaaaaa"
+    const noCardTicket = "ticket-no-card-aaaaaaaaaaaa"
+    const banners: string[] = []
+    const cardUpdates: Posted[] = []
+    const fetchGateway = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Posted & { ticket: string; ciphertext?: string }
+      if (body.ciphertext) banners.push(body.ticket)
+      else if (body.event === "update" && body.contentState.phase === "done") {
+        if (body.token === failedToken) return new Response("{}", { status: 410 })
+        cardUpdates.push(body)
       }
       return new Response("{}")
     }) as typeof fetch
@@ -1139,8 +1217,12 @@ describe("one channel per thing (B-3)", () => {
     card.register({ activityId: "healthy", pushToken: TOKEN, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
     try {
       await service.invoke("message.send", { sessionId, text: "go" }, "s1")
-      await waitFor(() => successfulResults.includes(TICKET) && banners.length >= 2)
-      expect(banners.sort()).toEqual([failedTicket, noCardTicket].sort())
+      await service.turnSettled(sessionId)
+      await waitFor(() => cardUpdates.length === 1)
+      await Bun.sleep(40)
+      expect(banners).toEqual([])
+      expect(cardUpdates[0]!.priority).toBe(10)
+      expect(cardUpdates[0]!.alert).toBeUndefined()
     } finally {
       await card.abandonAll()
     }
@@ -1164,7 +1246,7 @@ describe("one channel per thing (B-3)", () => {
     const running = Promise.withResolvers<Response>()
     const h = harness((post) => {
       if (post.event === "update" && post.contentState.phase === "running") return running.promise
-      if (post.event === "update" && post.contentState.phase === "done") return new Response("{}", { status: 410 })
+      if (post.event === "update" && post.contentState.phase === "failed") return new Response("{}", { status: 410 })
       return new Response("{}")
     })
     const session = h.session("Result after running")
@@ -1172,7 +1254,7 @@ describe("one channel per thing (B-3)", () => {
     h.register()
     await waitFor(() => h.posts.some((post) => post.contentState.phase === "running"))
     const banners: string[] = []
-    h.card.status(session, "idle", { phase: "done" })
+    h.card.status(session, "idle", { phase: "failed", result: "boom" })
     expect(h.card.takeResult(session, (device) => banners.push(device))).toEqual(new Set([SESSION_KEY]))
     running.resolve(new Response("{}"))
     await waitFor(() => !h.store.liveCard(SESSION_KEY))
@@ -1181,15 +1263,15 @@ describe("one channel per thing (B-3)", () => {
 
   test("a result already in flight can complete while the next turn starts", async () => {
     const result = Promise.withResolvers<Response>()
-    const h = harness((post) => post.event === "update" && post.contentState.phase === "done" ? result.promise : new Response("{}"))
+    const h = harness((post) => post.event === "update" && post.contentState.phase === "failed" ? result.promise : new Response("{}"))
     const session = h.session("Back-to-back turns")
     h.card.turnStarted(session, "go")
     h.register()
     await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
     const banners: string[] = []
-    h.card.status(session, "idle", { phase: "done" })
+    h.card.status(session, "idle", { phase: "failed", result: "boom" })
     expect(h.card.takeResult(session, (device) => banners.push(device))).toEqual(new Set([SESSION_KEY]))
-    await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "failed"))
     h.card.turnStarted(session, "again")
     expect(banners).toEqual([])
     result.resolve(new Response("{}"))
@@ -1201,16 +1283,16 @@ describe("one channel per thing (B-3)", () => {
   test.each([false, true])("a replacement token waits for an alert already sent, new turn: %s", async (startNextTurn) => {
     const result = Promise.withResolvers<Response>()
     const replacement = "cd".repeat(32)
-    const h = harness((post) => post.event === "update" && post.token === TOKEN && post.contentState.phase === "done"
+    const h = harness((post) => post.event === "update" && post.token === TOKEN && post.contentState.phase === "failed"
       ? result.promise : new Response("{}"))
     const session = h.session("Token rotation")
     h.card.turnStarted(session, "go")
     h.register()
     await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
     const banners: string[] = []
-    h.card.status(session, "idle", { phase: "done" })
+    h.card.status(session, "idle", { phase: "failed", result: "boom" })
     h.card.takeResult(session, (device) => banners.push(device))
-    await waitFor(() => h.posts.some((post) => post.token === TOKEN && post.contentState.phase === "done"))
+    await waitFor(() => h.posts.some((post) => post.token === TOKEN && post.contentState.phase === "failed"))
     h.card.register({ activityId: "replacement", pushToken: replacement, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
     if (startNextTurn) h.card.turnStarted(session, "again")
     await Bun.sleep(20)
@@ -1225,15 +1307,15 @@ describe("one channel per thing (B-3)", () => {
 
   test("ending a card waits to settle the alert already sent for it", async () => {
     const result = Promise.withResolvers<Response>()
-    const h = harness((post) => post.event === "update" && post.contentState.phase === "done" ? result.promise : new Response("{}"))
+    const h = harness((post) => post.event === "update" && post.contentState.phase === "failed" ? result.promise : new Response("{}"))
     const session = h.session("Closing card")
     h.card.turnStarted(session, "go")
     h.register()
     await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
     const banners: string[] = []
-    h.card.status(session, "idle", { phase: "done" })
+    h.card.status(session, "idle", { phase: "failed", result: "boom" })
     h.card.takeResult(session, (device) => banners.push(device))
-    await waitFor(() => h.posts.some((post) => post.contentState.phase === "done"))
+    await waitFor(() => h.posts.some((post) => post.contentState.phase === "failed"))
     const ending = h.card.end("act-1")
     await Bun.sleep(20)
     expect(h.posts.some((post) => post.event === "end")).toBe(false)
@@ -1247,18 +1329,18 @@ describe("one channel per thing (B-3)", () => {
     const result = Promise.withResolvers<Response>()
     let resultSignal: AbortSignal | undefined
     const h = harness((post, signal) => {
-      if (post.event === "update" && post.contentState.phase === "done") {
+      if (post.event === "update" && post.contentState.phase === "failed") {
         resultSignal = signal
         return result.promise
       }
       return new Response("{}")
     })
-    const session = h.session("Done")
+    const session = h.session("Failed")
     h.card.turnStarted(session, "go")
     h.register()
     await waitFor(() => h.store.liveCard(SESSION_KEY)?.focus_session === session)
     const banners: string[] = []
-    h.card.status(session, "idle", { phase: "done" })
+    h.card.status(session, "idle", { phase: "failed", result: "boom" })
     h.card.takeResult(session, (device) => banners.push(device))
     await waitFor(() => resultSignal !== undefined)
     const waiting = h.session("Waiting")
@@ -1534,7 +1616,7 @@ describe("push-to-start (r70 1.2a)", () => {
     expect(() => parseLiveStart({ token: "zz", accountId: "a" })).toThrow()
     expect(() => parseLiveStart({ token: START_TOKEN, accountId: "" })).toThrow()
     expect(() => parseLiveStart({ token: START_TOKEN, accountId: "a", hue: 400 })).toThrow()
-    expect(parseLiveStart({ token: START_TOKEN, accountId: "a", keepSeconds: 7 })).toEqual({ token: START_TOKEN, accountId: "a", locale: "zh-Hans", keepSeconds: 900 })
+    expect(parseLiveStart({ token: START_TOKEN, accountId: "a", keepSeconds: 7 })).toEqual({ token: START_TOKEN, accountId: "a", locale: "en", keepSeconds: 900 })
     // A newer phone names its app language; the zh / en pair is for older rudderd.
     expect(parseLiveStart({ token: START_TOKEN, accountId: "a", language: "de", locale: "en" }).locale).toBe("de")
     expect(parseLiveStart({ token: START_TOKEN, accountId: "a", locale: "en" }).locale).toBe("en")
@@ -3118,13 +3200,19 @@ describe("audit remediation #021, #027, #028", () => {
     }
   })
 
-  test("#027 clears superseded retryDelivery on PostSucceeded/EnqueueFrame and releases retired notices", async () => {
-    // 1. Delegated result fails with ECONNRESET (both inline attempts), gets retired by next turn, then a plain running update succeeds.
+  test("#027 clears superseded retryDelivery on PostSucceeded/EnqueueFrame without out-of-band banners, and resolves delegated waits via event=fallback", async () => {
+    // 1. Delegated `failed` fails with ECONNRESET (both inline attempts), gets retired by next turn, then a plain running update succeeds.
+    // Hard invariant (2026-12-23): never emit an out-of-band PushNotifier banner for a delegated delivery.
     let failResultCount = 2
     const fallbackSent: string[] = []
+    const resolveEvents: Array<Record<string, unknown>> = []
     const h = harness(
       (body) => {
-        if (failResultCount > 0 && body.contentState.phase === "done") {
+        if ((body as { event?: string }).event === "fallback") {
+          resolveEvents.push(body as unknown as Record<string, unknown>)
+          return new Response(JSON.stringify({ ok: true, delivered: "liveactivity", deduplicated: true }), { status: 200 })
+        }
+        if (failResultCount > 0 && body.contentState.phase === "failed") {
           failResultCount -= 1
           throw new Error("ECONNRESET")
         }
@@ -3137,12 +3225,12 @@ describe("audit remediation #021, #027, #028", () => {
     h.register()
     await waitFor(() => h.posts.length === 1)
 
-    h.card.status(sid, "idle", { phase: "done", result: "Done 1." })
+    h.card.status(sid, "idle", { phase: "failed", result: "Fail 1." })
     h.card.takeResult(sid, (key) => fallbackSent.push(key), {
-      prepare: () => ({ ciphertext: "c2VhbGVkLXJlc3VsdA==", collapseId: "done-1" }),
+      prepare: () => ({ ciphertext: "c2VhbGVkLXJlc3VsdA==", collapseId: "fail-1" }),
     })
-    // Wait until the done post fails twice (initial + inline retry) and enters backoff with delegated retryDelivery.
-    await waitFor(() => h.posts.filter((p) => p.contentState.phase === "done").length === 2)
+    // Wait until the failed post fails twice (initial + inline retry) and enters backoff with delegated retryDelivery.
+    await waitFor(() => h.posts.filter((p) => p.contentState.phase === "failed").length === 2)
     await Bun.sleep(20)
 
     const internal = h.card as unknown as {
@@ -3156,38 +3244,162 @@ describe("audit remediation #021, #027, #028", () => {
     h.card.turnStarted(sid, "turn 2")
     expect(internal.notices.size).toBe(1)
 
-    // Heal / flush turn 2's plain running update (no noticeKey) -> PostSucceeded clears retryDelivery and releases retired notice.
+    // Heal / flush turn 2's plain running update (no noticeKey) -> PostSucceeded clears retryDelivery and resolves delegated failed via event=fallback.
     const cardState = internal.cards.get(SESSION_KEY)!
     internal.dispatchCard(cardState, { type: "WatchdogHeal" })
     await waitFor(() => h.posts.some((p, i) => i >= 3 && p.contentState.phase === "running"))
+    await waitFor(() => resolveEvents.length === 1)
     await Bun.sleep(20)
 
     expect(cardState.fsm.retryDelivery).toBeUndefined()
-    expect(fallbackSent).toEqual([SESSION_KEY])
+    expect(fallbackSent).toEqual([])
+    expect(resolveEvents[0]?.event).toBe("fallback")
     expect(internal.notices.size).toBe(0)
 
-    // 2. Also verify EnqueueFrame overwriting delegated retryDelivery with a new alert triggers fallback and releases retired notice.
+    // 2. Delegated `failed` overwritten by EnqueueFrame with a new alert resolves via event=fallback without out-of-band banners.
     failResultCount = 2
     const fallbackSent2: string[] = []
-    h.card.status(sid, "idle", { phase: "done", result: "Done 2." })
+    h.card.status(sid, "idle", { phase: "failed", result: "Fail 2." })
     h.card.takeResult(sid, (key) => fallbackSent2.push(key), {
-      prepare: () => ({ ciphertext: "c2VhbGVkLXJlc3VsdC0y", collapseId: "done-2" }),
+      prepare: () => ({ ciphertext: "c2VhbGVkLXJlc3VsdC0y", collapseId: "fail-2" }),
     })
-    await waitFor(() => h.posts.filter((p) => p.contentState.phase === "done").length === 4)
+    await waitFor(() => h.posts.filter((p) => p.contentState?.phase === "failed").length === 4)
     await Bun.sleep(20)
 
     h.card.turnStarted(sid, "turn 3")
     expect(internal.notices.size).toBe(1)
     h.card.armPermission(sid, { id: "perm-3", tool: "Bash", detail: "pwd", kind: "execute" }, () => {})
-    await waitFor(() => h.posts.some((p) => (p.contentState.approval as { requestId?: string } | undefined)?.requestId === "perm-3"))
+    await waitFor(() => h.posts.some((p) => (p.contentState?.approval as { requestId?: string } | undefined)?.requestId === "perm-3"))
+    await waitFor(() => resolveEvents.length === 2)
     await Bun.sleep(20)
 
-    expect(fallbackSent2).toEqual([SESSION_KEY])
-    // Only the active perm-3 notice remains; retired done-2 notice was released.
+    expect(fallbackSent2).toEqual([])
+    expect(resolveEvents[1]?.event).toBe("fallback")
+    // Only the active perm-3 notice remains; retired fail-2 notice was released.
     expect(internal.notices.size).toBe(1)
     expect(internal.cards.get(SESSION_KEY)?.fsm.retryDelivery).toBeUndefined()
     h.card.settle(sid, "perm-3")
     expect(internal.notices.size).toBe(0)
+
+    // 3. Successful `done` never emits alert, deliveryId, fallback, or event=fallback even on ECONNRESET.
+    const doneResolveBefore = resolveEvents.length
+    const doneFallbacks: string[] = []
+    h.card.status(sid, "idle", { phase: "done", result: "Done silently." })
+    h.card.takeResult(sid, (key) => doneFallbacks.push(key), {
+      prepare: () => ({ ciphertext: "c2VhbGVkLWRvbmU=", collapseId: "done-quiet" }),
+    })
+    await waitFor(() => h.posts.some((p) => p.contentState?.phase === "done"))
+    const donePost = h.posts.find((p) => p.contentState?.phase === "done")!
+    expect(donePost.priority).toBe(10)
+    expect(donePost.alert).toBeUndefined()
+    expect(donePost.deliveryId).toBeUndefined()
+    expect(doneFallbacks).toEqual([])
+    expect(resolveEvents.length).toBe(doneResolveBefore)
+
+    // 4. Delegated `question` failing into backoff and then superseded by an approval resolves via event=fallback (never out-of-band).
+    let failQuestion = 2
+    const waitFallbacks: string[] = []
+    const resolveBodies: Array<Record<string, unknown>> = []
+    const h3 = harness(
+      (body) => {
+        if ((body as { event?: string }).event === "fallback") {
+          resolveBodies.push(body as unknown as Record<string, unknown>)
+          return new Response(JSON.stringify({ ok: true, delivered: "fallback" }), { status: 200 })
+        }
+        if (failQuestion > 0 && (body.contentState.question as { requestId?: string } | undefined)?.requestId === "q-x") {
+          failQuestion -= 1
+          throw new Error("The operation timed out.")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      { inlineRetryDelayMs: 5, retryMs: 60_000 },
+    )
+    const sx = h3.session("QuestionX")
+    const sy = h3.session("ApprovalY")
+    h3.card.turnStarted(sx, "x")
+    h3.card.turnStarted(sy, "y")
+    h3.register()
+    await waitFor(() => h3.posts.length === 1)
+    h3.card.armQuestion(
+      sx,
+      { id: "q-x", questions: [{ question: "continue?" }] },
+      (key) => waitFallbacks.push(key),
+      { prepare: () => ({ ciphertext: "c2VhbGVkLXEteA==", collapseId: "q-x" }) },
+    )
+    await waitFor(() => h3.posts.filter((p) => (p.contentState.question as { requestId?: string } | undefined)?.requestId === "q-x").length === 2)
+    await Bun.sleep(20)
+    const questionDeliveryId = h3.posts.find((p) => (p.contentState.question as { requestId?: string } | undefined)?.requestId === "q-x")?.deliveryId
+    expect(questionDeliveryId).toBeDefined()
+    // Approval outranks question in pickFocus and supersedes the delegated backoff delivery.
+    h3.card.armPermission(
+      sy,
+      { id: "perm-y", tool: "Bash", detail: "echo y", kind: "execute" },
+      () => {},
+      { fallback: { prepare: () => ({ ciphertext: "c2VhbGVkLXBlcm0teQ==", collapseId: "perm-y" }) } },
+    )
+    await waitFor(() => resolveBodies.length === 1)
+    expect(waitFallbacks).toEqual([])
+    expect(resolveBodies[0]?.event).toBe("fallback")
+    expect(resolveBodies[0]?.deliveryId).toBe(questionDeliveryId)
+    expect(resolveBodies[0]?.fallback).toEqual({ ciphertext: "c2VhbGVkLXEteA==", collapseId: "q-x" })
+    await h3.card.abandonAll()
+    await h.card.abandonAll()
+  })
+
+  test("register(!same) and sync(null) resolve delegated wait backoff using original card token, and silent done emits no deliveryId or timeout_delegated", async () => {
+    const resolvedTokens: Array<{ token?: string; deliveryId?: string }> = []
+    const deliveredMeta: Array<{ kind: string; gatewayStatus: string }> = []
+    const h = harness(
+      (body) => {
+        if ((body as { event?: string }).event === "fallback") {
+          resolvedTokens.push({ token: body.token, deliveryId: body.deliveryId })
+          return new Response(JSON.stringify({ ok: true, delivered: "fallback" }), { status: 200 })
+        }
+        if ((body.contentState.question as { requestId?: string } | undefined)?.requestId === "q-rot") {
+          throw new Error("The operation timed out.")
+        }
+        if (body.contentState.phase === "done") {
+          throw new Error("The operation timed out.")
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      {
+        inlineRetryDelayMs: 5,
+        retryMs: 60_000,
+        onAlertDelivered: (info) => deliveredMeta.push({ kind: info.kind, gatewayStatus: info.gatewayStatus }),
+      },
+    )
+    const s = h.session("Rot")
+    h.card.turnStarted(s, "go")
+    const oldToken = "11".repeat(32)
+    h.card.register({ activityId: "a-old", pushToken: oldToken, keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    await waitFor(() => h.posts.length === 1)
+    h.card.armQuestion(
+      s,
+      { id: "q-rot", questions: [{ question: "ok?" }] },
+      () => {},
+      { prepare: () => ({ ciphertext: "c2VhbGVk", collapseId: "q-rot" }) },
+    )
+    await waitFor(() => h.posts.filter((p) => (p.contentState?.question as { requestId?: string } | undefined)?.requestId === "q-rot").length === 2)
+    await Bun.sleep(20)
+    // Token rotation before retry fires must resolve against oldToken, never the new token.
+    h.card.register({ activityId: "a-new", pushToken: "22".repeat(32), keepSeconds: 300, locale: "zh", deviceKey: SESSION_KEY })
+    await waitFor(() => resolvedTokens.length === 1)
+    expect(resolvedTokens[0]?.token).toBe(oldToken)
+
+    // Silent `done` emits no alert, no deliveryId, and no timeout_delegated entry even when the post times out.
+    h.card.settle(s, "q-rot")
+    h.card.status(s, "idle", { phase: "done", result: "Done." })
+    h.card.takeResult(s, () => {}, { prepare: () => ({ ciphertext: "c2VhbGVkLWRvbmU=", collapseId: "done-1" }) })
+    await waitFor(() => h.posts.some((p) => p.contentState?.phase === "done"))
+    await Bun.sleep(20)
+    const donePost = h.posts.find((p) => p.contentState?.phase === "done")!
+    expect(donePost.priority).toBe(10)
+    expect(donePost.alert).toBeUndefined()
+    expect(donePost.deliveryId).toBeUndefined()
+    expect(deliveredMeta.some((m) => m.kind === "done" || m.gatewayStatus === "timeout_delegated")).toBe(false)
+    // sync(null) clears the card cleanly.
+    h.card.sync({ deviceKey: SESSION_KEY, activityId: null, stale: false })
     await h.card.abandonAll()
   })
 

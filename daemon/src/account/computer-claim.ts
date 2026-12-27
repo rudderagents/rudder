@@ -1,6 +1,7 @@
 import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { APP_VERSION } from "../config"
 import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, AccountClaimError, base64UrlDecode, COMPUTER_SECRET_HEADER, type ComputerKey, invalidateAccountFileCache, loadComputerKey, readAccountIdAsync, readComputerKeyAsync, writeAccountFileAsync } from "./claim"
 import { keyIdFor, openLetter } from "./letter"
 
@@ -65,7 +66,7 @@ async function call(deps: ClaimDeps, method: string, path: string, body?: unknow
   try {
     return await fetch(new URL(path, deps.api), {
       method,
-      headers: { "content-type": "application/json", ...headers },
+      headers: { "content-type": "application/json", "x-rudder-client": `rudderd/${APP_VERSION}/0`, ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: "error",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -205,8 +206,17 @@ export async function watchClaim(
           continue
         }
       } else if (response.status === 429 || response.status >= 500) {
+        const retryRaw = response.headers.get("retry-after")
+        const retrySec = retryRaw ? Number.parseInt(retryRaw, 10) : Number.NaN
         void response.body?.cancel().catch(() => undefined)
         transientReason = `the account service answered ${response.status} for the claim`
+        if (Number.isFinite(retrySec) && retrySec > 0) {
+          await delay(Math.min(60, retrySec) * 1000, undefined, { signal: deps.signal }).catch((error: unknown) => {
+            check()
+            throw error
+          })
+          continue
+        }
       } else {
         void response.body?.cancel().catch(() => undefined)
         throw new AccountClaimError(`the account service answered ${response.status} for the claim`, "failed")
@@ -218,7 +228,8 @@ export async function watchClaim(
     if (monotonicNow() - startedAt >= deadlineMs) {
       throw new AccountClaimError(lastTransientReason, "failed")
     }
-    const backoffMs = Math.min(MAX_RETRY_BACKOFF_MS, basePollMs * 2 ** Math.min(consecutiveFailures - 1, 10))
+    const baseBackoffMs = Math.min(MAX_RETRY_BACKOFF_MS, basePollMs * 2 ** Math.min(consecutiveFailures - 1, 10))
+    const backoffMs = Math.round(baseBackoffMs * (1 + Math.random() * 0.25))
     await delay(backoffMs, undefined, { signal: deps.signal }).catch((error: unknown) => {
       check()
       throw error

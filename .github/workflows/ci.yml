@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   daemon:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Read pinned Bun version
@@ -24,12 +24,12 @@ jobs:
         env:
           CI: "true"
   protocol:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: swift test --package-path protocol/swift
   launcher:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Prepare Rust toolchain

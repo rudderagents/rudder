@@ -1586,4 +1586,164 @@ for await (const chunk of Bun.stdin.stream()) {
     adapter.forgetDetect!()
     expect(await adapter.listModels!()).toEqual([])
   })
+
+  test("closes unfinished auto compaction when turn aborts before auto_compact_completed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-acp-compact-abort-"))
+    const script = join(dir, "agent.ts")
+    writeFileSync(
+      script,
+      `
+const send = (m: unknown) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...(m as object) }) + "\\n");
+let buf = "";
+let pendingPromptId: number | undefined;
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "generic", version: "1.0.0" }, agentCapabilities: { loadSession: true } } });
+    } else if (msg.method === "session/new") {
+      send({ id: msg.id, result: { sessionId: "c-1" } });
+    } else if (msg.method === "session/prompt") {
+      pendingPromptId = msg.id;
+      send({ method: "session/update", params: { sessionId: "c-1", update: { sessionUpdate: "auto_compact_started", tokens_used: 120000, context_window: 200000 } } });
+    } else if (msg.method === "session/cancel") {
+      if (pendingPromptId !== undefined) {
+        send({ id: pendingPromptId, result: { stopReason: "cancelled" } });
+        pendingPromptId = undefined;
+      }
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} });
+    }
+  }
+}
+`,
+    )
+    const adapter = createAcpCoreAdapter({
+      spec: {
+        id: "generic",
+        label: "Generic",
+        transport: "acp",
+        experimental: false,
+        capabilities: {
+          reasoning: true,
+          steer: false,
+          interrupt: true,
+          plan: false,
+          question: false,
+          usage: "none",
+          models: "dynamic",
+          efforts: false,
+          modesNamedByAgent: true,
+          historyPaging: "whole",
+          ...capabilityModes([ACP_ASK]),
+        },
+      },
+      command: [process.execPath, script],
+      cancelGraceMs: 500,
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const events: AgentEvent[] = []
+    const ac = new AbortController()
+    const run = adapter.reply("go", {
+      sessionId: "s-c1",
+      cwd: dir,
+      permissionMode: "ask",
+      signal: ac.signal,
+      emit: (e) => {
+        events.push(e)
+        if (e.type === "compaction" && e.state === "running") ac.abort()
+      },
+      askPermission: async () => "allow_once",
+      askQuestion: async () => null,
+    })
+    await run
+    const compactions = events.filter((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction")
+    expect(compactions).toHaveLength(2)
+    expect(compactions[0]).toMatchObject({ state: "running", trigger: "auto", tokensBefore: 120000, contextSize: 200000 })
+    expect(compactions[1]).toMatchObject({ id: compactions[0]!.id, state: "done", trigger: "auto" })
+  })
+
+  test("ignores duplicate auto_compact_started while a compaction is already open", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-acp-compact-dup-"))
+    const script = join(dir, "agent.ts")
+    writeFileSync(
+      script,
+      `
+const send = (m: unknown) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...(m as object) }) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "generic", version: "1.0.0" }, agentCapabilities: { loadSession: true } } });
+    } else if (msg.method === "session/new") {
+      send({ id: msg.id, result: { sessionId: "c-2" } });
+    } else if (msg.method === "session/prompt") {
+      send({ method: "session/update", params: { sessionId: "c-2", update: { sessionUpdate: "auto_compact_started", tokens_used: 90000, context_window: 200000 } } });
+      send({ method: "session/update", params: { sessionId: "c-2", update: { sessionUpdate: "auto_compact_started", tokens_used: 91000, context_window: 200000 } } });
+      send({ method: "session/update", params: { sessionId: "c-2", update: { sessionUpdate: "auto_compact_completed", tokens_before: 90000, tokens_after: 12000 } } });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} });
+    }
+  }
+}
+`,
+    )
+    const adapter = createAcpCoreAdapter({
+      spec: {
+        id: "generic",
+        label: "Generic",
+        transport: "acp",
+        experimental: false,
+        capabilities: {
+          reasoning: true,
+          steer: false,
+          interrupt: true,
+          plan: false,
+          question: false,
+          usage: "none",
+          models: "dynamic",
+          efforts: false,
+          modesNamedByAgent: true,
+          historyPaging: "whole",
+          ...capabilityModes([ACP_ASK]),
+        },
+      },
+      command: [process.execPath, script],
+    })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const events: AgentEvent[] = []
+    await adapter.reply("go", {
+      sessionId: "s-c2",
+      cwd: dir,
+      permissionMode: "ask",
+      signal: new AbortController().signal,
+      emit: (e) => {
+        events.push(e)
+      },
+      askPermission: async () => "allow_once",
+      askQuestion: async () => null,
+    })
+    const compactions = events.filter((e): e is Extract<AgentEvent, { type: "compaction" }> => e.type === "compaction")
+    expect(compactions).toHaveLength(2)
+    expect(compactions[0]).toMatchObject({ state: "running", trigger: "auto", tokensBefore: 90000 })
+    expect(compactions[1]).toMatchObject({ id: compactions[0]!.id, state: "done", trigger: "auto", tokensBefore: 90000, tokensAfter: 12000 })
+  })
 })

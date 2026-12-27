@@ -5,8 +5,9 @@
 // Contract: t3code provider-pi adapter; recordings in fixtures/pi-rpc/recorded (pi 1.5.2).
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { isAbsolute, join, sep } from "node:path"
+import { homedir, tmpdir } from "node:os"
+import { isAbsolute, join, resolve, sep } from "node:path"
+import { ancestorDirs, COMMAND_LIMITS, directoryStamp } from "../commands"
 import { DATA_DIR } from "../config"
 import { piPrompt } from "./images"
 import { arr, errorMessage, num, obj, str, type Json } from "./json"
@@ -24,6 +25,7 @@ import {
   type AdapterContext,
   type AdapterImage,
   type AgentAdapter,
+  type AgentCommand,
   type AgentEvent,
   type AgentModel,
   type AgentSpec,
@@ -35,7 +37,27 @@ import {
   type QuestionItem,
   type RudderPermissionMode,
 } from "./types"
-import { binaryFingerprintCached, resolvedBinaryCached } from "./version"
+import { binaryFingerprintCached, binaryStampCached, resolvedBinaryCached } from "./version"
+
+const COMMANDS_CACHE_MS = 5 * 60_000
+const COMMANDS_CACHE_MAX = 64
+
+function parsePiCommands(reply: Json, cwd: string): AgentCommand[] {
+  if (!Array.isArray(reply.commands)) throw new Error(`pi get_commands returned invalid metadata for ${cwd}`)
+  const commands = new Map<string, AgentCommand>()
+  for (const raw of reply.commands) {
+    const item = obj(raw)
+    const name = str(item.name)
+    if (!name || commands.has(name)) continue
+    const rawSource = str(item.source)
+    const scope = str(obj(item.sourceInfo).scope)
+    const source = scope === "project" ? "project" : scope === "user" ? "user" : "agent"
+    const kind: AgentCommand["kind"] = rawSource === "skill" ? "skill" : "command"
+    const description = str(item.description) || undefined
+    commands.set(name, { name, insert: `/${name}`, kind, ...(description ? { description } : {}), source })
+  }
+  return [...commands.values()].sort((a, b) => a.name.localeCompare(b.name))
+}
 
 type Options = {
   spec: AgentSpec
@@ -133,6 +155,7 @@ class PiSession {
   lastActivityAt = Date.now()
   fingerprint = ""
   runningVersion?: string
+  commandsStamp?: string
   draining?: ProcessRecycleReason
   poisoned = false
   controlTimeouts = 0
@@ -769,6 +792,104 @@ export function createPiAdapter(options: Options): AgentAdapter {
 
   let catalogGeneration = 0
   let modelsFlight: { generation: number; promise: Promise<AgentModel[]> } | undefined
+  const commandCache = new Map<string, { at: number; commands: Promise<AgentCommand[]> }>()
+  const discoveryProbes = new Set<PiRpc>()
+
+  const piCatalogueStamp = async (cwd: string): Promise<string> => {
+    const home = homedir()
+    const agentDir = process.env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent")
+    const ancestors = await ancestorDirs(cwd, { maxDepth: COMMAND_LIMITS.depth, stopAtGitRoot: false })
+    const dirs = [
+      ...ancestors.flatMap((dir) => [
+        join(dir, ".pi", "skills"),
+        join(dir, ".pi", "prompts"),
+        join(dir, ".pi", "extensions"),
+        join(dir, ".agents", "skills"),
+      ]),
+      join(agentDir, "skills"),
+      join(agentDir, "prompts"),
+      join(agentDir, "extensions"),
+      join(home, ".agents", "skills"),
+    ]
+    const files = [
+      ...ancestors.map((dir) => join(dir, ".pi", "settings.json")),
+      join(agentDir, "settings.json"),
+      join(agentDir, "trust.json"),
+    ]
+    return `${binaryStampCached(executable)}\0${await directoryStamp(dirs, files)}`
+  }
+
+  const probeCommands = async (realCwd: string, stamp: string): Promise<AgentCommand[]> => {
+    const warm = [...sessions.values()].find(
+      (session) =>
+        !session.turn &&
+        !session.closing &&
+        !session.draining &&
+        !session.poisoned &&
+        !session.rpc.failure &&
+        session.cwd === realCwd &&
+        session.commandsStamp === stamp &&
+        evaluateSessionReuse(session) === "reuse",
+    )
+    if (warm) {
+      clearTimeout(warm.timer)
+      try {
+        const reply = await warm.rpc.request("get_commands")
+        return parsePiCommands(reply, realCwd)
+      } finally {
+        if (!warm.turn && !warm.closing && !warm.draining && !warm.rpc.failure && idleMs > 0) {
+          warm.timer = setTimeout(() => {
+            void release(warm.sessionId, warm, "idle_retired", `pi process idle for ${idleMs} ms`)
+          }, idleMs)
+          warm.timer.unref?.()
+        }
+      }
+    }
+    if (disposing) throw new Error("pi adapter disposed")
+    let rpc: PiRpc | undefined
+    try {
+      // Never pass --approve here so pi's project-trust boundary stays intact; --no-session keeps discovery read-only.
+      rpc = new PiRpc([...(await argv(false)), "--no-session"], realCwd, { requestTimeoutMs })
+      discoveryProbes.add(rpc)
+      if (disposing) throw new Error("pi adapter disposed")
+      const reply = await rpc.request("get_commands")
+      return parsePiCommands(reply, realCwd)
+    } finally {
+      if (rpc) {
+        discoveryProbes.delete(rpc)
+        await rpc.close()
+      }
+    }
+  }
+
+  const listCommands = async (cwd: string): Promise<AgentCommand[]> => {
+    const realCwd = await realpath(cwd).catch(() => resolve(cwd))
+    const stamp = await piCatalogueStamp(realCwd)
+    const now = Date.now()
+    for (const [oldKey, oldEntry] of commandCache) {
+      if (now - oldEntry.at >= COMMANDS_CACHE_MS) commandCache.delete(oldKey)
+    }
+    const key = `${stamp}\0${realCwd}`
+    const hit = commandCache.get(key)
+    if (hit) {
+      commandCache.delete(key)
+      commandCache.set(key, hit)
+      return hit.commands
+    }
+    const entry = {
+      at: now,
+      commands: probeCommands(realCwd, stamp).catch((error: unknown) => {
+        if (commandCache.get(key) === entry) commandCache.delete(key)
+        throw error
+      }),
+    }
+    commandCache.set(key, entry)
+    if (commandCache.size > COMMANDS_CACHE_MAX) {
+      const oldest = commandCache.keys().next().value
+      if (oldest !== undefined) commandCache.delete(oldest)
+    }
+    return entry.commands
+  }
 
   const listModels = (): Promise<AgentModel[]> => {
     if (modelsFlight && modelsFlight.generation === catalogGeneration) return modelsFlight.promise
@@ -847,6 +968,7 @@ export function createPiAdapter(options: Options): AgentAdapter {
       const opened = new PiSession(ctx.sessionId, cwd, gated, await argv(gated), { requestTimeoutMs })
       opened.fingerprint = currentFingerprint()
       opened.runningVersion = options.diskVersion?.()
+      opened.commandsStamp = await piCatalogueStamp(cwd).catch(() => undefined)
       opened.rpc.onTimeout = (error) => poisonSession(opened, error)
       const prevOnFailure = opened.rpc.onFailure
       opened.rpc.onFailure = (error) => {
@@ -901,9 +1023,11 @@ export function createPiAdapter(options: Options): AgentAdapter {
       }
     },
     listModels,
+    listCommands,
     forgetDetect() {
       catalogGeneration += 1
       modelsFlight = undefined
+      commandCache.clear()
     },
     // isDefault / defaultEffort come from get_state: the model and thinking level pi itself starts with.
     catalogDefaultSource: "agent",
@@ -1029,10 +1153,13 @@ export function createPiAdapter(options: Options): AgentAdapter {
     },
     async dispose() {
       disposing = true
+      commandCache.clear()
+      const probes = [...discoveryProbes]
+      discoveryProbes.clear()
       const all = [...sessions.values(), ...drainingSessions]
       sessions.clear()
       drainingSessions.clear()
-      await Promise.all(all.map((session) => release(session.sessionId, session)))
+      await Promise.all([...probes.map((rpc) => rpc.close()), ...all.map((session) => release(session.sessionId, session))])
       const dir = await extensionDir?.catch(() => undefined)
       extensionDir = undefined
       if (dir) await rm(dir, { recursive: true, force: true })

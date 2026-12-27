@@ -255,6 +255,32 @@ export type LiveCardOptions = {
   syncProbeCooldownMs?: number
   /** Delay before one inline retry on transient ECONNRESET for plain updates (default 150ms). */
   plainResetRetryDelayMs?: number
+  /** Returns true when another session already rang a `done` on the same physical endpoint within the cooldown window. */
+  shouldMuteDoneAlert?: (deviceKey: string, sessionId: string) => boolean
+  /** Resolves the immutable audit eventId for a notice when it is planned so delayed fallbacks keep their original ID. */
+  resolveEventId?: (info: { sessionId: string; requestId?: string; kind: AlertKind }) => string | null
+  /** Reports confirmed Live Activity alerts, atomic fallbacks, and delegated fallback resolution outcomes for audit/cooldown. */
+  onAlertDelivered?: (info: {
+    deviceKey: string
+    sessionId: string
+    requestId?: string
+    eventId?: string
+    kind: AlertKind
+    deliveryId?: string
+    via: "liveactivity" | "fallback" | "fallback_resolve"
+    outcome: "alert" | "live_dedup" | "failed"
+    gatewayStatus: string
+    reason?: string
+  }) => void
+  /** Reports a `done` notice absorbed silently by an active deliverable card or shared 2-minute cooldown window. */
+  onNoticeAbsorbed?: (info: {
+    deviceKey: string
+    sessionId: string
+    requestId?: string
+    eventId?: string
+    kind: AlertKind
+    reason: string
+  }) => void
 }
 
 type RegisterInput = {
@@ -275,9 +301,13 @@ type SyncInput = {
 
 type Notice = {
   sessionId: string
+  requestId?: string
+  eventId?: string
   result: boolean
   /** A missing device is routed to a banner, even if it registers or takes focus later. */
-  cards: Map<string, "pending" | "accepted">
+  cards: Map<string, "pending" | "accepted" | "absorbed">
+  delegated?: Set<string>
+  sealedFallbacks?: Map<string, LiveFallbackPayload>
   send?: (deviceKey: string) => void
   prepareFallback?: (deviceKey: string) => LiveFallbackPayload | null
   onFallbackDelivered?: (deviceKey: string) => void
@@ -336,8 +366,9 @@ export class LiveCardNotifier {
   private lastUpdatedAt = 0
   /** The deployed gateway predates push-to-start: stop asking until restart. */
   private startRefused = false
-  /** The deployed gateway rejects `fallback` / `deliveryId` / `scope`; stop attaching until restart. */
+  /** The deployed gateway rejects `fallback` / `deliveryId` / `scope` / `event: "fallback"`; stop attaching until restart. */
   private fallbackRefused = false
+  private fallbackResolveRefused = false
   private scopeRefused = false
   private closed = false
   private readonly inlineRetryDelayMs: number
@@ -364,7 +395,7 @@ export class LiveCardNotifier {
     this.lingerMs = options.lingerMs ?? LINGER_MS
     this.requestTimeoutMs = options.requestTimeoutMs ?? GATEWAY_TIMEOUT_MS
     this.now = options.now ?? Date.now
-    this.log = options.log ?? ((line) => console.warn(line))
+    this.log = options.log ?? ((line) => console.warn(`${new Date().toISOString()} ${line}`))
     this.ladder = new AlertLadder((line) => this.log(`live-card: ${line}`))
     this.inlineRetryDelayMs = options.inlineRetryDelayMs ?? INLINE_RETRY_DELAY_MS
     this.plainResetRetryDelayMs = options.plainResetRetryDelayMs ?? DEFAULT_PLAIN_RESET_RETRY_DELAY_MS
@@ -434,6 +465,7 @@ export class LiveCardNotifier {
       if (same && previous) {
         this.drop(previous)
       } else {
+        if (previous) this.resolveDelegatedRetry(existingCard ?? this.cards.get(deviceKey), previous)
         this.store.deleteLiveCard(deviceKey)
         this.retireCard(deviceKey)
       }
@@ -445,6 +477,7 @@ export class LiveCardNotifier {
         diagnostics: this.diagnostics(deviceKey, existingCard, initialCandidates.length, null, null),
       }
     }
+    if (!same && previous) this.resolveDelegatedRetry(existingCard ?? this.cards.get(deviceKey), previous)
     this.store.putLiveCard(row)
     if (!same) this.resetCard(deviceKey)
     const current = this.card(deviceKey)
@@ -637,6 +670,15 @@ export class LiveCardNotifier {
 
   owns(deviceKey: string | undefined): boolean {
     return deviceKey !== undefined && this.store.liveCard(deviceKey) !== null
+  }
+
+  /** Read-only check for whether `deviceKey` currently holds a live card capable of receiving updates/fallbacks. */
+  hasDeliverableCard(deviceKey: string): boolean {
+    const row = this.store.liveCard(deviceKey)
+    if (!row) return false
+    const card = this.cards.get(deviceKey)
+    if (!card) return this.hasValidTicket(deviceKey)
+    return this.deliverable(row, card, !this.fallbackRefused)
   }
 
   // MARK: sessions
@@ -943,7 +985,7 @@ export class LiveCardNotifier {
   private carry(track: Track, requestId: string, send: (deviceKey: string) => void, fallback?: LiveNoticeFallback): ReadonlySet<string> {
     const rows = this.store.listLiveCards()
     const key = waitNoticeKey(track.sessionId, requestId)
-    const notice = this.planNotice(track, key, rows, false, fallback)
+    const notice = this.planNotice(track, key, rows, false, fallback, requestId)
     notice.send = send
     const covered = new Set(notice.cards.keys())
     this.touchAll(true, rows, key)
@@ -956,10 +998,17 @@ export class LiveCardNotifier {
     rows: readonly LiveCardRow[],
     result: boolean,
     fallback?: LiveNoticeFallback,
+    requestId?: string,
   ): Notice {
     const atomicFallback = Boolean(fallback?.atomic ?? fallback?.prepare)
+    const kind = alertKind(track)
+    const eventId = kind
+      ? (this.options.resolveEventId?.({ sessionId: track.sessionId, requestId, kind }) ?? undefined)
+      : undefined
     const notice: Notice = {
       sessionId: track.sessionId,
+      ...(requestId ? { requestId } : {}),
+      ...(eventId ? { eventId } : {}),
       result,
       cards: new Map(),
       ...(fallback?.prepare ? { prepareFallback: fallback.prepare } : {}),
@@ -969,7 +1018,18 @@ export class LiveCardNotifier {
     if (alertKey(track) === key) {
       for (const row of rows) {
         const card = this.card(row.device_key)
-        if (this.deliverable(row, card, atomicFallback) && this.focusFor(row, card) === track.sessionId) {
+        if (!this.deliverable(row, card, atomicFallback)) continue
+        const isFocused = this.focusFor(row, card) === track.sessionId
+        if (result && track.phase === "done") {
+          notice.cards.set(row.device_key, "absorbed")
+          this.options.onNoticeAbsorbed?.({
+            deviceKey: row.device_key,
+            sessionId: track.sessionId,
+            eventId,
+            kind: "done",
+            reason: isFocused ? "done_silent" : "card_active_absorbs_done",
+          })
+        } else if (isFocused) {
           notice.cards.set(row.device_key, "pending")
         }
       }
@@ -981,7 +1041,16 @@ export class LiveCardNotifier {
   private fallback(key: string, deviceKey: string) {
     const notice = this.notices.get(key)
     if (notice?.cards.get(deviceKey) !== "pending") return
+    if (notice.delegated?.has(deviceKey)) {
+      // Hard invariant: once a request carries { deliveryId, fallback }, never emit an out-of-band banner.
+      notice.cards.delete(deviceKey)
+      notice.delegated.delete(deviceKey)
+      notice.sealedFallbacks?.delete(deviceKey)
+      this.releaseRetiredNotice(key, notice)
+      return
+    }
     notice.cards.delete(deviceKey)
+    notice.sealedFallbacks?.delete(deviceKey)
     notice.send?.(deviceKey)
     this.releaseRetiredNotice(key, notice)
   }
@@ -1234,7 +1303,8 @@ export class LiveCardNotifier {
     const key = alertKey(track)
     const notice = key ? this.notices.get(key) : undefined
     // Push-to-start needs an alert, even when this phone already has a banner for the waiting event.
-    const kind = notice && notice.cards.get(deviceKey) !== "pending" ? "started" : alertKind(track) ?? "started"
+    const rawKind = alertKind(track)
+    const kind = notice && notice.cards.get(deviceKey) !== "pending" ? "started" : rawKind && rawKind !== "done" ? rawKind : "started"
     const alert = () => this.alertFor(start.locale, kind) ?? this.alertFor(start.locale, "started")
     // Clear on the lock screen without the app: only the phone's own id for this pairing, its colour, and a date.
     const attributes: Record<string, unknown> = { accountId: start.accountId, startedAt: swiftSeconds(now) }
@@ -1399,12 +1469,13 @@ export class LiveCardNotifier {
     const track = this.tracks.get(focus)!
     const key = alertKey(track)
     const notice = key ? this.notices.get(key) : undefined
-    // A view-only approval never alerts on the card (its banner is the signal); its first frame still goes at 10.
+    // A view-only approval or successful done never alerts on the card; its first frame still goes at 10.
     const viewOnly = track.phase === "waiting" && track.approval?.viewOnly === true
+    const silentDone = track.phase === "done"
     const reuse = key !== undefined && card.fsm.retryDelivery?.noticeKey === key && notice?.cards.get(deviceKey) === "pending"
     const fresh = key !== undefined && key !== card.fsm.alerted
-    const alert = !viewOnly && ((fresh && (!notice || notice.cards.get(deviceKey) === "pending")) || reuse)
-    const quietSure = fresh && viewOnly
+    const alert = !viewOnly && !silentDone && ((fresh && (!notice || notice.cards.get(deviceKey) === "pending")) || reuse)
+    const quietSure = fresh && (viewOnly || silentDone)
     if (alert || quietSure) card.fsm.alerted = key
     const state = this.render(row, card, true, candidates)
     card.fsm.lastSentAt = now
@@ -1513,6 +1584,41 @@ export class LiveCardNotifier {
       case "FallbackNotice":
         this.fallback(eff.noticeKey, card.deviceKey)
         return
+      case "ResolveDelegatedFallback": {
+        const notice = this.notices.get(eff.noticeKey)
+        if (notice?.cards.get(card.deviceKey) !== "pending") {
+          notice?.delegated?.delete(card.deviceKey)
+          notice?.sealedFallbacks?.delete(card.deviceKey)
+          if (notice) this.releaseRetiredNotice(eff.noticeKey, notice)
+          return
+        }
+        const row = this.store.liveCard(card.deviceKey)
+        const fallbackPayload =
+          notice.sealedFallbacks?.get(card.deviceKey) ?? notice.prepareFallback?.(card.deviceKey) ?? undefined
+        const sessionId = notice.sessionId
+        const requestId = notice.requestId
+        const eventId = notice.eventId
+        notice.cards.delete(card.deviceKey)
+        notice.delegated?.delete(card.deviceKey)
+        notice.sealedFallbacks?.delete(card.deviceKey)
+        this.releaseRetiredNotice(eff.noticeKey, notice)
+        if (!row || !fallbackPayload || !this.options.gateway) {
+          this.options.onAlertDelivered?.({
+            deviceKey: card.deviceKey,
+            sessionId,
+            requestId,
+            eventId,
+            kind: eff.kind,
+            deliveryId: eff.deliveryId,
+            via: "fallback_resolve",
+            outcome: "failed",
+            gatewayStatus: "missing_row_or_fallback",
+          })
+          return
+        }
+        void this.postFallbackResolve(row, eff.deliveryId, eff.kind, sessionId, requestId, eventId, fallbackPayload)
+        return
+      }
       case "CheckReassert": {
         if (this.closed || this.cards.get(card.deviceKey) !== card) return
         const track = this.tracks.get(eff.focus)
@@ -1793,7 +1899,15 @@ export class LiveCardNotifier {
     if (dismissalDate !== undefined) body.dismissalDate = dismissalDate
     if (alert) body.alert = alert
     if (deliveryId && !this.fallbackRefused) body.deliveryId = deliveryId
-    if (fallbackPayload && deliveryId && !this.fallbackRefused) body.fallback = fallbackPayload
+    if (fallbackPayload && deliveryId && !this.fallbackRefused) {
+      body.fallback = fallbackPayload
+      if (notice) {
+        if (!notice.delegated) notice.delegated = new Set()
+        notice.delegated.add(row.device_key)
+        if (!notice.sealedFallbacks) notice.sealedFallbacks = new Map()
+        notice.sealedFallbacks.set(row.device_key, fallbackPayload)
+      }
+    }
     const timeout = () => AbortSignal.timeout(this.requestTimeoutMs)
     for (let attempt = 1; attempt <= 2; attempt++) {
       // A newer frame took this one's place: not a failure, nothing to retry or fall back to.
@@ -1822,9 +1936,24 @@ export class LiveCardNotifier {
           }
         }
         const delegated = body.fallback !== undefined
+        const reason = error instanceof Error ? error.message : String(error)
+        if (delegated && alertKindValue === "done" && notice) {
+          this.options.onAlertDelivered?.({
+            deviceKey: row.device_key,
+            sessionId: notice.sessionId,
+            requestId: notice.requestId,
+            eventId: notice.eventId,
+            kind: "done",
+            deliveryId,
+            via: "liveactivity",
+            outcome: "live_dedup",
+            gatewayStatus: "timeout_delegated",
+            reason,
+          })
+        }
         return {
           status: "failed",
-          error: `gateway unreachable: ${error instanceof Error ? error.message : String(error)}`,
+          error: `gateway unreachable: ${reason}`,
           retryable: event === "update",
           noticeKey,
           skipFallback: delegated,
@@ -1846,13 +1975,39 @@ export class LiveCardNotifier {
           this.options.onEndpointResolved?.(device.id, ticket, okReply.endpoint)
         }
         if (event === "update" && noticeKey && notice) {
+          notice.delegated?.delete(row.device_key)
+          notice.sealedFallbacks?.delete(row.device_key)
           if (okReply.delivered === "fallback") {
             if (notice.cards.delete(row.device_key)) {
               notice.onFallbackDelivered?.(row.device_key)
+              this.options.onAlertDelivered?.({
+                deviceKey: row.device_key,
+                sessionId: notice.sessionId,
+                requestId: notice.requestId,
+                eventId: notice.eventId,
+                kind: alertKindValue ?? "done",
+                deliveryId,
+                via: "fallback",
+                outcome: "alert",
+                gatewayStatus: "200:fallback",
+              })
               this.releaseRetiredNotice(noticeKey, notice)
             }
           } else if (notice.cards.get(row.device_key) === "pending") {
             notice.cards.set(row.device_key, "accepted")
+            if (alertKindValue) {
+              this.options.onAlertDelivered?.({
+                deviceKey: row.device_key,
+                sessionId: notice.sessionId,
+                requestId: notice.requestId,
+                eventId: notice.eventId,
+                kind: alertKindValue,
+                deliveryId,
+                via: "liveactivity",
+                outcome: "alert",
+                gatewayStatus: "200:liveactivity",
+              })
+            }
             this.releaseRetiredNotice(noticeKey, notice)
           }
         }
@@ -1870,9 +2025,12 @@ export class LiveCardNotifier {
       if (
         response.status === 400 &&
         (body.fallback !== undefined || body.deliveryId !== undefined) &&
-        `${reply.error ?? ""} ${reply.message ?? ""} ${reply.detail ?? ""}`.match(/fallback|deliveryId/)
+        /(fallback|deliveryId)/.test(`${reply.error ?? ""} ${reply.message ?? ""} ${reply.detail ?? ""}`) &&
+        !/fallback\.(ciphertext|collapseId)/.test(`${reply.message ?? ""} ${reply.detail ?? ""}`)
       ) {
         this.fallbackRefused = true
+        notice?.delegated?.delete(row.device_key)
+        notice?.sealedFallbacks?.delete(row.device_key)
         delete body.fallback
         delete body.deliveryId
         attempt = 0
@@ -1907,12 +2065,28 @@ export class LiveCardNotifier {
       }
       const fallbackDelivered = reply.fallbackDelivered === true
       if (fallbackDelivered && noticeKey) {
+        notice?.delegated?.delete(row.device_key)
+        notice?.sealedFallbacks?.delete(row.device_key)
         if (notice?.cards.delete(row.device_key)) {
           notice.onFallbackDelivered?.(row.device_key)
+          this.options.onAlertDelivered?.({
+            deviceKey: row.device_key,
+            sessionId: notice.sessionId,
+            requestId: notice.requestId,
+            eventId: notice.eventId,
+            kind: alertKindValue ?? "done",
+            deliveryId,
+            via: "fallback",
+            outcome: "alert",
+            gatewayStatus: "410:fallback",
+          })
           this.releaseRetiredNotice(noticeKey, notice)
         }
       }
+      const delegated = body.fallback !== undefined && !fallbackDelivered
       if ((response.status === 410 && reply.reason && BAD_TICKET_REASONS.has(reply.reason)) || (response.status === 400 && reply.error === "bad_ticket")) {
+        notice?.delegated?.delete(row.device_key)
+        notice?.sealedFallbacks?.delete(row.device_key)
         if (device && this.store.clearDevicePushToken(device.id, ticket)) this.options.onTicketDropped?.(device, reply.reason ?? reply.error ?? "bad_ticket")
         return {
           status: "failed",
@@ -1920,11 +2094,14 @@ export class LiveCardNotifier {
           retryable: false,
           stopPending: true,
           noticeKey: fallbackDelivered ? undefined : noticeKey,
-          skipFallback: fallbackDelivered,
+          skipFallback: fallbackDelivered || delegated,
         }
       }
       if (response.status === 410) {
-        // The phone ended the card (or the gateway predates r68 0-4 and says no more): drop the row, stop the beat.
+        // HTTP 410 without fallbackDelivered means neither Live Activity nor fallback was delivered
+        // (gateway returns 200 when atomic fallback runs, or a legacy gateway ignored fallback).
+        notice?.delegated?.delete(row.device_key)
+        notice?.sealedFallbacks?.delete(row.device_key)
         return {
           status: "failed",
           error: `push failed with 410 ${reply.reason ?? ""}; card gone`.trimEnd(),
@@ -1932,19 +2109,161 @@ export class LiveCardNotifier {
           dropCard: event === "update",
           noticeKey: fallbackDelivered ? undefined : noticeKey,
           skipFallback: fallbackDelivered,
+          delegated: false,
         }
       }
       const retryable = event === "update" && (response.status === 429 || response.status >= 500)
       const retryAfterMs = this.parseRetryAfterMs(response.headers.get("Retry-After"))
+      if (!retryable) {
+        notice?.delegated?.delete(row.device_key)
+        notice?.sealedFallbacks?.delete(row.device_key)
+      }
       return {
         status: "failed",
         error: `push failed with ${response.status} ${reply.error ?? ""}`.trimEnd(),
         retryable,
         retryAfterMs,
         noticeKey,
+        skipFallback: retryable ? delegated : false,
+        delegated: retryable ? delegated : false,
       }
     }
     return { status: "superseded" }
+  }
+
+  /**
+   * Resolves a delegated `waiting`/`question`/`failed` delivery through the gateway's `event: "fallback"` endpoint.
+   * Never invokes `PushNotifier.notify()`, preserving the hard dedup invariant even when resolution fails.
+   */
+  private async postFallbackResolve(
+    row: LiveCardRow,
+    deliveryId: string,
+    kind: AlertKind,
+    sessionId: string,
+    requestId: string | undefined,
+    eventId: string | undefined,
+    fallbackPayload: LiveFallbackPayload,
+  ): Promise<void> {
+    if (this.closed || !this.options.gateway) return
+    const report = (outcome: "alert" | "live_dedup" | "failed", gatewayStatus: string, reason?: string) => {
+      this.options.onAlertDelivered?.({
+        deviceKey: row.device_key,
+        sessionId,
+        requestId,
+        eventId,
+        kind,
+        deliveryId,
+        via: "fallback_resolve",
+        outcome,
+        gatewayStatus,
+        reason,
+      })
+    }
+    if (this.fallbackResolveRefused) {
+      report("failed", "400:unsupported", "fallback_resolve_refused")
+      return
+    }
+    const body: Record<string, unknown> = {
+      kind: "liveactivity",
+      token: row.push_token,
+      event: "fallback",
+      deliveryId,
+      fallback: fallbackPayload,
+    }
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (this.closed) return
+      const currentDevice = this.store.deviceByKey(row.device_key)
+      const currentTicket = currentDevice?.push_token
+      if (!currentDevice || !currentTicket || !isPushTicket(currentTicket)) {
+        report("failed", "no_ticket")
+        return
+      }
+      body.ticket = currentTicket
+      if (!this.scopeRefused && !currentDevice.push_endpoint && this.options.onEndpointResolved !== undefined) {
+        body.scope = this.store.pushScope()
+      } else {
+        delete body.scope
+      }
+      let response: Response
+      try {
+        response = await this.fetch(`${this.options.gateway}/v1/push`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        })
+      } catch (error) {
+        if (this.closed) return
+        if (attempt === 1) {
+          await sleepUntilAborted(this.inlineRetryDelayMs)
+          continue
+        }
+        const reason = error instanceof Error ? error.message : String(error)
+        this.log(`live-card: device ${row.device_key.slice(0, 8)} fallback resolve unreachable: ${reason}`)
+        report("failed", "network_error", reason)
+        return
+      }
+      if (this.closed) {
+        void response.body?.cancel().catch(() => undefined)
+        return
+      }
+      if (response.ok) {
+        const okReply = (await response.json().catch(() => ({}))) as {
+          endpoint?: string
+          delivered?: string
+          deduplicated?: boolean
+        }
+        if (this.closed) return
+        if (typeof okReply.endpoint === "string" && okReply.endpoint) {
+          this.options.onEndpointResolved?.(currentDevice.id, currentTicket, okReply.endpoint)
+        }
+        if (okReply.delivered === "fallback" && !okReply.deduplicated) {
+          report("alert", "200:fallback")
+        } else {
+          report(
+            "live_dedup",
+            okReply.delivered === "fallback" ? "200:fallback:dedup" : "200:liveactivity:dedup",
+          )
+        }
+        return
+      }
+      if (response.status >= 500 && attempt === 1) {
+        await sleepUntilAborted(this.inlineRetryDelayMs)
+        continue
+      }
+      const reply = (await response.json().catch(() => ({}))) as {
+        error?: string
+        reason?: string
+        message?: string
+        detail?: string
+      }
+      if (this.closed) return
+      const detail = `${reply.error ?? ""} ${reply.message ?? ""} ${reply.detail ?? ""}`
+      if (response.status === 400 && body.scope !== undefined && detail.includes("scope")) {
+        if (!this.scopeRefused) {
+          this.log(`live-card: gateway rejected scope (${reply.message ?? reply.error ?? "400"}); endpoint attachment disabled until restart`)
+        }
+        this.scopeRefused = true
+        delete body.scope
+        attempt = 0
+        continue
+      }
+      if (response.status === 400 && /event must be|unsupported|unknown.*(?:event|fallback)/i.test(detail)) {
+        this.fallbackResolveRefused = true
+        this.log("live-card: push gateway does not support event=fallback yet; delegated fallback skipped")
+        report("failed", "400:unsupported", "fallback_resolve_refused")
+        return
+      }
+      if ((response.status === 410 && reply.reason && BAD_TICKET_REASONS.has(reply.reason)) || (response.status === 400 && reply.error === "bad_ticket")) {
+        if (this.store.clearDevicePushToken(currentDevice.id, currentTicket)) this.options.onTicketDropped?.(currentDevice, reply.reason ?? reply.error ?? "bad_ticket")
+        report("failed", `${response.status}:bad_ticket`, reply.reason ?? reply.error)
+        return
+      }
+      const msg = `${response.status} ${reply.error ?? ""} ${reply.reason ?? ""}`.trim()
+      this.log(`live-card: device ${row.device_key.slice(0, 8)} fallback resolve failed with ${msg}`)
+      report("failed", msg, reply.reason ?? reply.error)
+      return
+    }
   }
 
   private parseRetryAfterMs(retryAfter: string | null): number | null {
@@ -2074,6 +2393,8 @@ export class LiveCardNotifier {
     }
     for (const [key, notice] of [...this.notices]) {
       notice.cards.delete(deviceKey)
+      notice.delegated?.delete(deviceKey)
+      notice.sealedFallbacks?.delete(deviceKey)
       this.releaseRetiredNotice(key, notice)
     }
     if (this.trackPruneTimer) this.pruneTracks(this.store.listLiveCards())
@@ -2096,11 +2417,51 @@ export class LiveCardNotifier {
     this.card(deviceKey)
   }
 
+  /** Resolves an abandoned delegated retry before card retirement or token replacement drops it. */
+  private resolveDelegatedRetry(card: Card | undefined, row: LiveCardRow | null) {
+    const delivery = card?.fsm.retryDelivery
+    if (!card || !row || !delivery?.delegated) return
+    card.fsm.retryDelivery = undefined
+    if (delivery.kind === "done") return
+    const notice = this.notices.get(delivery.noticeKey)
+    if (notice?.cards.get(row.device_key) !== "pending") {
+      notice?.delegated?.delete(row.device_key)
+      notice?.sealedFallbacks?.delete(row.device_key)
+      if (notice) this.releaseRetiredNotice(delivery.noticeKey, notice)
+      return
+    }
+    const fallbackPayload =
+      notice.sealedFallbacks?.get(row.device_key) ?? notice.prepareFallback?.(row.device_key) ?? undefined
+    const sessionId = notice.sessionId
+    const requestId = notice.requestId
+    const eventId = notice.eventId
+    notice.cards.delete(row.device_key)
+    notice.delegated?.delete(row.device_key)
+    notice.sealedFallbacks?.delete(row.device_key)
+    this.releaseRetiredNotice(delivery.noticeKey, notice)
+    if (!fallbackPayload || !this.options.gateway) {
+      this.options.onAlertDelivered?.({
+        deviceKey: row.device_key,
+        sessionId,
+        requestId,
+        eventId,
+        kind: delivery.kind,
+        deliveryId: delivery.deliveryId,
+        via: "fallback_resolve",
+        outcome: "failed",
+        gatewayStatus: "missing_row_or_fallback",
+      })
+      return
+    }
+    void this.postFallbackResolve(row, delivery.deliveryId, delivery.kind, sessionId, requestId, eventId, fallbackPayload)
+  }
+
   private dropRowAndCard(row: LiveCardRow, card: Card | undefined) {
     if (!this.holds(row)) {
       if (card) this.resolveEndWaiters(card, false)
       return
     }
+    this.resolveDelegatedRetry(card, row)
     const waiters = card ? card.endWaiters.splice(0, card.endWaiters.length) : []
     this.store.deleteLiveCard(row.device_key, row.push_token)
     if (card) {

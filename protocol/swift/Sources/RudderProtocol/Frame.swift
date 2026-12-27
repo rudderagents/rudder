@@ -147,6 +147,32 @@ public struct RudderFrame: Codable, Sendable, Equatable {
     public static func invoke(id: String, method: String, params: [String: RudderJSON] = [:]) -> RudderFrame {
         RudderFrame(id: id, type: .invoke, method: method, params: params)
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let v = try c.decode(Int.self, forKey: .v)
+        guard (rudderProtocolMin...rudderProtocolVersion).contains(v) else {
+            throw RudderFrameVersionError(version: v)
+        }
+        self.v = v
+        self.id = try c.decode(String.self, forKey: .id)
+        self.type = try c.decode(RudderFrameType.self, forKey: .type)
+        self.method = try c.decodeIfPresent(String.self, forKey: .method)
+        self.params = try c.decodeIfPresent([String: RudderJSON].self, forKey: .params)
+        self.result = try c.decodeIfPresent(RudderJSON.self, forKey: .result)
+        self.error = try c.decodeIfPresent(RudderErrorBody.self, forKey: .error)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.payload = try c.decodeIfPresent(RudderJSON.self, forKey: .payload)
+        self.eventId = try c.decodeIfPresent(Int.self, forKey: .eventId)
+        self.prev = try c.decodeIfPresent(Int.self, forKey: .prev)
+        self.tip = try c.decodeIfPresent(Int.self, forKey: .tip)
+        self.binaryPayload = nil
+    }
+}
+
+public struct RudderFrameVersionError: Error, Sendable, Equatable {
+    public let version: Int
+    public init(version: Int) { self.version = version }
 }
 
 public extension RudderFrame {
@@ -158,6 +184,9 @@ public extension RudderFrame {
         }
         guard let v = strictInt(object["v"]) else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing or invalid frame version"))
+        }
+        guard (rudderProtocolMin...rudderProtocolVersion).contains(v) else {
+            throw RudderFrameVersionError(version: v)
         }
         guard let id = object["id"] as? String else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "missing or invalid frame id"))
@@ -281,7 +310,15 @@ public enum RudderBinaryFrame {
         }
         var frame = try RudderFrame.decodeData(headerData)
         let payloadStart = data.startIndex + 8 + headerData.count
-        frame.binaryPayload = payloadStart >= data.endIndex ? Data() : Data(data[payloadStart...])
+        if payloadStart >= data.endIndex {
+            frame.binaryPayload = Data()
+        } else {
+            let slice = data[payloadStart...]
+            // Avoid copying the payload buffer unless a huge discarded prefix would pin wasted memory.
+            frame.binaryPayload = (payloadStart - data.startIndex > 4096 && payloadStart - data.startIndex > slice.count)
+                ? Data(slice)
+                : slice
+        }
         return frame
     }
 }
@@ -802,7 +839,7 @@ public struct RudderQuestionAnswerSpec: Equatable, Hashable, Sendable {
     }
 
     public init?(json: RudderJSON) {
-        guard let version = json["version"]?.exactInt, version == 1,
+        guard let version = json["version"]?.exactInt, version >= 1,
               let kindRaw = json["kind"]?.string, let kind = Kind(rawValue: kindRaw),
               let rawItems = json["items"]?.array, !rawItems.isEmpty else { return nil }
         let items = rawItems.compactMap(RudderQuestionAnswerItem.init(json:))
@@ -1080,7 +1117,7 @@ public struct RudderReplyCard: Equatable, Hashable, Sendable, Identifiable {
     }
 
     public init?(json: RudderJSON) {
-        guard let version = json["version"]?.exactInt, version == 1,
+        guard let version = json["version"]?.exactInt, version >= 1,
               let id = json["id"]?.string, !id.isEmpty,
               let originRaw = json["origin"]?.string, let origin = RudderReplyCardOrigin(rawValue: originRaw),
               let kindRaw = json["kind"]?.string, let kind = RudderReplyCardKind(rawValue: kindRaw),
@@ -2014,11 +2051,14 @@ public struct RudderGitStatus: Equatable, Sendable {
     public var conflictedCount: Int
     public var defaultBranch: String?
     public var isDefaultBranch: Bool
+    public var hasRemote: Bool
+    public var aheadOfDefault: Int?
 
     public init(root: String, branch: String?, oid: String? = nil, upstream: String? = nil, ahead: Int = 0, behind: Int = 0,
                 files: [RudderGitFile], filesTruncated: Bool = false, structured: Bool = true,
                 stagedCount: Int? = nil, unstagedCount: Int? = nil, untrackedCount: Int? = nil, conflictedCount: Int? = nil,
-                defaultBranch: String? = nil, isDefaultBranch: Bool? = nil) {
+                defaultBranch: String? = nil, isDefaultBranch: Bool? = nil,
+                hasRemote: Bool = true, aheadOfDefault: Int? = nil) {
         self.root = root
         self.branch = branch
         self.oid = oid
@@ -2034,6 +2074,8 @@ public struct RudderGitStatus: Equatable, Sendable {
         self.conflictedCount = conflictedCount ?? files.filter { $0.status == "U" }.count
         self.defaultBranch = defaultBranch
         self.isDefaultBranch = isDefaultBranch ?? (branch.map { $0 == defaultBranch || $0 == "main" || $0 == "master" } ?? false)
+        self.hasRemote = hasRemote
+        self.aheadOfDefault = aheadOfDefault
     }
 
     public init(json: RudderJSON) {
@@ -2052,7 +2094,9 @@ public struct RudderGitStatus: Equatable, Sendable {
             untrackedCount: json["untrackedCount"]?.int,
             conflictedCount: json["conflictedCount"]?.int,
             defaultBranch: json["defaultBranch"]?.string,
-            isDefaultBranch: json["isDefaultBranch"]?.bool
+            isDefaultBranch: json["isDefaultBranch"]?.bool,
+            hasRemote: json["hasRemote"]?.bool ?? true,
+            aheadOfDefault: json["aheadOfDefault"]?.int
         )
     }
 
@@ -2538,6 +2582,60 @@ public extension RudderChatMessage {
 }
 
 public struct RudderChatMessage: Equatable, Sendable, Identifiable {
+    private struct Payload: Equatable, Sendable {
+        var replyQuestion: RudderQuestion?
+        var replyCard: RudderReplyCard?
+        var turnEnd: RudderMessageTurnEnd?
+        var permission: RudderPermission?
+        var question: RudderQuestion?
+        var tool: RudderToolCall?
+        var reasoning: RudderReasoning?
+        var plan: RudderPlan?
+        var image: RudderAgentImage?
+        var compaction: RudderCompaction?
+        var agentSwitch: RudderAgentSwitch?
+        var limitRecovery: RudderTurnLimitRecovery?
+        var agentError: RudderAgentError?
+        var copy: RudderCopy?
+        var run: RudderReplyRun?
+
+        var isEmpty: Bool {
+            replyQuestion == nil
+                && replyCard == nil
+                && turnEnd == nil
+                && permission == nil
+                && question == nil
+                && tool == nil
+                && reasoning == nil
+                && plan == nil
+                && image == nil
+                && compaction == nil
+                && agentSwitch == nil
+                && limitRecovery == nil
+                && agentError == nil
+                && copy == nil
+                && run == nil
+        }
+    }
+
+    // Copy-on-write storage: shared instances are never mutated unless `isKnownUniquelyReferenced` succeeds.
+    private final class PayloadBox: Equatable, @unchecked Sendable {
+        var value: Payload
+
+        init(_ value: Payload) {
+            self.value = value
+        }
+
+        func copy() -> PayloadBox {
+            PayloadBox(value)
+        }
+
+        static func == (lhs: PayloadBox, rhs: PayloadBox) -> Bool {
+            if lhs === rhs { return true }
+            return lhs.value == rhs.value
+        }
+    }
+
     public var id: String
     public var sessionId: String
     public var seq: Int
@@ -2546,34 +2644,77 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     public var text: String
     /// Structured choices attached to a Codex asynchronous reply. Empty on older messages.
     public var replyChoices: [String]
-    private var replyQuestionStorage: QuestionStorage<RudderQuestion>?
-    public var replyQuestion: RudderQuestion? {
-        get { replyQuestionStorage?.value }
-        set { replyQuestionStorage = newValue.map(QuestionStorage.stored) }
+    private var payload: PayloadBox?
+
+    private mutating func mutatePayload(_ body: (inout Payload) -> Void) {
+        if payload == nil {
+            var created = Payload()
+            body(&created)
+            if !created.isEmpty {
+                payload = PayloadBox(created)
+            }
+            return
+        }
+        if !isKnownUniquelyReferenced(&payload) {
+            payload = payload?.copy()
+        }
+        guard let box = payload else { return }
+        body(&box.value)
+        if box.value.isEmpty {
+            payload = nil
+        }
     }
-    private var replyCardStorage: QuestionStorage<RudderReplyCard>?
+
+    public var replyQuestion: RudderQuestion? {
+        get { payload?.value.replyQuestion }
+        set { mutatePayload { $0.replyQuestion = newValue } }
+    }
     public var replyCard: RudderReplyCard? {
-        get { replyCardStorage?.value }
-        set { replyCardStorage = newValue.map(QuestionStorage.stored) }
+        get { payload?.value.replyCard }
+        set { mutatePayload { $0.replyCard = newValue } }
     }
     /// A verified native reply identity, scoped to the agent session.
     public var replyGroupId: String?
     public var clientMessageId: String?
     public var clientDeviceId: String?
     public var turnId: String?
-    public var turnEnd: RudderMessageTurnEnd?
+    public var turnEnd: RudderMessageTurnEnd? {
+        get { payload?.value.turnEnd }
+        set { mutatePayload { $0.turnEnd = newValue } }
+    }
     /// The turn an agent row was written in (newer rudderd); nil on prompts and from older rudderd.
     public var inTurn: String?
-    public var permission: RudderPermission?
-    public var question: RudderQuestion?
-    public var tool: RudderToolCall?
-    public var reasoning: RudderReasoning?
-    public var plan: RudderPlan?
+    public var permission: RudderPermission? {
+        get { payload?.value.permission }
+        set { mutatePayload { $0.permission = newValue } }
+    }
+    public var question: RudderQuestion? {
+        get { payload?.value.question }
+        set { mutatePayload { $0.question = newValue } }
+    }
+    public var tool: RudderToolCall? {
+        get { payload?.value.tool }
+        set { mutatePayload { $0.tool = newValue } }
+    }
+    public var reasoning: RudderReasoning? {
+        get { payload?.value.reasoning }
+        set { mutatePayload { $0.reasoning = newValue } }
+    }
+    public var plan: RudderPlan? {
+        get { payload?.value.plan }
+        set { mutatePayload { $0.plan = newValue } }
+    }
     // Milliseconds since 1970, daemon clock; 0 when absent.
     public var createdAt: Double
     /// Set on a `kind == "image"` row. Absent on every older message.
-    public var image: RudderAgentImage?
-    public var compaction: RudderCompaction?
+    public var image: RudderAgentImage? {
+        get { payload?.value.image }
+        set { mutatePayload { $0.image = newValue } }
+    }
+    public var compaction: RudderCompaction? {
+        get { payload?.value.compaction }
+        set { mutatePayload { $0.compaction = newValue } }
+    }
     /// The daemon kept the fold fields and left out tool output, diff patches, or the rest of a thought.
     public var trimmed: Bool
     /// This turn's images, filled in by the timeline. Not on the wire.
@@ -2593,12 +2734,24 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     /// computer or the phone sent for the user (drawn as a notice row, `RudderResumeOrigin`). nil on every other row.
     public var origin: String?
     /// r72: on `session.switchAgent`'s notice row, the agent and model the session left and took.
-    public var agentSwitch: RudderAgentSwitch?
+    public var agentSwitch: RudderAgentSwitch? {
+        get { payload?.value.agentSwitch }
+        set { mutatePayload { $0.agentSwitch = newValue } }
+    }
     /// r48: set on a `kind == "error"` row whose cause the daemon named.
-    public var limitRecovery: RudderTurnLimitRecovery?
-    public var agentError: RudderAgentError?
+    public var limitRecovery: RudderTurnLimitRecovery? {
+        get { payload?.value.limitRecovery }
+        set { mutatePayload { $0.limitRecovery = newValue } }
+    }
+    public var agentError: RudderAgentError? {
+        get { payload?.value.agentError }
+        set { mutatePayload { $0.agentError = newValue } }
+    }
     /// `text` as a code the app words in its own language (an error row, a notice rudderd wrote). Nil on most rows.
-    public var copy: RudderCopy?
+    public var copy: RudderCopy? {
+        get { payload?.value.copy }
+        set { mutatePayload { $0.copy = newValue } }
+    }
     /// v56: brought over from a terminal Claude transcript; read-only history (approvals and questions show their result).
     public var imported: Bool
     /// v56: `kind == "handoff"` rows: "terminal" / "phone" dividers, or "earlier", the marker for rows still on the computer.
@@ -2611,7 +2764,10 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
     public var rev: Int
     /// v66 B2: this reply is several of the turn's text messages drawn as one bubble. Filled in by the timeline, not on
     /// the wire.
-    public var run: RudderReplyRun? = nil
+    public var run: RudderReplyRun? {
+        get { payload?.value.run }
+        set { mutatePayload { $0.run = newValue } }
+    }
     /// True while a live `agent_continue` turn is still summarizing before its first reply bubble. Not on the wire.
     public var agentContinueSummarizing: Bool = false
 
@@ -2663,22 +2819,30 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         self.role = role
         self.text = text
         self.replyChoices = replyChoices
-        replyQuestionStorage = replyQuestion.map(QuestionStorage.stored)
-        replyCardStorage = replyCard.map(QuestionStorage.stored)
+        let initialPayload = Payload(
+            replyQuestion: replyQuestion,
+            replyCard: replyCard,
+            turnEnd: turnEnd,
+            permission: permission,
+            question: question,
+            tool: tool,
+            reasoning: reasoning,
+            plan: plan,
+            image: image,
+            compaction: compaction,
+            agentSwitch: agentSwitch,
+            limitRecovery: limitRecovery,
+            agentError: agentError,
+            copy: copy,
+            run: nil
+        )
+        self.payload = initialPayload.isEmpty ? nil : PayloadBox(initialPayload)
         self.replyGroupId = replyGroupId
         self.clientMessageId = clientMessageId
         self.clientDeviceId = clientDeviceId
         self.turnId = turnId
-        self.turnEnd = turnEnd
         self.inTurn = inTurn
-        self.permission = permission
-        self.question = question
-        self.tool = tool
-        self.reasoning = reasoning
-        self.plan = plan
         self.createdAt = createdAt
-        self.image = image
-        self.compaction = compaction
         self.trimmed = trimmed
         self.gallery = gallery
         self.steer = steer
@@ -2686,15 +2850,11 @@ public struct RudderChatMessage: Equatable, Sendable, Identifiable {
         self.steerWaiting = steerWaiting
         self.attachments = attachments
         self.origin = origin
-        self.limitRecovery = limitRecovery
-        self.agentError = agentError
         self.imported = imported
         self.handoff = handoff
         self.handoffEarlier = handoffEarlier
         self.summary = summary
         self.rev = rev
-        self.agentSwitch = agentSwitch
-        self.copy = copy
     }
 
     public init?(json: RudderJSON) {
@@ -3191,6 +3351,55 @@ public struct RudderForkOrigin: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Summary of a running turn's provisional file changes attached to `session.runningChanges` so clients can render
+/// the changes card on Frame 0 before their first post-open `turn.changes` RPC.
+public struct RudderRunningChanges: Equatable, Hashable, Sendable {
+    public var turnId: String
+    public var files: Int
+    public var added: Int
+    public var removed: Int
+    public var names: [String]
+    /// `"git"` or `"tools"` when reported by newer rudderd; nil from older daemons.
+    public var source: String?
+
+    public init(turnId: String, files: Int, added: Int = 0, removed: Int = 0, names: [String] = [], source: String? = nil) {
+        self.turnId = turnId
+        self.files = files
+        self.added = added
+        self.removed = removed
+        self.names = names
+        self.source = source
+    }
+
+    public init?(json: RudderJSON) {
+        guard let turnId = json["turnId"]?.string, !turnId.isEmpty,
+              let files = json["files"]?.int, files > 0
+        else { return nil }
+        let rawSource = json["source"]?.string
+        let source = (rawSource == "git" || rawSource == "tools") ? rawSource : nil
+        self.init(
+            turnId: turnId,
+            files: files,
+            added: max(0, json["added"]?.int ?? 0),
+            removed: max(0, json["removed"]?.int ?? 0),
+            names: json["names"]?.array?.compactMap(\.string).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? [],
+            source: source
+        )
+    }
+
+    public var json: RudderJSON {
+        var fields: [String: RudderJSON] = [
+            "turnId": .string(turnId),
+            "files": .number(Double(files)),
+            "added": .number(Double(added)),
+            "removed": .number(Double(removed)),
+        ]
+        if !names.isEmpty { fields["names"] = .array(names.map(RudderJSON.string)) }
+        if let source { fields["source"] = .string(source) }
+        return .object(fields)
+    }
+}
+
 public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
     public var id: String
     public var title: String
@@ -3260,6 +3469,8 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
     public var autoResumeAt: Double?
     /// #3: what the session really runs with; nil from older daemons and while rudderd knows nothing yet.
     public var resolved: RudderResolvedSettings?
+    /// Provisional changes summary for the active running turn; nil when idle, outside git, or from older daemons.
+    public var runningChanges: RudderRunningChanges?
     /// v259: parent session/message lineage when created as a subchat or fork with origin context.
     public var forkedFrom: RudderForkOrigin?
 
@@ -3297,7 +3508,8 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
         autoResumeAt: Double? = nil,
         activeAt: Double? = nil,
         resolved: RudderResolvedSettings? = nil,
-        forkedFrom: RudderForkOrigin? = nil
+        forkedFrom: RudderForkOrigin? = nil,
+        runningChanges: RudderRunningChanges? = nil
     ) {
         self.id = id
         self.title = title
@@ -3333,6 +3545,7 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
         self.activeAt = activeAt
         self.resolved = resolved
         self.forkedFrom = forkedFrom
+        self.runningChanges = runningChanges
     }
 
     /// The home list's order key: `activeAt`, or `updatedAt` when neither rudderd nor the runtime set one.
@@ -3459,7 +3672,8 @@ public struct RudderSession: Equatable, Hashable, Sendable, Identifiable {
             autoResumeAt: json["autoResumeAt"]?.number,
             activeAt: json["activeAt"]?.number,
             resolved: RudderResolvedSettings(json: json["resolved"]),
-            forkedFrom: json["forkedFrom"].flatMap(RudderForkOrigin.init(json:))
+            forkedFrom: json["forkedFrom"].flatMap(RudderForkOrigin.init(json:)),
+            runningChanges: json["runningChanges"].flatMap(RudderRunningChanges.init(json:))
         )
     }
 }

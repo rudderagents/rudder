@@ -3,8 +3,9 @@
 // routed by `sessionID` to the session's active turn. Contract: t3code provider-opencode adapter, recordings in
 // fixtures/opencode/recorded (opencode 1.19.6).
 import { mkdtemp, realpath, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { homedir, tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { classifyPathSource, COMMAND_LIMITS, commandNamesIn, projectDirs } from "../commands"
 import { copyOf } from "../phone-copy"
 import { AgentError, classifyAgentFailure } from "./agent-error"
 import { opencodePromptParts } from "./images"
@@ -37,6 +38,7 @@ import {
   unlessAborted,
   type AdapterContext,
   type AgentAdapter,
+  type AgentCommand,
   type AgentEvent,
   type AgentModel,
   type AgentSpec,
@@ -75,6 +77,12 @@ const STOP_MS = 5_000
 // never answered is waited for before the turn ends anyway.
 const STATUS_POLL_MS = 250
 const STATUS_GIVE_UP_MS = 10_000
+const KNOWN_COMMANDS_TTL_MS = 30_000
+const COMMAND_HTTP_GRACE_MS = 300
+
+function isGenerationEndpoint(method: string): boolean {
+  return method.includes("/prompt_async") || /\/session\/[^/]+\/command$/.test(method)
+}
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 const clock = { ms: 0, counter: 0 }
@@ -191,6 +199,8 @@ type Turn = {
   ended: boolean
   done: Promise<void>
   finish: () => void
+  commandPending?: boolean
+  commandAbort?: AbortController
 }
 
 type OcSession = { sessionId: string; nativeId: string; cwd: string; mode: RudderPermissionMode; pool?: Pool; turn?: Turn }
@@ -214,6 +224,7 @@ class Pool {
   timer?: ReturnType<typeof setTimeout>
   failure?: Error
   closed = false
+  knownCommands?: { at: number; names: Set<string> }
   private catalog?: Promise<Json>
   private connected!: () => void
   private readonly ready = new Promise<void>((resolve) => {
@@ -309,10 +320,12 @@ class Pool {
 
   clearCatalog(): void {
     this.catalog = undefined
+    this.knownCommands = undefined
   }
 
   close(): Promise<void> {
     this.closed = true
+    this.knownCommands = undefined
     clearTimeout(this.timer)
     // pump() stops reporting once closed: end the turns still running here as a closed transport.
     for (const session of this.sessions.values()) {
@@ -504,7 +517,7 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
   }
 
   const poisonPool = (pool: Pool, error: RpcTimeoutError) => {
-    if (error.method.includes("/prompt_async")) return
+    if (error.callerAborted || isGenerationEndpoint(error.method)) return
     pool.controlTimeouts += 1
     pool.poisoned = true
     recordLifecycle(pool, "control_timeout", "poisoned", `${error.method}: ${errorMessage(error)}`)
@@ -696,7 +709,7 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     try {
       const server = await OpencodeServer.start({ cwd: cwd ?? (await realpath(tmp as string)), env: {}, command, requestTimeoutMs })
       server.onTimeout = (err) => {
-        if (err.method.includes("/prompt_async")) return
+        if (err.callerAborted || isGenerationEndpoint(err.method)) return
         lifecycleLog?.record({
           at: Date.now(),
           agent: spec.id,
@@ -717,6 +730,152 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     } finally {
       if (tmp) await rm(tmp, { recursive: true, force: true })
     }
+  }
+
+  const commandsFlights = new Map<string, Promise<AgentCommand[]>>()
+  const discoveryServers = new Set<OpencodeServer>()
+
+  const isHealthyPool = (pool: Pool | undefined): pool is Pool =>
+    Boolean(pool && !pool.closed && !pool.draining && !pool.poisoned && !pool.closing && evaluatePoolReuse(pool) === "reuse")
+
+  // Only reuse a healthy pool for the exact cwd so foreign-directory probes never poison or pollute another pool.
+  const pickCommandPool = async (cwd: string): Promise<Pool | undefined> => {
+    const exact = await pools.get(cwd)?.catch(() => undefined)
+    return isHealthyPool(exact) ? exact : undefined
+  }
+
+  const withCommandServer = async <T>(
+    realCwd: string,
+    use: (server: OpencodeServer, livePool: Pool | undefined) => Promise<T>,
+    allowRetry = true,
+  ): Promise<T> => {
+    const pool = await pickCommandPool(realCwd)
+    if (pool) {
+      pool.reused = true
+      pool.lastActivityAt = Date.now()
+      clearTimeout(pool.timer)
+      try {
+        const result = await use(pool.server, pool)
+        pool.lastActivityAt = Date.now()
+        return result
+      } catch (error) {
+        if (pool.poisoned && !pool.busy()) await pool.closing
+        if (!allowRetry || !shouldRetryControlTimeout(error, true)) throw error
+        return withCommandServer(realCwd, use, false)
+      } finally {
+        if (!maybeCloseDrainingPool(pool)) idle(pool)
+      }
+    }
+    if (disposing) throw new Error("OpenCode adapter is stopping")
+    const server = await OpencodeServer.start({ cwd: realCwd, env: {}, command, requestTimeoutMs })
+    discoveryServers.add(server)
+    server.onTimeout = (err) => {
+      if (err.callerAborted || isGenerationEndpoint(err.method)) return
+      lifecycleLog?.record({
+        at: Date.now(),
+        agent: spec.id,
+        pid: server.pid,
+        reason: "control_timeout",
+        action: "poisoned",
+        ...(server.version ? { runningVersion: server.version } : {}),
+        ...(options.diskVersion ? { diskVersion: options.diskVersion() } : {}),
+        activeSessions: 0,
+        detail: `${err.method}: ${errorMessage(err)}`,
+      })
+    }
+    try {
+      if (disposing) throw new Error("OpenCode adapter is stopping")
+      return await use(server, undefined)
+    } finally {
+      discoveryServers.delete(server)
+      await server.close()
+    }
+  }
+
+  const localOpencodeCommandNames = async (realCwd: string): Promise<{ project: Set<string>; user: Set<string>; userRoots: string[]; home: string }> => {
+    const home = homedir()
+    const xdgConfig = process.env.XDG_CONFIG_HOME || join(home, ".config")
+    const userRoots = [join(xdgConfig, "opencode"), join(home, ".opencode"), join(home, ".claude"), join(home, ".agents")]
+    const dirs = await projectDirs(realCwd, { maxDepth: COMMAND_LIMITS.depth, home })
+    const budget = { entries: 0 }
+    const project = new Set<string>()
+    for (const dir of dirs) {
+      for (const name of await commandNamesIn(join(dir, ".opencode", "commands"), budget)) project.add(name)
+      for (const name of await commandNamesIn(join(dir, ".opencode", "command"), budget)) project.add(name)
+    }
+    const user = new Set<string>()
+    for (const dir of [
+      join(xdgConfig, "opencode", "commands"),
+      join(xdgConfig, "opencode", "command"),
+      join(home, ".opencode", "commands"),
+      join(home, ".opencode", "command"),
+    ]) {
+      for (const name of await commandNamesIn(dir, budget)) user.add(name)
+    }
+    return { project, user, userRoots, home }
+  }
+
+  const listCommands = (cwd: string): Promise<AgentCommand[]> => {
+    const keyPromise = realpath(cwd).catch(() => resolve(cwd))
+    return keyPromise.then((realCwd) => {
+      const existing = commandsFlights.get(realCwd)
+      if (existing) return existing
+      const flight = withCommandServer(realCwd, async (server, livePool) => {
+        const dirQuery = `?directory=${encodeURIComponent(realCwd)}`
+        const reqOpts = { directory: realCwd, timeoutMs: listTimeoutMs }
+        const [rawCommands, rawSkills, localInfo] = await Promise.all([
+          server.request<unknown>("GET", `/command${dirQuery}`, undefined, reqOpts),
+          server.request<unknown>("GET", `/skill${dirQuery}`, undefined, reqOpts).catch((error: unknown) => {
+            if (/HTTP (?:404|405|501)\b/.test(errorMessage(error))) return []
+            throw error
+          }),
+          localOpencodeCommandNames(realCwd),
+        ])
+        if (!Array.isArray(rawCommands)) throw new Error(`opencode GET /command returned invalid metadata for ${realCwd}`)
+        const skillLocations = new Map<string, string>()
+        if (Array.isArray(rawSkills)) {
+          for (const entry of rawSkills.map(obj)) {
+            const name = str(entry.name)
+            const location = str(entry.location)
+            if (name && location) skillLocations.set(name, location)
+          }
+        }
+        const uniqueEntries: Array<{ name: string; rawSource: string; description?: string }> = []
+        const seen = new Set<string>()
+        for (const entry of rawCommands.map(obj)) {
+          const name = str(entry.name)
+          if (!name || seen.has(name)) continue
+          seen.add(name)
+          uniqueEntries.push({ name, rawSource: str(entry.source), description: str(entry.description) || undefined })
+        }
+        const resolved = await Promise.all(
+          uniqueEntries.map(async ({ name, rawSource, description }): Promise<AgentCommand> => {
+            const kind: AgentCommand["kind"] = rawSource === "skill" ? "skill" : "command"
+            let source = "agent"
+            if (rawSource === "skill") {
+              const location = skillLocations.get(name)
+              if (location && location !== "<built-in>") {
+                source = await classifyPathSource(location, realCwd, localInfo.userRoots, localInfo.home)
+              }
+            } else if (rawSource === "command") {
+              if (localInfo.project.has(name)) source = "project"
+              else if (localInfo.user.has(name)) source = "user"
+            } else if (rawSource === "mcp") {
+              const colon = name.indexOf(":")
+              source = colon > 0 ? `plugin:${name.slice(0, colon)}` : "agent"
+            }
+            return { name, insert: `/${name}`, kind, ...(description ? { description } : {}), source }
+          }),
+        )
+        const sorted = resolved.sort((a, b) => a.name.localeCompare(b.name))
+        if (livePool) livePool.knownCommands = { at: Date.now(), names: new Set(sorted.map((cmd) => cmd.name)) }
+        return sorted
+      }).finally(() => {
+        if (commandsFlights.get(realCwd) === flight) commandsFlights.delete(realCwd)
+      })
+      commandsFlights.set(realCwd, flight)
+      return flight
+    })
   }
 
   let configuredDefault = ""
@@ -865,6 +1024,7 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
   // otherwise -> the loop has not picked our prompt up yet, ask again. Bounded by statusGiveUpMs whether or not
   // /session/status answers: then the turn ends, failed when our prompt never landed or the status could not be read.
   async function reconcile(pool: Pool, turn: Turn) {
+    if (turn.commandPending && !turn.admitted) return
     turn.idleEarly = false
     if (turn.reconciling) return
     turn.reconciling = true
@@ -1160,6 +1320,7 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
       throw Object.assign(new Error(`Not an opencode model id: "${ctx.model}" (expected "<provider>/<model>")`), { code: "invalid" })
     }
     const prompt: PromptOptions = { ...(model ? { model } : {}), agent: agentFor(session.mode), ...(ctx.effort ? { variant: ctx.effort } : {}) }
+    let commandGraceTimer: ReturnType<typeof setTimeout> | undefined
     const turn: Turn = {
       ctx, session, prompt, messageIds: new Set([messageId]), steering: new Set(), answered: new Set(), accepted: false, admitted: false,
       idleEarly: false, reconciling: false, parts: new Map(),
@@ -1173,6 +1334,15 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
         if (turn.ended) return
         turn.ended = true
         turn.toolThrottle.dispose()
+        if (turn.commandAbort && !turn.commandAbort.signal.aborted) {
+          if (turn.interrupted || ctx.signal.aborted) {
+            clearTimeout(commandGraceTimer)
+            turn.commandAbort.abort()
+          } else if (!commandGraceTimer) {
+            commandGraceTimer = setTimeout(() => turn.commandAbort?.abort(), COMMAND_HTTP_GRACE_MS)
+            commandGraceTimer.unref?.()
+          }
+        }
         for (const controller of turn.requests.values()) controller.abort()
         finish()
       },
@@ -1180,8 +1350,11 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     session.turn = turn
     clearTimeout(pool.timer)
     let stopTimer: ReturnType<typeof setTimeout> | undefined
+    let commandReq: Promise<unknown> | undefined
     const cancel = () => {
       turn.interrupted = true
+      clearTimeout(commandGraceTimer)
+      turn.commandAbort?.abort()
       for (const controller of turn.requests.values()) controller.abort()
       stopTimer = setTimeout(turn.finish, STOP_MS)
       // Aborting the root stops its running subagent too (recorded), but a child can outlive it: walk them all.
@@ -1189,17 +1362,95 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     }
     ctx.signal.addEventListener("abort", cancel, { once: true })
     try {
+      let commandMatch: { name: string; args: string } | undefined
+      if (userText.trimStart().startsWith("/")) {
+        const parsed = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(userText.trim())
+        if (parsed?.[1]) {
+          const name = parsed[1]
+          let known = pool.knownCommands
+          if (!known || Date.now() - known.at >= KNOWN_COMMANDS_TTL_MS) {
+            try {
+              const raw = await pool.server.request<unknown>(
+                "GET",
+                `/command?directory=${encodeURIComponent(pool.cwd)}`,
+                undefined,
+                { directory: pool.cwd, timeoutMs: listTimeoutMs, signal: ctx.signal },
+              )
+              if (Array.isArray(raw)) {
+                known = { at: Date.now(), names: new Set(raw.map(obj).map((item) => str(item.name)).filter(Boolean)) }
+                pool.knownCommands = known
+              }
+            } catch (error) {
+              if (ctx.signal.aborted) throw error
+              known = undefined
+            }
+          }
+          if (known?.names.has(name)) commandMatch = { name, args: (parsed[2] ?? "").trim() }
+        }
+      }
+      ctx.signal.throwIfAborted()
       ctx.assertLaunchCurrent?.()
-      await pool.server.request("POST", `/session/${session.nativeId}/prompt_async`, {
-        messageID: messageId, ...prompt, parts: opencodePromptParts(userText, ctx.images),
-      })
-      turn.accepted = true
-      if (turn.idleEarly) void reconcile(pool, turn)
+      if (commandMatch) {
+        const promptParts = opencodePromptParts(commandMatch.args, ctx.images)
+        const textPart = promptParts.find((part) => part.type === "text")
+        const fileParts = promptParts.filter((part) => part.type === "file")
+        const commandAbort = new AbortController()
+        turn.commandAbort = commandAbort
+        turn.commandPending = true
+        const body: Json = {
+          messageID: messageId,
+          command: commandMatch.name,
+          arguments: str(textPart?.text),
+          agent: prompt.agent,
+          ...(ctx.model ? { model: ctx.model } : {}),
+          ...(prompt.variant ? { variant: prompt.variant } : {}),
+          ...(fileParts.length ? { parts: fileParts } : {}),
+        }
+        commandReq = pool.server
+          .request<Json>("POST", `/session/${session.nativeId}/command`, body, { timeoutMs: 0, signal: commandAbort.signal })
+          .then(
+            (response) => {
+              clearTimeout(commandGraceTimer)
+              turn.commandPending = false
+              turn.accepted = true
+              const info = obj(obj(response).info)
+              const infoError = obj(info.error)
+              if (infoError.name === "MessageAbortedError") turn.interrupted = true
+              else if (str(infoError.name)) turn.error ??= errorFrom(infoError)
+              if (!turn.admitted && str(info.id)) {
+                turn.admitted = true
+                turn.answered.add(messageId)
+                if (str(info.parentID)) turn.answered.add(str(info.parentID))
+              }
+              if (!turn.ended) {
+                if (turn.idleEarly && turn.admitted && answeredAll(turn)) turn.finish()
+                else void reconcile(pool, turn)
+              }
+            },
+            (error: unknown) => {
+              clearTimeout(commandGraceTimer)
+              turn.commandPending = false
+              if (!turn.ended && !ctx.signal.aborted && !commandAbort.signal.aborted) {
+                turn.error ??= failure(errorMessage(error))
+                turn.finish()
+              }
+            },
+          )
+      } else {
+        await pool.server.request("POST", `/session/${session.nativeId}/prompt_async`, {
+          messageID: messageId, ...prompt, parts: opencodePromptParts(userText, ctx.images),
+        })
+        turn.accepted = true
+        if (turn.idleEarly) void reconcile(pool, turn)
+      }
       await done
+      if (commandReq) await commandReq.catch(() => undefined)
     } catch (error) {
       turn.finish()
+      if (commandReq) await commandReq.catch(() => undefined)
       if (!ctx.signal.aborted) throw error
     } finally {
+      clearTimeout(commandGraceTimer)
       ctx.signal.removeEventListener("abort", cancel)
       clearTimeout(stopTimer)
       session.turn = undefined
@@ -1272,6 +1523,7 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
       return task
     },
     listModels,
+    listCommands,
     emptyCatalogIsAuthoritative: true,
     forgetDetect() {
       catalogGeneration += 1
@@ -1438,16 +1690,21 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
     },
     async dispose() {
       disposing = true
+      const discovery = [...discoveryServers]
+      discoveryServers.clear()
       const all = await Promise.all(Array.from(pools.values(), (p) => p.catch(() => undefined)))
       pools.clear()
       const rest = new Set<Pool>([...livePools, ...drainingPools])
       for (const pool of all) if (pool) rest.add(pool)
       livePools.clear()
       drainingPools.clear()
-      await Promise.all([...rest].map((pool) => {
-        clearTimeout(pool.timer)
-        return pool.closing ?? pool.close()
-      }))
+      await Promise.all([
+        ...discovery.map((server) => server.close()),
+        ...[...rest].map((pool) => {
+          clearTimeout(pool.timer)
+          return pool.closing ?? pool.close()
+        }),
+      ])
     },
   }
 }

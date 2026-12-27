@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { FAKE_SPEC } from "./adapter/fake"
-import type { AdapterContext, AgentAdapter, BackgroundTask } from "./adapter/types"
+import type { AdapterContext, AgentAdapter, AgentEvent, BackgroundTask } from "./adapter/types"
 import { messagePublic } from "./store"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
@@ -488,6 +488,39 @@ describe("turn activity", () => {
     const sessionId = await h.start()
     await waitFor(() => stalled(h))
     expect(warn.mock.calls.some((call: unknown[]) => String(call[0]).includes("stalled while writing") && String(call[0]).includes("transport open"))).toBe(true)
+    await h.service.invoke("message.steer", { sessionId, action: "cancel" }, "stop")
+    await waitFor(() => h.outcome(sessionId) !== undefined)
+  })
+
+  test("preserveQuietSince retries advance attempt counts, escalate to stalled, and never flicker back", async () => {
+    let emitRef!: (event: AgentEvent) => void
+    const h = harness(async (_text, ctx) => {
+      emitRef = ctx.emit
+      await hang(ctx)
+    })
+    const sessionId = await h.start()
+    await waitFor(() => emitRef !== undefined)
+    emitRef({ type: "retry", attempt: 1, delayMs: GUARD.thinkingMs * 5, preserveQuietSince: true })
+    await waitFor(() => activities(h).at(-1)?.state === "retrying")
+    expect(activities(h).at(-1)).toEqual({ state: "retrying", attempt: 1 })
+
+    emitRef({ type: "retry", attempt: 2, delayMs: GUARD.thinkingMs * 5, preserveQuietSince: true })
+    await waitFor(() => {
+      const last = activities(h).at(-1)
+      return last?.state === "retrying" && last.attempt === 2
+    })
+
+    // Once real quiet time exceeds thinkingMs, the turn escalates to stalled.
+    await waitFor(() => activities(h).at(-1)?.state === "stalled")
+    const countBeforeLateRetry = activities(h).length
+    emitRef({ type: "retry", attempt: 3, delayMs: GUARD.thinkingMs * 5, preserveQuietSince: true })
+    await Bun.sleep(GUARD.checkMs * 2)
+    expect(activities(h).at(-1)?.state).toBe("stalled")
+    expect(activities(h).length).toBe(countBeforeLateRetry)
+
+    // Real text progress clears the stalled state immediately.
+    emitRef({ type: "text", id: "t1", text: "back" })
+    await waitFor(() => activities(h).at(-1) === undefined)
     await h.service.invoke("message.steer", { sessionId, action: "cancel" }, "stop")
     await waitFor(() => h.outcome(sessionId) !== undefined)
   })

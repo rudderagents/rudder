@@ -20,6 +20,26 @@
     "body": "电脑上有一轮开始了"
   },
   {
+    "title": "待批准",
+    "body": "有操作待批准"
+  },
+  {
+    "title": "已完成",
+    "body": "本轮已结束"
+  },
+  {
+    "title": "失败",
+    "body": "本轮未完成"
+  },
+  {
+    "title": "待回答",
+    "body": "有提问待回答"
+  },
+  {
+    "title": "运行中",
+    "body": "电脑已开始新轮次"
+  },
+  {
     "title": "Needs approval",
     "body": "An action is waiting for your approval"
   },

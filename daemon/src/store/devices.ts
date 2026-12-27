@@ -262,6 +262,16 @@ export class DeviceRepository {
     }
   }
 
+  setDeviceLocale(sessionKey: string, locale: string) {
+    const changed = this.ctx.db
+      .query("UPDATE devices SET locale = ?1 WHERE session_key = ?2 AND locale IS NOT ?1")
+      .run(locale, sessionKey)
+    if (changed.changes) {
+      this.deviceWrites += 1
+      this.invalidateCache()
+    }
+  }
+
   setDevicePushPlatform(sessionKey: string, platform: string) {
     const changed = this.ctx.db
       .query("UPDATE devices SET push_platform = ?1 WHERE session_key = ?2 AND push_platform IS NOT ?1")
@@ -336,6 +346,53 @@ export class DeviceRepository {
         this.invalidateCache()
       }
 
+      return conflicts
+    })
+  }
+
+  /**
+   * Binds `deviceIdentity` to phone `deviceId` and clears push state on any other phone row sharing the same
+   * physical identity across APNs environments. Returns superseded rows carrying pre-clear push state for cleanup.
+   */
+  claimDeviceIdentity(deviceId: string, deviceIdentity: string): DeviceRow[] {
+    return this.ctx.transaction(() => {
+      const target = this.ctx.db
+        .query("SELECT * FROM devices WHERE id = ?")
+        .get(deviceId) as DeviceRow | null
+      if (!target || (target.kind ?? "phone") !== "phone") return []
+
+      const conflicts = this.ctx.db
+        .query(
+          `SELECT * FROM devices
+           WHERE id != ? AND COALESCE(kind, 'phone') = 'phone' AND device_identity = ?
+             AND (push_token IS NOT NULL OR live_start IS NOT NULL OR push_endpoint IS NOT NULL)`,
+        )
+        .all(deviceId, deviceIdentity) as DeviceRow[]
+
+      let changed = false
+      if (target.device_identity !== deviceIdentity) {
+        this.ctx.db.query("UPDATE devices SET device_identity = ? WHERE id = ?").run(deviceIdentity, deviceId)
+        changed = true
+      }
+      if (conflicts.length > 0) {
+        this.ctx.db
+          .query(
+            `UPDATE devices SET push_token = NULL, live_start = NULL, push_endpoint = NULL
+             WHERE id != ? AND COALESCE(kind, 'phone') = 'phone' AND device_identity = ?`,
+          )
+          .run(deviceId, deviceIdentity)
+        for (const other of conflicts) {
+          this.outbox.cancelForDevice(other.id)
+          this.ctx.db
+            .query("UPDATE devices SET invited_by = ? WHERE kind = 'watch' AND invited_by = ?")
+            .run(deviceId, other.id)
+        }
+        changed = true
+      }
+      if (changed) {
+        this.deviceWrites += 1
+        this.invalidateCache()
+      }
       return conflicts
     })
   }

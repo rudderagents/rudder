@@ -36,7 +36,7 @@ async function until(check: () => boolean) {
 }
 
 /** A real SessionService over an adapter that records each reply's context and can hold a turn open. */
-function harness(hooks: Record<string, unknown> = {}): Harness {
+function harness(hooks: Record<string, unknown> = {}, options: { fail?: () => Error | undefined } = {}): Harness {
   const root = mkdtempSync(join(tmpdir(), "rudder-continue-"))
   const contexts: AdapterContext[] = []
   const cancelled: string[] = []
@@ -49,6 +49,8 @@ function harness(hooks: Record<string, unknown> = {}): Harness {
       contexts.push(ctx)
       ctx.emit({ type: "native", nativeId: "native-1" })
       await hold
+      const error = options.fail?.()
+      if (error) throw error
       ctx.emit({ type: "text", id: crypto.randomUUID(), text: `re: ${text}` })
     },
     setContinuationSink(next) {
@@ -199,14 +201,24 @@ test("the live card is told a continuation started, not the agent's summary as a
   expect(starts).toEqual([["hello"], ["Subagent finished:\nX", { continuation: true }]])
 })
 
-test("a continuation's done notice carries no first prompt: the agent wrote it, not the user", async () => {
-  const pushed: { firstPrompt?: string }[] = []
-  const h = harness({ push: (payload: { kind: string; firstPrompt?: string }) => { if (payload.kind === "done") pushed.push(payload) } })
+test("a continuation's failure notice carries no first prompt: the agent wrote it, not the user", async () => {
+  const pushed: { firstPrompt?: string; outcome?: string }[] = []
+  let shouldFail = false
+  const h = harness(
+    {
+      push: (payload: { kind: string; firstPrompt?: string; outcome?: string }) => {
+        if (payload.kind === "done") pushed.push(payload)
+      },
+    },
+    { fail: () => (shouldFail ? new Error("boom") : undefined) },
+  )
   await firstTurn(h)
+  shouldFail = true
   h.offer({ key: "child", detail: "Subagent finished:\nX", delivery: "message_text" })
   await until(() => h.contexts.length === 2)
   await idle(h)
   await until(() => pushed.length >= 1)
+  expect(pushed[0]?.outcome).toBe("failed")
   expect(pushed.some((payload) => payload.firstPrompt?.startsWith("Subagent finished"))).toBe(false)
 })
 

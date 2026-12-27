@@ -38,7 +38,8 @@ function errText(e: unknown): string {
 }
 
 const DAY_MS = 24 * 60 * 60_000
-const FIRST_CHECK_MAX_MS = 6 * 60 * 60_000
+const CHECK_CADENCE_MS = 6 * 60 * 60_000
+const FIRST_CHECK_MAX_MS = CHECK_CADENCE_MS
 const CACHE_MS = 10 * 60_000
 const IDLE_POLL_MS = 30_000
 /** First check after a restart that remembers a target: soon, so the offer becomes applicable (spec: within 60 s). */
@@ -254,7 +255,7 @@ export class UpdateCoordinator {
         this.nextCheckAt = at + BACKOFF_MS[Math.min(this.failStreak - 1, BACKOFF_MS.length - 1)]
       } else {
         this.failStreak = 0
-        this.nextCheckAt = at + DAY_MS
+        this.nextCheckAt = at + CHECK_CADENCE_MS
       }
     }
     await this.evaluate()

@@ -250,20 +250,20 @@ describe("turn end before its git work", () => {
       expect(pushes).toHaveLength(0)
       const before = events.length
       gate()
-      await waitFor(() => pushes.length >= 1)
       await service.turnSettled(id)
+      await Bun.sleep(20)
       return events.slice(before)
     }
     const firstTurn = () => String((of("turn.state")[0]?.turn as { id?: string } | undefined)?.id)
     return { store, service, id, calls, pushes, of, run, firstTurn }
   }
 
-  test("idle does not wait for the changes; the session and the notice carry them after", async () => {
+  test("idle does not wait for the changes; the session records them after and done stays silent", async () => {
     const h = endHarness(repo(), false)
     const after = await h.run()
     const upsert = after.find((event) => event.name === "session.upsert")?.payload as { lastTurn?: { changes?: { files: number } } }
     expect(upsert?.lastTurn?.changes?.files).toBe(1)
-    expect(h.pushes[0]?.changes?.files).toBe(1)
+    expect(h.pushes).toHaveLength(0)
   })
 
   test("a queued turn starts before the changes are counted; its start snapshot still runs after the end snapshot", async () => {
@@ -271,7 +271,7 @@ describe("turn end before its git work", () => {
     await h.run()
     expect(h.calls[2]!.ran).toBeGreaterThan(h.calls[1]!.done!)
     expect(h.store.getTurnChanges(h.firstTurn())?.files.map((file) => file.path)).toEqual(["a.txt"])
-    expect(h.pushes[0]?.changes?.files).toBe(1)
+    expect(h.pushes).toHaveLength(0)
   })
 })
 

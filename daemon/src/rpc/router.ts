@@ -51,7 +51,7 @@ export async function dispatchRpc(
   this: SessionServiceHost,
   method: string,
   params: Record<string, unknown>,
-  context: { deviceKey?: string; actor?: Actor; fileAccess?: FileAccess; frameBytes?: number; binaryPayload?: Uint8Array; preferBinary?: boolean },
+  context: { deviceKey?: string; actor?: Actor; fileAccess?: FileAccess; frameBytes?: number; binaryPayload?: Uint8Array; preferBinary?: boolean; lan?: boolean },
   requestId: string,
 ): Promise<unknown> {
   context.fileAccess?.check()
@@ -206,6 +206,12 @@ export async function dispatchRpc(
       const id = String(params.id ?? "")
       return this.withSessionMutation(id, () => this.deleteSession(id))
     }
+    case "session.deleteMany": {
+      if (!Array.isArray(params.ids) || params.ids.some((v) => typeof v !== "string")) {
+        throw Object.assign(new Error("ids must be an array of strings"), { code: "invalid" })
+      }
+      return this.deleteManySessions(params.ids as string[])
+    }
     case "session.clear": {
       const id = String(params.id ?? "")
       return this.withSessionMutation(id, () => this.clearSession(id))
@@ -342,12 +348,18 @@ export async function dispatchRpc(
       return this.getAttachment(params, Boolean(context.preferBinary))
     case "turn.preview":
       return this.previewTurnSlice(params, context.fileAccess?.signal, Boolean(context.preferBinary))
-    case "file.stat":
-      return this.fileCall(params, (located) => this.files.stat(located, fileVariant(params.variant)))
-    case "file.thumb":
-      return this.fileCall(params, (located) => this.files.thumb(located, typeof params.maxEdge === "number" ? params.maxEdge : undefined, Boolean(context.preferBinary)))
-    case "file.get":
-      return this.fileCall(params, (located) => this.files.slice(located, fileVariant(params.variant), params.offset, params.length, params.version, Boolean(context.preferBinary)))
+    case "file.stat": {
+      const unlimited = Boolean(context.lan)
+      return this.fileCall(params, (located) => this.files.stat(located, fileVariant(params.variant), { unlimited }), { unlimited })
+    }
+    case "file.thumb": {
+      const unlimited = Boolean(context.lan)
+      return this.fileCall(params, (located) => this.files.thumb(located, typeof params.maxEdge === "number" ? params.maxEdge : undefined, Boolean(context.preferBinary), { unlimited }), { unlimited })
+    }
+    case "file.get": {
+      const unlimited = Boolean(context.lan)
+      return this.fileCall(params, (located) => this.files.slice(located, fileVariant(params.variant), params.offset, params.length, params.version, Boolean(context.preferBinary), { unlimited }), { unlimited })
+    }
     case "file.ship":
       return this.fileCall(params, (located) => this.files.ship(located, fileVariant(params.variant), params.blob, context.fileAccess?.signal))
     case "attachment.fetch":
@@ -383,7 +395,7 @@ export async function dispatchRpc(
     case "turn.changes":
       return this.turnChanges(String(params.sessionId ?? ""), String(params.turnId ?? ""), params.summaryOnly === true, params.offset, budget, params.provisional === true)
     case "turn.diff":
-      return this.turnDiff(String(params.sessionId ?? ""), String(params.turnId ?? ""), String(params.path ?? ""), params.live === true)
+      return this.turnDiff(String(params.sessionId ?? ""), String(params.turnId ?? ""), String(params.path ?? ""), params.live === true, params.provisional === true)
     case "turn.guideTour": {
       const sessionId = String(params.sessionId ?? "")
       const turnId = String(params.turnId ?? "")
@@ -638,7 +650,15 @@ export async function dispatchRpc(
     case "draft.list":
       return { drafts: this.store.listDrafts().map((row) => ({ sessionId: row.session_id, text: row.text, updatedAt: row.updated_at })) }
     case "device.registerPush":
-      return this.registerPush(context.deviceKey, String(params.ticket ?? ""), params.prefs, params.liveStart, params.platform)
+      return this.registerPush(
+        context.deviceKey,
+        String(params.ticket ?? ""),
+        params.prefs,
+        params.liveStart,
+        params.platform,
+        params.deviceIdentity,
+        params.locale,
+      )
     case "device.list":
       return {
         devices: this.store.listDevices().map((row) => ({

@@ -564,6 +564,100 @@ describe("live turn outline", () => {
     expect(messageOutline(edit, 9, ask).trimmed).toBe(true)
   })
 
+  test("the live turn keeps the trailing failed or cancelled tool full when followed by text or reasoning", () => {
+    const tool = (seq: number, status: string, id: string, extra: Record<string, unknown> = {}) =>
+      row({
+        seq,
+        kind: "tool",
+        text: `bash: ${id}`,
+        payload: JSON.stringify({ id, tool: "bash", title: "run", detail: "ls", status, output: "o".repeat(8192), ...extra }),
+      })
+    const reply = (seq: number, text = "interrupted") => row({ seq, kind: "text", role: "assistant", text })
+    const reasoning = (seq: number) =>
+      row({ seq, kind: "reasoning", role: "assistant", text: "思".repeat(200), payload: JSON.stringify({ startedAt: 1, endedAt: 2 }) })
+
+    for (const sessionIdle of [false, true]) {
+      for (const status of ["failed", "cancelled"]) {
+        // Direct messageOutline with explicit newestToolSeq keeps the last tool full even below newestSeq.
+        expect(
+          messageOutline(tool(5, status, `t-${status}`), 1, { liveOutline: true, newestSeq: 9, newestToolSeq: 5, sessionIdle }).trimmed,
+          `direct ${status} idle=${sessionIdle}`,
+        ).toBeUndefined()
+        // An earlier failed/cancelled tool before a later tool still outlines.
+        expect(
+          messageOutline(tool(4, status, `t-old-${status}`), 1, { liveOutline: true, newestSeq: 9, newestToolSeq: 5, sessionIdle }).trimmed,
+          `earlier ${status} idle=${sessionIdle}`,
+        ).toBe(true)
+      }
+      // Non-failure statuses before a trailing reply still outline.
+      for (const status of ["completed", "done", "declined"]) {
+        expect(
+          messageOutline(tool(5, status, `t-${status}`), 1, { liveOutline: true, newestSeq: 9, newestToolSeq: 5, sessionIdle }).trimmed,
+          `non-failure ${status} idle=${sessionIdle}`,
+        ).toBe(true)
+      }
+      // outlineTranscript derives newestToolSeq in memory.
+      const rows = [
+        row({ seq: 1, kind: "text", role: "user", text: "go" }),
+        tool(2, "failed", "t-first"),
+        tool(3, "cancelled", "t-last"),
+        reply(4, "stopped"),
+        reasoning(5),
+      ]
+      const outlined = outlineTranscript(rows, 1, { liveOutline: true, sessionIdle })
+      expect(outlined.find((m) => m.tool?.id === "t-first")?.trimmed, `transcript old idle=${sessionIdle}`).toBe(true)
+      expect(outlined.find((m) => m.tool?.id === "t-last")?.trimmed, `transcript last idle=${sessionIdle}`).toBeUndefined()
+    }
+  })
+
+  test("trailing failed or cancelled tool stays full across outlineWindow, tailFrame, and changesPage", async () => {
+    const store = new Store(":memory:")
+    store.seedIfEmpty()
+    const session = store.listSessions()[0]!
+    const service = new SessionService(store, createFakeAdapter(), () => {})
+    try {
+      const prompt = store.insertMessage({ id: "u-live", session_id: session.id, kind: "text", role: "user", text: "run", created_at: 1 })
+      const earlier = store.insertMessage({
+        id: "t-old",
+        session_id: session.id,
+        kind: "tool",
+        role: "agent",
+        text: "bash: old",
+        payload: JSON.stringify({ id: "t-old", tool: "bash", title: "old", detail: "echo 1", status: "failed", output: "e".repeat(8192) }),
+        created_at: 2,
+      })
+      const trailing = store.insertMessage({
+        id: "t-last",
+        session_id: session.id,
+        kind: "tool",
+        role: "agent",
+        text: "bash: last",
+        payload: JSON.stringify({ id: "t-last", tool: "bash", title: "last", detail: "swift test", status: "cancelled", output: "x".repeat(8192) }),
+        created_at: 3,
+      })
+      store.insertMessage({ id: "r-after", session_id: session.id, kind: "text", role: "assistant", text: "stopped mid-run", created_at: 4 })
+      expect(store.newestToolSeq(session.id, prompt.seq)).toBe(trailing.seq)
+      expect(store.newestToolSeq(session.id, trailing.seq)).toBeNull()
+
+      type OutlineRow = { id: string; trimmed?: boolean }
+      type OutlineReply = { messages?: OutlineRow[]; rows?: OutlineRow[] }
+      const ask = async (method: string, extra: Record<string, unknown>) => (await service.invoke(method, extra, "x")).result as OutlineReply
+      const checkRows = (rows: OutlineRow[], label: string) => {
+        expect(rows.find((m) => m.id === earlier.id)?.trimmed, `${label} earlier`).toBe(true)
+        expect(rows.find((m) => m.id === trailing.id)?.trimmed, `${label} trailing`).toBeUndefined()
+      }
+
+      const base = { id: session.id, outline: true, liveOutline: true }
+      checkRows((await ask("session.get", base)).messages ?? [], "session.get")
+      checkRows((await ask("session.open", base)).messages ?? [], "session.open")
+      checkRows((await ask("message.changes", { sessionId: session.id, generation: 0, sinceRev: 0, outline: true, liveOutline: true })).rows ?? [], "message.changes")
+      const tail = (service as unknown as { tailFrame: (id: string) => { payload?: { rows?: OutlineRow[] } } | null }).tailFrame(session.id)
+      checkRows(tail?.payload?.rows ?? [], "tailFrame")
+    } finally {
+      service.shutdown()
+    }
+  })
+
   test("liveOutline reaches every outline caller and old clients see today's bytes", async () => {
     const store = new Store(":memory:")
     store.seedIfEmpty()

@@ -1,7 +1,7 @@
-import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { readFile, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { type AntigravityLogSummaryResult, readAntigravityLogSummary } from "../adapter/acp/dialects/antigravity-log"
 import { readDeepSeekJournalInline } from "../adapter/deepseek-session-store"
 import { readTranscript } from "../handoff/claude-transcript"
 import { INLINE_MATCH_UNITS, type MatchSummary, matchLongRow, matchSummary } from "../message-search"
@@ -78,9 +78,6 @@ export type CpuWorkerTask =
       kind: "antigravityLogSummary"
       dbPath: string
       start?: number
-      loopLastStepField: number
-      plannerResponseStep: number
-      stepDone: number
     }
   | {
       id: number
@@ -197,85 +194,12 @@ function decodeBase64StrictWorker(value: string, emptyAllowed: boolean): Uint8Ar
   return Buffer.from(value, "base64")
 }
 
-export type AntigravityLogSummaryResult = {
-  lastStep: number
-  loopLast: number
-  loopStopped: boolean | undefined
-  mark: string
-  answer?: boolean
-}
-
-function workerProtoVarint(bytes: Uint8Array, field: number): number | undefined {
-  let at = 0
-  const varint = () => {
-    let value = 0
-    for (let shift = 0; shift < 49; shift += 7) {
-      if (at >= bytes.length) return undefined
-      const byte = bytes[at++]!
-      value += (byte & 0x7f) * 2 ** shift
-      if (byte < 0x80) return value
-    }
-    return undefined
-  }
-  while (at < bytes.length) {
-    const key = varint()
-    if (key === undefined) return undefined
-    const wire = key % 8
-    if (wire === 0) {
-      const value = varint()
-      if (value === undefined) return undefined
-      if (Math.floor(key / 8) === field) return value
-    } else if (wire === 2) {
-      const length = varint()
-      if (length === undefined) return undefined
-      at += length
-    } else if (wire === 1) at += 8
-    else if (wire === 5) at += 4
-    else return undefined
-  }
-  return undefined
-}
+export type { AntigravityLogSummaryResult }
 
 async function runAntigravityLogSummary(
   task: Extract<CpuWorkerTask, { kind: "antigravityLogSummary" }>,
 ): Promise<AntigravityLogSummaryResult | undefined> {
-  for (const target of [task.dbPath, `file:${task.dbPath}?immutable=1`]) {
-    let db: Database | undefined
-    try {
-      db = new Database(target, { readonly: true })
-      if (!db.query("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'").get()) return undefined
-      const lastRow = db.query("SELECT max(idx) AS idx FROM steps").get() as { idx?: unknown } | null
-      const last = typeof lastRow?.idx === "number" && Number.isFinite(lastRow.idx) ? lastRow.idx : -1
-      const hasLoopTable = Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'executor_metadata'").get())
-      let loopStopped: boolean | undefined
-      if (hasLoopTable) {
-        const metaRow = db.query("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1").get() as { data?: unknown } | null
-        if (!(metaRow?.data instanceof Uint8Array)) loopStopped = false
-        else {
-          const covered = workerProtoVarint(metaRow.data, task.loopLastStepField) ?? 0
-          loopStopped = covered >= last
-        }
-      }
-      const mark = JSON.stringify(
-        db.query("SELECT idx, status, length(step_payload), length(metadata) FROM steps ORDER BY idx DESC LIMIT 3").values(),
-      )
-      let answer: boolean | undefined
-      if (task.start !== undefined && loopStopped === undefined) {
-        const step = db.query("SELECT step_type AS type, status FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1").get(task.start) as {
-          type?: unknown
-          status?: unknown
-        } | null
-        answer = step?.type === task.plannerResponseStep && step?.status === task.stepDone
-      }
-      return { lastStep: last, loopLast: last, loopStopped, mark, answer }
-    } catch {
-      const walExists = await stat(`${task.dbPath}-wal`).then(() => true, () => false)
-      if (target !== task.dbPath || walExists) return undefined
-    } finally {
-      db?.close()
-    }
-  }
-  return undefined
+  return readAntigravityLogSummary(task.dbPath, task.start)
 }
 
 export async function handleCpuTask(task: CpuWorkerTask): Promise<unknown> {

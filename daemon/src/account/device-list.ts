@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs"
 import { join } from "node:path"
+import { APP_VERSION } from "../config"
 import type { DeviceRow, Store } from "../store"
 import { ACCOUNT_FILE, base64UrlDecode, invalidateAccountFileCache, loadComputerKey, readAccountId, readAccountIdAsync } from "./claim"
 import { challengeNonce } from "./computer-claim"
@@ -94,7 +95,7 @@ export async function fetchAccountDevices(deps: Deps): Promise<DeviceListResult>
     const nonce = await challengeNonce(deps, key)
     const response = await doFetch(new URL("/v1/computers/self/devices", deps.api), {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-rudder-client": `rudderd/${APP_VERSION}/0` },
       body: JSON.stringify({ publicKey: key.publicKey, nonce }),
       redirect: "error",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

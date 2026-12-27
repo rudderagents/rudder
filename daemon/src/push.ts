@@ -334,7 +334,7 @@ export class PushNotifier {
     this.fetch = options.fetch ?? fetch
     this.retryDelayMs = options.retryDelayMs ?? 1000
     this.requestTimeoutMs = options.requestTimeoutMs ?? GATEWAY_TIMEOUT_MS
-    this.log = options.log ?? ((line) => console.warn(line))
+    this.log = options.log ?? ((line) => console.warn(`${new Date().toISOString()} ${line}`))
     this.laterDelayMs = options.laterDelayMs ?? 30_000
     this.outboxDelayMs = options.outboxDelayMs ?? Math.max(30_000, this.laterDelayMs)
     this.reconcileRetryDelayMs = options.reconcileRetryDelayMs ?? 30_000
@@ -870,7 +870,8 @@ export class PushNotifier {
   }
 }
 
-function deviceLocale(device: Pick<DeviceRow, "live_start">): AppLocale {
+function deviceLocale(device: Pick<DeviceRow, "live_start" | "locale">): AppLocale {
+  if (typeof device.locale === "string" && device.locale.trim()) return appLocale(device.locale)
   try {
     const start = device.live_start ? (JSON.parse(device.live_start) as { locale?: unknown }) : null
     return appLocale(start?.locale)

@@ -423,12 +423,21 @@ export class OpencodeServer {
     return new OpencodeServer(url, version, child.pid, opts.cwd, child, authorization, record, opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS)
   }
 
-  private headers(): Record<string, string> {
-    return { "x-opencode-directory": encodeURIComponent(this.cwd), "content-type": "application/json", authorization: this.authorization }
+  private headers(directory?: string): Record<string, string> {
+    return {
+      "x-opencode-directory": encodeURIComponent(directory ?? this.cwd),
+      "content-type": "application/json",
+      authorization: this.authorization,
+    }
   }
 
   /** JSON in, JSON out (default timeout 15 s, `options.timeoutMs` per call); an empty reply (204) resolves undefined. A non-2xx status throws with the reply body. */
-  async request<T>(method: string, path: string, body?: unknown, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
+  async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: { timeoutMs?: number; signal?: AbortSignal; directory?: string } = {},
+  ): Promise<T> {
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs
     const op = `${method} ${path}`
     if (options.signal?.aborted) {
@@ -443,7 +452,7 @@ export class OpencodeServer {
     try {
       res = await fetch(`${this.url}${path}`, {
         method,
-        headers: this.headers(),
+        headers: this.headers(options.directory),
         body: body === undefined ? undefined : JSON.stringify(body),
         ...(signal ? { signal } : {}),
       })

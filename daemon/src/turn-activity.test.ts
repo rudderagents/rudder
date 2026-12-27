@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import {
-  ACTIVITY_LIMITS, beginActivity, isMidSentenceTail, judgeActivity, noteProgress, noteRetry, writingLimitMs, type ActivityGates,
+  ACTIVITY_LIMITS, beginActivity, isMidSentenceTail, judgeActivity, noteProgress, noteRetry, quietSince, writingLimitMs, type ActivityGates,
 } from "./turn-activity"
 
 const clear: ActivityGates = { waiting: false, openTools: 0, openBackground: 0, pendingFinalization: false }
@@ -81,4 +81,26 @@ test("mid-sentence whitespace chunks preserve prior midSentence flag and non-wri
 
   noteProgress(activity, "thinking", 400)
   expect(activity.midSentence).toBeUndefined()
+})
+
+test("preserveQuietSince retry surfaces retrying without resetting stall clock and escalates at limit", () => {
+  const activity = beginActivity(1_000)
+  noteProgress(activity, "thinking", 1_000)
+  noteRetry(activity, 1, 270_000, 300_000, { preserveQuietSince: true })
+  expect(quietSince(activity)).toBe(1_000)
+  expect(judgeActivity(activity, clear, 301_000, ACTIVITY_LIMITS)).toEqual({ state: "retrying", attempt: 1 })
+
+  // A second retry before thinkingMs still keeps quietSince pinned to progressAt.
+  noteRetry(activity, 2, 270_000, 500_000, { preserveQuietSince: true })
+  expect(quietSince(activity)).toBe(1_000)
+  expect(judgeActivity(activity, clear, 1_000 + thinkingMs, ACTIVITY_LIMITS)).toEqual({ state: "retrying", attempt: 2 })
+
+  // Crossing thinkingMs escalates directly to stalled even inside the retry window.
+  expect(judgeActivity(activity, clear, 1_000 + thinkingMs + 1, ACTIVITY_LIMITS)).toEqual({ state: "stalled" })
+
+  // Real progress clears the retry and resets quietSince.
+  noteProgress(activity, "thinking", 1_000 + thinkingMs + 10)
+  expect(activity.retry).toBeUndefined()
+  expect(quietSince(activity)).toBe(1_000 + thinkingMs + 10)
+  expect(judgeActivity(activity, clear, 1_000 + thinkingMs + 11, ACTIVITY_LIMITS)).toBeUndefined()
 })

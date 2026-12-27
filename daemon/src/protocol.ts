@@ -21,7 +21,15 @@ export type Frame = {
   params?: unknown
   result?: unknown
   /** `copy`: the message as phone copy (phone-copy.ts), when rudderd wrote it for the phone. Older apps read `message`. */
-  error?: { code: string; message: string; winnerAgent?: string; copy?: PhoneCopy }
+  error?: {
+    code: string
+    message: string
+    winnerAgent?: string
+    copy?: PhoneCopy
+    version?: number
+    protocol?: number
+    protocolMin?: number
+  }
   name?: string
   payload?: unknown
   /** Event frames only: position in the daemon's event log, for `hello {lastEventId}` replay. */
@@ -32,10 +40,21 @@ export type Frame = {
   tip?: number
 }
 
+export class UnsupportedProtocolError extends Error {
+  constructor(
+    readonly version: unknown,
+    readonly id: string | null,
+  ) {
+    super(`unsupported protocol v=${String(version)}`)
+    this.name = "UnsupportedProtocolError"
+  }
+}
+
 export function parseFrame(raw: string): Frame {
   const value = JSON.parse(raw) as Frame
   if (!Number.isSafeInteger(value.v) || value.v < PROTOCOL_MIN || value.v > PROTOCOL_VERSION) {
-    throw new Error(`unsupported protocol v=${String(value.v)}`)
+    const id = typeof value.id === "string" && value.id && value.id.length <= 1024 ? value.id : null
+    throw new UnsupportedProtocolError(value.v, id)
   }
   if (typeof value.id !== "string" || !value.id || value.id.length > 1024 || !value.type) {
     throw new Error("frame requires a bounded id and a type")
@@ -66,16 +85,35 @@ export function parseControlFrame(raw: string): Frame | null {
   return value
 }
 
-export function invokeFrame(id: string, method: string, params?: unknown): Frame {
-  return { v: PROTOCOL_VERSION, id, type: "invoke", method, params }
+export function invokeFrame(id: string, method: string, params?: unknown, version = PROTOCOL_VERSION): Frame {
+  return { v: version, id, type: "invoke", method, params }
 }
 
-export function resultFrame(id: string, result: unknown): Frame {
-  return { v: PROTOCOL_VERSION, id, type: "result", result }
+export function resultFrame(id: string, result: unknown, version = PROTOCOL_VERSION): Frame {
+  return { v: version, id, type: "result", result }
 }
 
-export function errorFrame(id: string, code: string, message: string, copy?: PhoneCopy, winnerAgent?: string): Frame {
-  return { v: PROTOCOL_VERSION, id, type: "error", error: { code, message, ...(copy ? { copy } : {}), ...(winnerAgent ? { winnerAgent } : {}) } }
+export function errorFrame(
+  id: string,
+  code: string,
+  message: string,
+  copy?: PhoneCopy,
+  winnerAgent?: string,
+  version = PROTOCOL_VERSION,
+  protocolMeta?: { version?: number; protocol?: number; protocolMin?: number },
+): Frame {
+  return {
+    v: version,
+    id,
+    type: "error",
+    error: {
+      code,
+      message,
+      ...(copy ? { copy } : {}),
+      ...(winnerAgent ? { winnerAgent } : {}),
+      ...(protocolMeta ?? {}),
+    },
+  }
 }
 
 export function eventFrame(name: string, payload: unknown): Frame {

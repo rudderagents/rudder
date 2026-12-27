@@ -89,6 +89,6 @@ export function readRelayState(dataDir: string): RelayStateFile | null {
 /** One line per link, e.g. `wss://relay.example connected (slot k5q3…)`. */
 export function describeRelayState(state: RelayStateFile | null): string[] {
   if (!state) return ["unknown (the daemon has not written relay-state.json)"]
-  if (state.links.length === 0) return ["off (RUDDER_RELAY unset or off)"]
+  if (state.links.length === 0) return ["off (disabled via rudder relay off or RUDDER_RELAY=off)"]
   return state.links.map((link) => `${link.base} ${link.state} (slot ${state.slotId})`)
 }

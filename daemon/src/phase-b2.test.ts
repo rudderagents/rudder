@@ -94,8 +94,10 @@ describe("Phase B2 DomainBus, projections, and Outbox integration", () => {
 
     const session = store.createSession({ title: "B2 Test", agent: "fake", cwd: dir })
     const adapter = createFakeAdapter()
+    let shouldFail = false
     adapter.reply = async (_text, context) => {
       context.emit({ type: "status", status: "running" })
+      if (shouldFail) throw new Error("boom")
       context.emit({ type: "text", id: crypto.randomUUID(), text: "All good." })
     }
     const service = new SessionService(store, adapter, () => {}, {
@@ -125,13 +127,25 @@ describe("Phase B2 DomainBus, projections, and Outbox integration", () => {
         await Bun.sleep(10)
       }
       await service.turnSettled(session.id)
-      while (!pushed.some((item) => item.kind === "done") && Date.now() < deadline) {
-        await Bun.sleep(10)
-      }
+      await Bun.sleep(30)
 
       expect(cardEvents.some((item) => item.startsWith(`turnStarted:${session.id}`))).toBe(true)
       expect(cardEvents.some((item) => item.startsWith(`takeResult:${session.id}`))).toBe(true)
-      expect(pushed.some((item) => item.kind === "done")).toBe(true)
+      expect(pushed).toEqual([])
+
+      // A failing turn still flows through NotifyProjection on DomainBus.
+      shouldFail = true
+      await service.invoke(
+        "message.send",
+        { sessionId: session.id, text: "hello fail", clientMessageId: crypto.randomUUID() },
+        "req-b2-2",
+        { deviceKey: "a".repeat(64) },
+      )
+      while (!pushed.some((item) => item.kind === "done") && Date.now() < deadline) {
+        await Bun.sleep(10)
+      }
+      await service.turnSettled(session.id)
+      expect(pushed.some((item) => item.kind === "done" && item.body === "boom")).toBe(true)
       expect(bus.metrics().subscriberErrors).toBeGreaterThanOrEqual(3)
 
       const startNs = Bun.nanoseconds()

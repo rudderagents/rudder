@@ -32,27 +32,27 @@ const DEVICE_ADDED_COPY: Record<AppLocale, { title: string; device: string; body
   de: {
     title: "Neues Gerät hat sich angemeldet",
     device: "Gerät",
-    body: (name) => `Gerade angemeldet: ${name}. Waren Sie das nicht? Tippen Sie hier, um das Gerät zu entfernen.`,
+    body: (name) => `${name} hat sich gerade angemeldet. Falls Sie das nicht waren, entfernen Sie dieses Gerät.`,
   },
   fr: {
     title: "Un nouvel appareil s’est connecté",
     device: "Appareil",
-    body: (name) => `${name} vient de se connecter. Ce n’était pas vous\u202f? Ouvrez cette notification pour retirer cet appareil.`,
+    body: (name) => `${name} vient de se connecter. Si ce n’était pas vous, retirez cet appareil.`,
   },
   ja: {
     title: "新しいデバイスがサインインしました",
     device: "デバイス",
-    body: (name) => `${name}がサインインしました。心当たりがない場合は、この通知を開いてデバイスを削除してください。`,
+    body: (name) => `${name}がサインインしました。心当たりがない場合は、このデバイスを削除してください。`,
   },
   ko: {
     title: "새 기기에서 로그인했어요",
     device: "기기",
-    body: (name) => `${name}에서 방금 로그인했어요. 본인이 아니라면 알림을 열어 이 기기를 제거하세요.`,
+    body: (name) => `${name}에서 방금 로그인했어요. 본인이 아니라면 이 기기를 제거하세요.`,
   },
   "es-419": {
     title: "Un dispositivo nuevo inició sesión",
     device: "Dispositivo",
-    body: (name) => `${name} acaba de iniciar sesión. ¿No fuiste tú? Abre esta notificación para quitar el dispositivo.`,
+    body: (name) => `${name} acaba de iniciar sesión. Si no fuiste tú, quita este dispositivo.`,
   },
 }
 
@@ -61,11 +61,11 @@ const COMPUTER_COPY: Record<AppLocale, { title: string; body: (name: string) => 
   "zh-Hans": { title: "新设备已连接此电脑", body: (name) => `${name}${gap(name)}已连接。如非本人操作，请移除此设备。` },
   "zh-Hant": { title: "新裝置已連線至這部電腦", body: (name) => `${name}${gap(name)}已連線。若非本人操作，請移除此裝置。` },
   en: { title: "New device connected", body: (name) => `${name} just connected. If this wasn’t you, remove this device.` },
-  de: { title: "Neues Gerät mit diesem Computer verbunden", body: (name) => `Gerade verbunden: ${name}. Waren Sie das nicht? Tippen Sie hier, um das Gerät zu entfernen.` },
-  fr: { title: "Un nouvel appareil connecté à cet ordinateur", body: (name) => `${name} vient de se connecter. Ce n’était pas vous\u202f? Ouvrez cette notification pour retirer cet appareil.` },
-  ja: { title: "新しいデバイスがこのパソコンに接続しました", body: (name) => `${name}が接続しました。心当たりがない場合は、この通知を開いてデバイスを削除してください。` },
-  ko: { title: "새 기기가 이 컴퓨터에 연결됐어요", body: (name) => `${name} 기기가 방금 연결됐어요. 본인이 아니라면 알림을 열어 이 기기를 제거하세요.` },
-  "es-419": { title: "Un dispositivo nuevo se conectó", body: (name) => `${name} acaba de conectarse. ¿No fuiste tú? Abre esta notificación para quitar el dispositivo.` },
+  de: { title: "Neues Gerät mit diesem Computer verbunden", body: (name) => `${name} wurde gerade verbunden. Falls Sie das nicht waren, entfernen Sie dieses Gerät.` },
+  fr: { title: "Un nouvel appareil s’est connecté à cet ordinateur", body: (name) => `${name} vient de se connecter. Si ce n’était pas vous, retirez cet appareil.` },
+  ja: { title: "新しいデバイスがこのパソコンに接続しました", body: (name) => `${name}が接続しました。心当たりがない場合は、このデバイスを削除してください。` },
+  ko: { title: "새 기기가 이 컴퓨터에 연결됐어요", body: (name) => `${name}에서 방금 연결됐어요. 본인이 아니라면 이 기기를 제거하세요.` },
+  "es-419": { title: "Un dispositivo nuevo se conectó", body: (name) => `${name} acaba de conectarse. Si no fuiste tú, quita este dispositivo.` },
 }
 
 export function platformLabel(platform: string | null): string | null {
@@ -136,9 +136,9 @@ const RECOVERY_ALERT_COPY: Record<AppLocale, Record<RecoveryMilestone, { title: 
     day6: { title: "Alerte de sécurité du compte", body: "Une récupération de clé d’identification va bientôt prendre effet. Si ce n’était pas vous, ouvrez vite Rudder › Réglages › Compte pour l’annuler." },
   },
   ja: {
-    started: { title: "アカウントのセキュリティ通知", body: "パスキーの7日間復元が開始されました。心当たりがない場合は、Rudder › 設定 › アカウントから取り消してください。" },
-    day3: { title: "アカウントのセキュリティ通知", body: "パスキーの復元が数日後に有効になります。心当たりがない場合は、Rudder › 設定 › アカウントから取り消してください。" },
-    day6: { title: "アカウントのセキュリティ通知", body: "パスキーの復元がまもなく有効になります。心当たりがない場合は、今すぐ Rudder › 設定 › アカウントから取り消してください。" },
+    started: { title: "アカウントのセキュリティ通知", body: "パスキーの 7 日間回復が開始されました。心当たりがない場合は、Rudder › 設定 › アカウントから取り消してください。" },
+    day3: { title: "アカウントのセキュリティ通知", body: "パスキーの回復が数日後に有効になります。心当たりがない場合は、Rudder › 設定 › アカウントから取り消してください。" },
+    day6: { title: "アカウントのセキュリティ通知", body: "パスキーの回復がまもなく有効になります。心当たりがない場合は、今すぐ Rudder › 設定 › アカウントから取り消してください。" },
   },
   ko: {
     started: { title: "계정 보안 알림", body: "누군가 7일 패스키 복구를 시작했어요. 본인이 아니라면 Rudder › 설정 › 계정에서 지금 취소하세요." },
@@ -171,8 +171,9 @@ export function recoveryAlertPayload(
   }
 }
 
-/** The language a paired phone reads in: its `live_start.locale`; none (or unreadable) counts as the default. */
+/** The language a paired phone reads in: top-level `locale` first, then `live_start.locale`; none defaults to English. */
 export function deviceAppLocale(device: DeviceRow): AppLocale {
+  if (typeof device.locale === "string" && device.locale.trim()) return appLocale(device.locale)
   try {
     const start = device.live_start ? (JSON.parse(device.live_start) as { locale?: unknown }) : null
     return appLocale(start?.locale)

@@ -59,7 +59,15 @@ export type TurnChanges = {
 }
 
 /** `skipped`: the untracked files left out as too big (`SNAPSHOT_UNTRACKED_LIMIT`), each as path, size and mtime. */
-export type TurnSnapshot = { top: string; root: string; scope: string; tree: string; skipped?: string[] }
+export type TurnSnapshot = {
+  top: string
+  root: string
+  scope: string
+  tree: string
+  head?: string
+  headTree?: string
+  skipped?: string[]
+}
 
 /** A file list past this is cut; the totals still count every file. */
 export const TURN_FILE_LIMIT = 200
@@ -176,7 +184,16 @@ async function snapshotTreeOnce(cwd: string, workspace = WORKSPACE_ROOT, options
   }
   const index = join(tmpdir(), `rudder-turn-${crypto.randomUUID()}.index`)
   try {
-    const real = resolve(view.top, (await git(["-C", view.top, "rev-parse", "--git-path", "index"], { signal })).stdout.trim())
+    // Combine index path, HEAD and HEAD^{tree} into one rev-parse so snapshots add zero extra git processes.
+    // On unborn repos exit code is 128 while line 0 still carries the index path.
+    const rev = await git(["-C", view.top, "rev-parse", "--git-path", "index", "HEAD", "HEAD^{tree}"], { signal }, [0, 128])
+    const revLines = rev.stdout.split("\n")
+    const indexPath = revLines[0]?.trim()
+    if (!indexPath) return null
+    const real = resolve(view.top, indexPath)
+    const oidRe = /^[0-9a-f]{40,64}$/
+    const head = rev.code === 0 && oidRe.test(revLines[1]?.trim() ?? "") ? revLines[1]!.trim() : undefined
+    const headTree = rev.code === 0 && oidRe.test(revLines[2]?.trim() ?? "") ? revLines[2]!.trim() : undefined
     const info = await stat(real).catch((err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT") return undefined
       throw err
@@ -202,7 +219,13 @@ async function snapshotTreeOnce(cwd: string, workspace = WORKSPACE_ROOT, options
     }
     const tree = (await git(["-C", view.top, "write-tree"], { env, signal })).stdout.trim()
     if (!/^[0-9a-f]{40,64}$/.test(tree)) return null
-    return { ...view, tree, ...(big.length > 0 ? { skipped: big.map((file) => file.sign) } : {}) }
+    return {
+      ...view,
+      tree,
+      ...(head ? { head } : {}),
+      ...(headTree ? { headTree } : {}),
+      ...(big.length > 0 ? { skipped: big.map((file) => file.sign) } : {}),
+    }
   } catch (error) {
     if (signal.aborted) return null
     console.warn(`rudderd: turn snapshot in ${cwd} failed:`, error instanceof Error ? error.message : error)
@@ -991,6 +1014,377 @@ export async function countTreeEdits(top: string, base: string, head: string, fi
 export type ToolWindow = { start: number; end?: number }
 /** Slack either side of a tool window for an mtime: events reach rudderd a little after the write. */
 export const TOOL_WINDOW_SLACK_MS = 2000
+/** Tight slack used to detect when another session's active write window owns a file's mtime. */
+export const TIGHT_WINDOW_SLACK_MS = 50
+
+const READ_ONLY_EXECUTABLES = new Set([
+  "cat", "head", "tail", "less", "more", "wc", "ls", "stat", "file", "which", "whereis", "type", "pwd", "echo",
+  "printf", "true", "false", "date", "uname", "whoami", "id", "env", "printenv", "ps", "pgrep", "lsof", "du", "df",
+  "rg", "grep", "egrep", "fgrep", "ack", "diff", "cmp", "md5", "shasum", "sha256sum", "jq", "sleep",
+])
+const FIND_MUTATING_FLAGS = new Set(["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fls", "-fprintf"])
+const SQLITE_MUTATING_DOT_CMD_RE = /\.(?:output|once|shell|system|save|backup|restore|import|clone|archive|excel|open)\b/i
+const GIT_READ_ONLY_SUBCOMMANDS = new Set([
+  "status", "log", "diff", "show", "grep", "rev-parse", "ls-files", "ls-tree", "cat-file", "for-each-ref", "shortlog",
+  "describe", "blame", "merge-base", "rev-list", "name-rev", "check-ignore", "check-attr", "var", "version", "help",
+])
+const GIT_BRANCH_MUTATING_FLAGS = new Set([
+  "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-u", "--set-upstream-to", "--unset-upstream",
+  "--edit-description",
+])
+const GIT_TAG_READ_ONLY_FLAGS = new Set(["-l", "--list", "--points-at", "--contains", "--merged", "--no-merged", "-v", "--verify"])
+const GIT_TAG_MUTATING_FLAGS = new Set(["-d", "--delete", "-a", "-s", "-f", "-m", "-u", "--annotate", "--sign", "--force", "--message"])
+const GIT_CONFIG_READ_ONLY_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "--list", "-l"])
+const GIT_COMMIT_SUBCOMMANDS = new Set(["commit", "am", "cherry-pick", "revert"])
+const MAX_LINEAGE_HOPS = 16
+
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = []
+  let current = ""
+  let quote: "'" | '"' | null = null
+  let escaping = false
+  const flush = () => {
+    const trimmed = current.trim()
+    if (trimmed) segments.push(trimmed)
+    current = ""
+  }
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!
+    if (escaping) {
+      current += ch
+      escaping = false
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch
+      escaping = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      current += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
+      const next = command[i + 1]
+      if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) i += 1
+      flush()
+      continue
+    }
+    current += ch
+  }
+  flush()
+  return segments
+}
+
+function shellTokens(segment: string): string[] {
+  const tokens: string[] = []
+  let current = ""
+  let quote: "'" | '"' | null = null
+  let escaping = false
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!
+    if (escaping) {
+      current += ch
+      escaping = false
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaping = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      else current += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current)
+        current = ""
+      }
+      continue
+    }
+    current += ch
+  }
+  if (current) tokens.push(current)
+  return tokens
+}
+
+function reposOverlap(a: string, b: string): boolean {
+  const normA = resolve(a)
+  const normB = resolve(b)
+  return normA === normB || normA.startsWith(`${normB}${sep}`) || normB.startsWith(`${normA}${sep}`)
+}
+
+function parseGitSegment(tokens: string[], repoTop?: string): { canMutate: boolean; gitCommit: boolean; gitMerge: boolean } {
+  let index = 1
+  let gitDirTarget: string | undefined
+  let unsafeGlobalFlag = false
+  while (index < tokens.length) {
+    const token = tokens[index]!
+    if (token === "-C") {
+      const value = tokens[index + 1]
+      if (value) gitDirTarget = value
+      index += 2
+      continue
+    }
+    if (token.startsWith("-C") && token.length > 2) {
+      gitDirTarget = token.slice(2)
+      index += 1
+      continue
+    }
+    if (token === "-c" || token === "--config-env" || token === "--git-dir" || token === "--work-tree") {
+      unsafeGlobalFlag = true
+      index += 2
+      continue
+    }
+    if (token.startsWith("--git-dir=") || token.startsWith("--work-tree=") || token.startsWith("--config-env=")) {
+      unsafeGlobalFlag = true
+      index += 1
+      continue
+    }
+    if (token === "--no-pager" || token === "-P" || token === "--no-optional-locks" || token === "--literal-pathspecs") {
+      index += 1
+      continue
+    }
+    if (token.startsWith("-")) {
+      unsafeGlobalFlag = true
+      index += 1
+      continue
+    }
+    break
+  }
+  const subcommand = tokens[index]
+  const subArgs = tokens.slice(index + 1)
+  if (!subcommand) return { canMutate: unsafeGlobalFlag, gitCommit: false, gitMerge: false }
+  if (!unsafeGlobalFlag && repoTop && gitDirTarget && isAbsolute(gitDirTarget) && !reposOverlap(gitDirTarget, repoTop)) {
+    return { canMutate: false, gitCommit: false, gitMerge: false }
+  }
+  const gitCommit = GIT_COMMIT_SUBCOMMANDS.has(subcommand)
+  const gitMerge = subcommand === "merge"
+  if (unsafeGlobalFlag) return { canMutate: true, gitCommit, gitMerge }
+  if (GIT_READ_ONLY_SUBCOMMANDS.has(subcommand)) {
+    const writesOutput = subArgs.some((arg) => arg === "--output" || arg.startsWith("--output="))
+    return { canMutate: writesOutput, gitCommit, gitMerge }
+  }
+  if (subcommand === "branch") {
+    const readOnly = subArgs.every((arg) => arg.startsWith("-") && !GIT_BRANCH_MUTATING_FLAGS.has(arg))
+    return { canMutate: !readOnly, gitCommit, gitMerge }
+  }
+  if (subcommand === "tag") {
+    const readOnly = subArgs.length === 0 || (subArgs.some((arg) => GIT_TAG_READ_ONLY_FLAGS.has(arg)) && !subArgs.some((arg) => GIT_TAG_MUTATING_FLAGS.has(arg)))
+    return { canMutate: !readOnly, gitCommit, gitMerge }
+  }
+  if (subcommand === "worktree") return { canMutate: subArgs[0] !== "list", gitCommit, gitMerge }
+  if (subcommand === "remote") {
+    const first = subArgs[0]
+    const readOnly = first === undefined
+      || (subArgs.length === 1 && (first === "-v" || first === "--verbose"))
+      || first === "get-url"
+      || first === "show"
+    return { canMutate: !readOnly, gitCommit, gitMerge }
+  }
+  if (subcommand === "config") {
+    return { canMutate: !subArgs.some((arg) => GIT_CONFIG_READ_ONLY_FLAGS.has(arg)), gitCommit, gitMerge }
+  }
+  if (subcommand === "stash") {
+    return { canMutate: subArgs[0] !== "list" && subArgs[0] !== "show", gitCommit, gitMerge }
+  }
+  return { canMutate: true, gitCommit, gitMerge }
+}
+
+/** Conservatively classifies a shell command: returns `canMutate: false` only when every segment is provably read-only or targets another repo. */
+export function classifyShellCommand(command: string, repoTop?: string): { canMutate: boolean; gitCommit: boolean; gitMerge: boolean } {
+  const trimmed = command.trim()
+  if (!trimmed) return { canMutate: true, gitCommit: false, gitMerge: false }
+  const scrubbed = trimmed.replace(/\b\d*>\s*\/dev\/null\b/g, "").replace(/\b\d*>&\d+\b/g, "")
+  const hasShellSyntax = scrubbed.includes(">") || scrubbed.includes("`") || scrubbed.includes("$(") || scrubbed.includes("<(")
+  const segments = splitShellSegments(scrubbed)
+  if (segments.length === 0) return { canMutate: hasShellSyntax, gitCommit: false, gitMerge: false }
+  let canMutate = hasShellSyntax
+  let gitCommit = false
+  let gitMerge = false
+  for (const segment of segments) {
+    let tokens = shellTokens(segment)
+    while (tokens.length > 0 && (tokens[0] === "command" || tokens[0] === "env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]!))) {
+      tokens = tokens.slice(1)
+    }
+    if (tokens.length === 0) continue
+    const cmd = basename(tokens[0]!)
+    if (cmd === "git") {
+      const parsed = parseGitSegment(tokens, repoTop)
+      if (parsed.canMutate) canMutate = true
+      if (parsed.gitCommit) gitCommit = true
+      if (parsed.gitMerge) gitMerge = true
+    } else if (READ_ONLY_EXECUTABLES.has(cmd)) {
+      // Provably read-only executable.
+    } else if (cmd === "find") {
+      if (tokens.slice(1).some((token) => FIND_MUTATING_FLAGS.has(token))) canMutate = true
+    } else if (cmd === "sqlite3") {
+      const args = tokens.slice(1)
+      if (!args.includes("-readonly") || args.some((token) => SQLITE_MUTATING_DOT_CMD_RE.test(token))) canMutate = true
+    } else {
+      canMutate = true
+    }
+  }
+  return { canMutate, gitCommit, gitMerge }
+}
+
+function parseLsTreeBlobs(out: string): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const record of out.split("\0")) {
+    if (!record) continue
+    const tab = record.indexOf("\t")
+    if (tab < 0) continue
+    const [, type, sha] = record.slice(0, tab).split(" ")
+    const path = record.slice(tab + 1)
+    if (type === "blob" && sha && path) map.set(path, sha)
+  }
+  return map
+}
+
+async function readCommitParents(top: string, oid: string): Promise<string[] | null> {
+  try {
+    const { stdout } = await git(["-C", top, "cat-file", "commit", oid], { limit: 64 * 1024 })
+    const header = stdout.split("\n\n", 1)[0] ?? ""
+    const parents: string[] = []
+    for (const line of header.split("\n")) {
+      if (line.startsWith("parent ")) {
+        const parent = line.slice(7).trim()
+        if (parent) parents.push(parent)
+      }
+    }
+    return parents
+  } catch {
+    return null
+  }
+}
+
+async function headTransitionExcludedPathsOnce(
+  before: TurnSnapshot,
+  after: TurnSnapshot,
+  changed: TurnFile[],
+  options: { ranGitCommit?: boolean; ranGitMerge?: boolean } = {},
+): Promise<Set<string>> {
+  const excluded = new Set<string>()
+  if (
+    before.head === after.head ||
+    changed.length === 0 ||
+    (before.headTree !== undefined && before.headTree === after.headTree)
+  ) {
+    return excluded
+  }
+  const scope = before.scope ? ["--", before.scope] : []
+  const prefix = before.scope ? `${before.scope}/` : ""
+  const stripScope = (path: string) => (prefix && path.startsWith(prefix) ? path.slice(prefix.length) : path)
+  const headEntries = new Map<string, { before?: string; after?: string }>()
+  if (before.headTree && after.headTree) {
+    const raw = await git(["-C", before.top, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", before.headTree, after.headTree, ...scope])
+    for (const entry of parseRaw(raw.stdout)) {
+      headEntries.set(stripScope(entry.path), { before: entry.before, after: entry.after })
+    }
+  } else if (!before.headTree && after.headTree) {
+    const listed = await git(["-C", before.top, "ls-tree", "-r", "-z", after.headTree, ...scope])
+    for (const [path, sha] of parseLsTreeBlobs(listed.stdout)) {
+      headEntries.set(stripScope(path), { after: sha })
+    }
+  } else if (before.headTree && !after.headTree) {
+    const listed = await git(["-C", before.top, "ls-tree", "-r", "-z", before.headTree, ...scope])
+    for (const [path, sha] of parseLsTreeBlobs(listed.stdout)) {
+      headEntries.set(stripScope(path), { before: sha })
+    }
+  }
+  if (headEntries.size === 0) return excluded
+
+  // Case A: neither commit nor merge ran in this turn (bystander session, checkout, switch, pull, reset, rebase).
+  // Return before walking commit parents so bystanders skip up to 16 sequential `git cat-file commit` spawns.
+  if (!options.ranGitCommit && !options.ranGitMerge) {
+    for (const file of changed) {
+      const h = headEntries.get(file.path)
+      if (h && file.after === h.after) excluded.add(file.path)
+    }
+    return excluded
+  }
+
+  let isMergeHead = false
+  let isLinearFromBefore = false
+  let afterParents: string[] = []
+  if (after.head) {
+    const parents = await readCommitParents(before.top, after.head)
+    if (parents) {
+      afterParents = parents
+      isMergeHead = parents.length >= 2
+      if (!before.head) {
+        isLinearFromBefore = parents.length === 0
+      } else if (parents.length === 1) {
+        let cursor: string | undefined = parents[0]
+        for (let hop = 0; hop < MAX_LINEAGE_HOPS && cursor; hop += 1) {
+          if (cursor === before.head) {
+            isLinearFromBefore = true
+            break
+          }
+          const nextParents = await readCommitParents(before.top, cursor)
+          if (nextParents?.length !== 1) break
+          cursor = nextParents[0]
+        }
+      }
+    }
+  }
+
+  // Case B: HEAD is a merge commit. Any path whose before/after matches the merge transition and whose final blob
+  // equals a merged parent's blob (absent from `diff parent after.headTree`) came cleanly from the merge.
+  // Skip parent 0 when it is `before.head` or when this turn committed linearly before merging, so those commits stay owned.
+  if (isMergeHead && after.headTree) {
+    const parentsToCheck = afterParents[0] === before.head || options.ranGitCommit ? afterParents.slice(1) : afterParents
+    const parentDiffs = await Promise.all(
+      parentsToCheck.map(async (parent) => {
+        const diff = await git(["-C", before.top, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", parent, after.headTree!, ...scope])
+        const differing = new Set<string>()
+        for (const entry of parseRaw(diff.stdout)) differing.add(stripScope(entry.path))
+        return differing
+      }),
+    )
+    for (const file of changed) {
+      const h = headEntries.get(file.path)
+      if (!h || file.after !== h.after || file.before !== h.before) continue
+      if (parentDiffs.some((differing) => !differing.has(file.path))) excluded.add(file.path)
+    }
+    return excluded
+  }
+
+  // Case B2: fast-forward merge (`git merge` / `git merge --ff-only` with no commit in this turn) or failed/aborted
+  // merge coinciding with another session's linear commit. Exclude cleanly landed HEAD changes.
+  if (options.ranGitMerge && !options.ranGitCommit) {
+    for (const file of changed) {
+      const h = headEntries.get(file.path)
+      if (h && file.after === h.after) excluded.add(file.path)
+    }
+    return excluded
+  }
+
+  // Case C: non-linear jump during a commit turn (e.g. pulled/merged then committed).
+  if (options.ranGitCommit && !isLinearFromBefore) {
+    for (const file of changed) {
+      const h = headEntries.get(file.path)
+      if (h && file.before === h.before && file.after === h.after) excluded.add(file.path)
+    }
+    return excluded
+  }
+
+  // Case D: this turn ran a linear commit on top of before.head — keep files for normal write-window ownership.
+  return excluded
+}
+export const headTransitionExcludedPaths = asGitOperation(headTransitionExcludedPathsOnce)
 
 /** The real path, or the real parent plus the name for a file that is gone. */
 export async function canonicalPath(path: string): Promise<string> {
@@ -1012,18 +1406,38 @@ export async function canonicalPath(path: string): Promise<string> {
 export async function ownFiles(
   files: TurnFile[],
   snapshot: TurnSnapshot,
-  turn: { windows: ToolWindow[]; named: Set<string>; others: Set<string>; shell: boolean; endedAt: number },
+  turn: {
+    windows: ToolWindow[]
+    otherWindows?: ToolWindow[]
+    headExcluded?: ReadonlySet<string>
+    named: Set<string>
+    others: Set<string>
+    shell: boolean
+    endedAt: number
+  },
 ): Promise<TurnFile[]> {
+  const inWindow = (mtime: number, window: ToolWindow, slack: number) =>
+    mtime >= window.start - slack && mtime <= (window.end ?? turn.endedAt) + slack
   const flags = await mapConcurrent(files, 12, async (file) => {
     const path = join(snapshot.top, snapshot.scope, file.path)
     if (turn.named.has(path)) return true
     if (turn.others.has(path)) return false
+    if (turn.headExcluded?.has(file.path)) return false
     if (file.status === "D") return turn.shell
+    if (turn.windows.length === 0) return false
     const mtime = await lstat(path).then((info) => info.mtimeMs, () => undefined)
     if (mtime === undefined) return false
-    return turn.windows.some(
-      (window) => mtime >= window.start - TOOL_WINDOW_SLACK_MS && mtime <= (window.end ?? turn.endedAt) + TOOL_WINDOW_SLACK_MS,
-    )
+    if (!turn.windows.some((window) => inWindow(mtime, window, TOOL_WINDOW_SLACK_MS))) return false
+    // If another session in the same repo had an active tight write window at `mtime` and this session only
+    // matched via the ±2000 ms slack margin, the other session wrote it.
+    if (
+      turn.otherWindows?.length &&
+      turn.otherWindows.some((window) => inWindow(mtime, window, TIGHT_WINDOW_SLACK_MS)) &&
+      !turn.windows.some((window) => inWindow(mtime, window, TIGHT_WINDOW_SLACK_MS))
+    ) {
+      return false
+    }
+    return true
   })
   return files.filter((_, idx) => flags[idx])
 }
@@ -1180,8 +1594,8 @@ export const snapshotPatch = asGitOperation(snapshotPatchOnce)
 async function currentStatesOnce(
   changes: TurnChanges,
   offset = 0,
-): Promise<Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string }>> {
-  const states = new Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string }>()
+): Promise<Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string; committed?: true }>> {
+  const states = new Map<string, { current: "same" | "changed" | "reverted"; changedAt?: number; currentHash?: string; committed?: true }>()
   if (changes.source !== "git") return states
   const files = changes.files.slice(offset, offset + TURN_FILE_LIMIT)
   const probed = await mapConcurrent(files, 12, async (file) => {
@@ -1197,20 +1611,47 @@ async function currentStatesOnce(
     }
     present.push({ file, abs, mtime: info.mtimeMs })
   }
-  if (present.length === 0) return states
   // In the workspace's repository (review3-1117): without -C, git took the daemon's cwd, which launchd puts inside the
   // rudder checkout, so that repository's attributes and filter drivers hashed (and ran on) the workspace's files.
   // With -C it is a `hardenedGit` command like the snapshot's `git add`: the same attributes and eol rules apply, and
   // the workspace's own filter drivers are neutralized with overrides read right before it.
-  const { stdout } = await git(["-C", changes.root, "hash-object", "--stdin-paths"], { stdin: `${present.map((entry) => entry.abs).join("\n")}\n` }, [0, 128])
-  const ids = stdout.split("\n")
-  present.forEach((entry, index) => {
-    const id = ids[index]?.trim()
-    if (!id) return
-    if (id === entry.file.after) states.set(entry.file.path, { current: "same", currentHash: id })
-    else if (id === entry.file.before) states.set(entry.file.path, { current: "reverted", changedAt: Math.round(entry.mtime), currentHash: id })
-    else states.set(entry.file.path, { current: "changed", changedAt: Math.round(entry.mtime), currentHash: id })
-  })
+  const [hashed, lsTree] = await Promise.all([
+    present.length > 0
+      ? git(["-C", changes.root, "hash-object", "--stdin-paths"], { stdin: `${present.map((entry) => entry.abs).join("\n")}\n` }, [0, 128])
+      : Promise.resolve(null),
+    files.length > 0
+      ? git(["-C", changes.root, "ls-tree", "-z", "HEAD", "--", ...files.map((file) => file.path)], {}, [0, 128])
+      : Promise.resolve(null),
+  ])
+  if (hashed) {
+    const ids = hashed.stdout.split("\n")
+    present.forEach((entry, index) => {
+      const id = ids[index]?.trim()
+      if (!id) return
+      if (id === entry.file.after) states.set(entry.file.path, { current: "same", currentHash: id })
+      else if (id === entry.file.before) states.set(entry.file.path, { current: "reverted", changedAt: Math.round(entry.mtime), currentHash: id })
+      else states.set(entry.file.path, { current: "changed", changedAt: Math.round(entry.mtime), currentHash: id })
+    })
+  }
+  if (lsTree && lsTree.code === 0) {
+    const headBlobs = new Map<string, string>()
+    for (const record of lsTree.stdout.split("\0")) {
+      if (!record) continue
+      const tab = record.indexOf("\t")
+      if (tab < 0) continue
+      const [, type, sha] = record.slice(0, tab).split(" ")
+      const path = record.slice(tab + 1)
+      if (type === "blob" && sha && path) headBlobs.set(path, sha)
+    }
+    for (const file of files) {
+      const entry = states.get(file.path)
+      if (!entry) continue
+      const headBlob = headBlobs.get(file.path)
+      if (headBlob === file.after || (entry.current === "changed" && headBlob !== file.before)) {
+        entry.committed = true
+      }
+    }
+  }
   return states
 }
 export const currentStates = asGitOperation(currentStatesOnce)
@@ -1268,7 +1709,7 @@ export async function snapshotImage(changes: TurnChanges, path: string, side: "b
 }
 
 /** What the phone gets for `turn.changes`; blob ids and the snapshot trees stay on the computer. */
-export function changesPublic(changes: TurnChanges, states?: Map<string, { current: string; changedAt?: number }>, offset = 0) {
+export function changesPublic(changes: TurnChanges, states?: Map<string, { current: string; changedAt?: number; currentHash?: string; committed?: true }>, offset = 0) {
   return {
     turnId: changes.turnId,
     sessionId: changes.sessionId,

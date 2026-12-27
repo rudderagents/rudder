@@ -93,14 +93,20 @@ pub fn schema_epoch(runtime_json: &str) -> u64 {
     digits.parse().unwrap_or(0)
 }
 
-fn db_epoch(home: &Path) -> u64 {
+pub(crate) fn db_epoch(home: &Path) -> u64 {
     fs::read_to_string(home.join("update").join("db-epoch"))
         .ok()
         .and_then(|t| t.lines().next().and_then(|l| l.trim().parse().ok()))
         .unwrap_or(0)
 }
 
-fn seed_schema_epoch(seed_path: &Path) -> u64 {
+pub(crate) fn runtime_schema_epoch(runtimes: &Path, version: &str) -> u64 {
+    fs::read_to_string(runtimes.join(version).join("runtime.json"))
+        .map(|t| schema_epoch(&t))
+        .unwrap_or(0)
+}
+
+pub(crate) fn seed_schema_epoch(seed_path: &Path) -> u64 {
     let Some(dir) = seed_path.parent() else {
         return 0;
     };
@@ -123,9 +129,7 @@ fn rollback_target(runtimes: &Path, bad: &str, seed: Option<&Seed>) -> Option<(C
         && prev != bad
         && let Some(path) = runtime_binary(runtimes, &prev)
     {
-        let epoch = fs::read_to_string(runtimes.join(&prev).join("runtime.json"))
-            .map(|t| schema_epoch(&t))
-            .unwrap_or(0);
+        let epoch = runtime_schema_epoch(runtimes, &prev);
         return Some((
             Choice {
                 path,

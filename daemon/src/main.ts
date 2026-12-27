@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, statSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs"
 import { ACCOUNT_API, APP_VERSION, crashOnStartRequested, DAEMON_HOST, DAEMON_PORT, DATA_DIR, DB_PATH, PUSH_GATEWAY, relayPlan, relaySetting, TLS_ENABLED } from "./config"
 import { loginInThisProcess, runCli, shouldOpenWindowAtStart } from "./cli"
 import { APP_BUNDLE_ID, currentProgram } from "./launchd"
@@ -19,7 +19,7 @@ import { readRelayMode, writeRelayMode } from "./relay/mode"
 import type { RelayLinkState } from "./relay/link"
 import { flushRelayStates, writeRelayState } from "./relay/state"
 import { startServer } from "./server"
-import { Store } from "./store"
+import { SchemaTooNewError, Store } from "./store"
 import { TailnetName } from "./tailnet"
 import { createAdvertiser } from "./bonjour"
 import { ensureTlsMaterial, hostCandidates } from "./tls"
@@ -77,7 +77,33 @@ try {
   console.error(error.message)
   process.exit(1)
 }
-const store = new Store(DB_PATH)
+function isCorruptSqliteError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  if (code === "SQLITE_CORRUPT" || code === "SQLITE_NOTADB") return true
+  const msg = error instanceof Error ? error.message : String(error)
+  return msg.includes("SQLITE_CORRUPT") || msg.includes("SQLITE_NOTADB") || msg.includes("file is not a database") || msg.includes("database disk image is malformed")
+}
+
+function openStoreWithCorruptRecovery(dbPath: string): Store {
+  try {
+    return new Store(dbPath)
+  } catch (error) {
+    if (error instanceof SchemaTooNewError) {
+      console.error(`rudderd: refusing to open database: ${error.message}`)
+      process.exit(1)
+    }
+    if (!isCorruptSqliteError(error) || dbPath === ":memory:") throw error
+    const stamp = Date.now()
+    for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      // hotpath-lint: allow(no-sync-fs-hotpath) one-time startup recovery after SQLITE_CORRUPT
+      if (existsSync(file)) renameSync(file, `${file}.corrupt-${stamp}`)
+    }
+    console.warn(`rudderd: quarantined corrupt database to ${dbPath}.corrupt-${stamp} and recreating`)
+    return new Store(dbPath)
+  }
+}
+
+const store = openStoreWithCorruptRecovery(DB_PATH)
 store.recoverIncompleteCopies()
 void store.purgeOrphanMessages().catch((error) => console.warn("rudderd: could not purge orphan messages:", error))
 store.seedIfEmpty()
@@ -111,6 +137,7 @@ const saveRelayState = () =>
   })
 saveRelayState()
 const advertise = createAdvertiser()
+let onRelayUpgradeRequired: () => void = () => {}
 const started = startServer({
   store,
   account: { api: ACCOUNT_API, dataDir: DATA_DIR },
@@ -134,6 +161,7 @@ const started = startServer({
           relayStates.set(base, { state, since: Date.now() })
           saveRelayState()
         },
+        onUpgradeRequired: () => onRelayUpgradeRequired(),
       }
     : null,
   localSocket: localSocketPath(DATA_DIR),
@@ -186,10 +214,12 @@ applyRelayMode = (mode) => {
 }
 onRelayList = (next) => {
   const { added, removed } = started.setRelayBases(next)
+  started.setAllowedBlobBases(next)
   for (const base of removed) relayStates.delete(base)
   saveRelayState()
   if (added.length || removed.length) console.log(`rudderd: relay list now ${next.join(", ")}`)
 }
+started.setAllowedBlobBases(bases)
 relayDirectory?.start()
 // Probe the agents now, so the first phone's hello answers from known results instead of waiting on each probe.
 void started.service.refreshAgents()
@@ -418,6 +448,9 @@ try {
   // A failed verification must not leave the daemon without its update checks.
   updates.start()
 }
+onRelayUpgradeRequired = () => {
+  void updates.checkNow()
+}
 // Armed even when verification threw: the marker only depends on this process staying up.
 if (runtimes && launcher?.source === "current") {
   cancelHealthy = armHealthyMarker({
@@ -441,12 +474,23 @@ if (verified.kind === "reapply") {
   }
 }
 
+const maintenanceTimer = setInterval(() => {
+  if (shuttingDown || started.service.hasActiveWork()) return
+  try {
+    store.runMaintenance()
+  } catch (error) {
+    console.warn(`rudderd: periodic maintenance failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}, 24 * 60 * 60_000)
+maintenanceTimer.unref?.()
+
 // Long-lived agent children (Claude per session, Codex app-server, ACP agents) go down with the daemon.
 let shuttingDown = false
 async function shutdown(signal: string, exitCode = 0) {
   if (shuttingDown) return
   shuttingDown = true
   console.log(`rudderd: ${signal}, stopping agents`)
+  clearInterval(maintenanceTimer)
   bundledAppWatchdog.stop()
   stopTailnetWatch?.()
   stopTailnetWatch = null

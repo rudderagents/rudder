@@ -164,7 +164,7 @@ export type AgentEvent =
   | { type: "effective"; model?: string; modelLabel?: string; effort?: string; choice?: { agent: string; model: string; effort: string } }
   // The agent's CLI is backing off and will retry the API call itself (Claude system api_retry, Codex error with
   // willRetry). delayMs: how long until the next attempt; the turn guard waits it out instead of calling the turn stuck.
-  | { type: "retry"; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string }
+  | { type: "retry"; attempt: number; maxAttempts?: number; delayMs?: number; reason?: string; preserveQuietSince?: boolean }
   // Content-free proof that the model is at work where no other event shows it: a closed text block, a tool call whose
   // arguments are still being written. Never drawn; it only keeps the turn from looking stalled.
   | { type: "progress" }
@@ -564,6 +564,8 @@ export type AgentAdapter = {
   listPermissionModes?(): PermissionModeInfo[] | undefined
   // Skills and commands for the composer's `/` list in a session working in `cwd`.
   listCommands?(cwd: string, nativeId?: string, ctx?: Pick<WarmContext, "sessionId" | "permissionMode">): Promise<AgentCommand[] | undefined>
+  // Notified whenever an adapter receives an updated slash command list for a live session.
+  setCommandsSink?(sink: (commands: AgentCommand[], cwd?: string) => void): void
   // The session was deleted or cleared: drop whatever the adapter keeps for it (process, cost marks, thread state).
   forget?(sessionId: string): void
   // Session handoff: stop this session's process but keep its native id and cost baseline, so the next turn

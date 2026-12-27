@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, ftruncateSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
@@ -1479,10 +1479,25 @@ describe("Codex skill discovery", () => {
     const { adapter } = replay("skills-error")
     await expect(adapter.listCommands?.("/tmp/ws")).rejects.toThrow("skills unavailable")
   })
-  test("falls back for older app-servers without skills/list", async () => {
+  test("falls back for older app-servers without skills/list and includes cwd project skills", async () => {
     const { adapter } = replay("skills-legacy")
     const { codexCommands } = await import("../commands")
-    expect(await adapter.listCommands?.("/tmp/ws")).toEqual(await codexCommands())
+    const ws = mkdtempSync(join(tmpdir(), "rudder-codex-legacy-"))
+    try {
+      mkdirSync(join(ws, ".agents", "skills", "proj-sk"), { recursive: true })
+      writeFileSync(join(ws, ".agents", "skills", "proj-sk", "SKILL.md"), "---\nname: proj-sk\ndescription: Legacy project skill\n---\n")
+      const list = await adapter.listCommands?.(ws)
+      expect(list).toEqual(await codexCommands(undefined, ws, "/tmp/codex-home"))
+      expect(list).toContainEqual({
+        name: "proj-sk",
+        insert: "$proj-sk",
+        kind: "skill",
+        description: "Legacy project skill",
+        source: "project",
+      })
+    } finally {
+      rmSync(ws, { recursive: true, force: true })
+    }
   })
   test("rejects malformed skill metadata", async () => {
     const { adapter } = replay("skills-invalid")

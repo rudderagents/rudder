@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
 import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, loadComputerKey } from "./account/claim"
 import { AccountClaimError } from "./account/computer-claim"
-import { daemonAnswers, deviceLines, type DevicesDeps, followPairing, listDevices, login, loginInThisProcess, logout, pair, parseCli, revokeDevice, runCli, setApproval, setRelay, usageFor } from "./cli"
+import { daemonAnswers, deviceLines, type DevicesDeps, followPairing, listDevices, listPushes, login, loginInThisProcess, logout, pair, parseCli, revokeDevice, runCli, setApproval, setRelay, usageFor } from "./cli"
 import { checkLocalSocket, EVENTS_REQUEST_TIMEOUT_MS, type LocalAnswer, LocalChannelError, localRequest, localSocketPath, matchDevice } from "./local"
 import { startServer } from "./server"
 import { introductionTokens, mintIntroductionToken } from "./pair"
@@ -55,6 +55,59 @@ describe("arguments", () => {
     expect(parseCli(["approval", "off"])).toEqual({ kind: "approval", mode: "off" })
     expect(() => parseCli(["approval", "maybe"])).toThrow("unknown approval command: maybe")
     expect(() => parseCli(["approval", "on", "extra"])).toThrow("approval takes only on, off, or status")
+    expect(parseCli(["pushes"])).toEqual({ kind: "pushes", limit: 30 })
+    expect(parseCli(["pushes", "--last", "10"])).toEqual({ kind: "pushes", limit: 10 })
+    expect(() => parseCli(["pushes", "--last", "0"])).toThrow("pushes --last requires an integer between 1 and 200")
+    expect(() => parseCli(["pushes", "--last", "201"])).toThrow("pushes --last requires an integer between 1 and 200")
+    expect(() => parseCli(["pushes", "--bogus"])).toThrow("unknown option for pushes: --bogus")
+  })
+
+  test("pushes lists recent audit entries from daemon and offline DB, highlighting duplicates", async () => {
+    const store = new Store(":memory:")
+    try {
+      store.notificationAudit.record({
+        createdAt: Date.UTC(2026, 11, 23, 12, 0, 0),
+        eventId: "ev-dup",
+        sessionId: "sess-1234",
+        deviceId: "dev-12345678",
+        endpointKey: "ep-1",
+        kind: "done",
+        channel: "liveactivity",
+        decision: "live_alert",
+        reason: "200:liveactivity",
+        gatewayStatus: "200:liveactivity",
+      })
+      store.notificationAudit.record({
+        createdAt: Date.UTC(2026, 11, 23, 12, 0, 1),
+        eventId: "ev-dup",
+        sessionId: "sess-1234",
+        deviceId: "dev-12345678",
+        endpointKey: "ep-1",
+        kind: "done",
+        channel: "push",
+        decision: "push_alert",
+        reason: "ordinary_banner",
+      })
+      const entries = store.notificationAudit.listRecent(10)
+      const duplicates = store.notificationAudit.listDuplicateAudibles(10)
+      const live = harness([{ status: 200, body: { machine: "m", entries, duplicates } }])
+      live.deps.locale = "en"
+      expect(await listPushes(live.deps, 10)).toBe(0)
+      expect(live.out.join("\n")).toContain("Recent 2 push audit entries:")
+      expect(live.out.join("\n")).toContain("Warning: 1 duplicate audible event(s) detected: ev-dup@")
+
+      const offline = harness([null])
+      offline.deps.locale = "zh"
+      offline.deps.openStore = () => store
+      expect(await listPushes(offline.deps, 10)).toBe(0)
+      expect(offline.out.join("\n")).toContain("离线记录")
+      expect(offline.out.join("\n")).toContain("重复响铃事件")
+      expect(usageFor("darwin", "en")).toContain("pushes [--last N]")
+      expect(usageFor("darwin", "zh")).toContain("pushes [--last N]")
+      expect(usageFor("darwin", "zh-Hant")).toContain("pushes [--last N]")
+    } finally {
+      store.close()
+    }
   })
 
   test("relay on saves the mode and tells a stopped daemon to use it next start", async () => {

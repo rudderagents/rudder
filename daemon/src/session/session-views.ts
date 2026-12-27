@@ -1,6 +1,6 @@
 import { activityField, isStalled } from "./activity"
 import {
-  STATIC_MODELS, type SessionServiceHost, actionableLimit, leftRunningExtras, parseImageRef, readUsageQuery,
+  STATIC_MODELS, type RunningTurnChangesSummary, type SessionServiceHost, actionableLimit, leftRunningExtras, parseImageRef, readUsageQuery,
 } from "./service-types"
 import {
   DONE_RECENT_MAX,
@@ -120,11 +120,16 @@ export function directoryProjection(this: SessionServiceHost) {
   const backgroundTasks = new Map(this.backgroundTasks)
   const leftRunning = new Map(this.leftRunning)
   const writable = new Map(this.writableCache)
+  const runningSummaries = new Map<string, RunningTurnChangesSummary>()
+  for (const [id, running] of this.runningTurns) {
+    if (running.summary) runningSummaries.set(id, running.summary)
+  }
   const capturedAt = Date.now()
   const handoff = this.handoff?.frozenPublicFields(cwd => this.writableNow(cwd, writable, capturedAt))
   const activeVolatile = new Set<string>([
     ...this.generating,
     ...this.startingQueued,
+    ...this.runningTurns.keys(),
     ...steps.keys(),
     ...kinds.keys(),
     ...backgroundOpen.keys(),
@@ -147,24 +152,27 @@ export function directoryProjection(this: SessionServiceHost) {
       backgroundOpen: backgroundOpen.get(row.id), backgroundTasks: backgroundTasks.get(row.id), ...leftRunningExtras(row, leftRunning.get(row.id)),
       autoResumeAt: row.auto_resume_at,
       limitRecovery: actionableLimit(turns.get(row.id), row.limit_payload, row.archived),
-    }, turns, handoff),
+    }, turns, handoff, runningSummaries),
   }
 }
 
 export function presentRow(this: SessionServiceHost, row: SessionRow, extras: NonNullable<Parameters<typeof sessionPublic>[1]>,
-  turns = this.latestTurns, handoff = this.handoff?.publicFields.bind(this.handoff)) {
+  turns = this.latestTurns, handoff = this.handoff?.publicFields.bind(this.handoff),
+  runningSummaries?: Map<string, RunningTurnChangesSummary>) {
   const turn = turns.get(row.id)
   const outcome = lastTurnPublic(turn)
   // The failure as phone copy rides beside `lastTurn`, so the list words it in the phone's language.
   const { reasonCopy, ...lastTurn } = outcome ?? {}
   // What the session really runs with; omitted while nothing is known, so older rows and apps stay as they were.
   const resolved = sessionResolved(this, row)
+  const runningSummary = runningSummaries ? runningSummaries.get(row.id) : this.runningTurns.get(row.id)?.summary
   const pub = {
     ...sessionPublic(row, turn?.limit_message_id && !("limitRecovery" in extras)
       ? { ...extras, limitRecovery: actionableLimit(turn, this.store.getMessage(turn.limit_message_id)?.payload, row.archived) } : extras),
     turn: turn ? { ...turnPublic(turn), ...(turn.id === this.latestTurns.get(row.id)?.id ? activityField(this, row.id) : {}) } : undefined,
     ...(outcome ? { lastTurn } : {}),
     ...(outcome && reasonCopy ? { lastResultCopy: reasonCopy } : {}),
+    ...(runningSummary && (!turn || turn.id === runningSummary.turnId) ? { runningChanges: runningSummary } : {}),
     ...(resolved ? { resolved } : {}),
     ...handoff?.(row),
   }

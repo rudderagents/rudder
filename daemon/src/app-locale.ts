@@ -9,7 +9,7 @@ export type AppLocale = (typeof APP_LOCALES)[number]
  * the app's own catalog would: same language and script first, then English.
  */
 export function appLocale(raw: unknown): AppLocale {
-  if (typeof raw !== "string" || !raw) return "zh-Hans"
+  if (typeof raw !== "string" || !raw) return "en"
   const exact = APP_LOCALES.find((locale) => locale.toLowerCase() === raw.toLowerCase())
   if (exact) return exact
   const tag = raw.toLowerCase().replace(/_/g, "-")

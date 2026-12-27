@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createZCodeAdapter } from "./zcode"
+import { createZCodeAdapter, expandZCodeSkillPrompt } from "./zcode"
 import { ProcessLifecycleLog } from "./process-supervisor"
 import type { AdapterContext, AgentAdapter, AgentEvent, AgentSpec } from "./types"
 
@@ -587,5 +587,187 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(b.map((m) => m.id)).toEqual([JSON.stringify(["prov", "m-1"])])
     expect(c.map((m) => m.id)).toEqual([JSON.stringify(["prov", "m-2"])])
     expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+  })
+
+  test("expandZCodeSkillPrompt formats /skill invocations and leaves other prompts unchanged", () => {
+    expect(expandZCodeSkillPrompt("hello world")).toBe("hello world")
+    expect(expandZCodeSkillPrompt("/custom-cmd arg")).toBe("/custom-cmd arg")
+    expect(expandZCodeSkillPrompt("/skill my-sk")).toContain("First call the `Skill` tool with name `my-sk` before doing the task.")
+    expect(expandZCodeSkillPrompt("/skill my-sk")).toContain("No additional user request was provided.")
+    expect(expandZCodeSkillPrompt("/skill my-sk audit auth")).toContain("User request: audit auth")
+    expect(expandZCodeSkillPrompt("/skill bad`name task")).toBe("/skill bad`name task")
+  })
+
+  test("reply expands /skill invocations in v4/command sendText payload", async () => {
+    const { adapter, ctx, log } = fixture()
+    await adapter.reply("/skill proj-sk audit auth", ctx)
+    const sent = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line.slice(line.indexOf(" ") + 1)) as { method?: string; params?: { type?: string; payload?: { text?: string } } })
+      .find((entry) => entry.method === "v4/command" && entry.params?.type === "sendText")
+    expect(sent?.params?.payload?.text).toBe(expandZCodeSkillPrompt("/skill proj-sk audit auth"))
+    expect(sent?.params?.payload?.text).toContain("First call the `Skill` tool with name `proj-sk` before doing the task.")
+    expect(sent?.params?.payload?.text).toContain("User request: audit auth")
+  })
+
+  test("listCommands merges skills and commands with scope precedence, degrades on -32601, coalesces, and invalidates on dir change", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rudder-zcode-cmds-"))
+    const proj = join(root, "proj")
+    mkdirSync(join(proj, ".zcode", "commands"), { recursive: true })
+    writeFileSync(join(proj, ".zcode", "commands", "deploy.md"), "---\ndescription: Deploy\n---\n")
+    const countFile = join(root, "count.txt")
+    const modeFile = join(root, "mode.txt")
+    writeFileSync(countFile, "0")
+    writeFileSync(modeFile, "both")
+    const prevData = process.env.ZCODE_DATA_BASE_DIR
+    process.env.ZCODE_DATA_BASE_DIR = join(root, "data")
+    mkdirSync(join(root, "data", ".zcode", "commands"), { recursive: true })
+    writeFileSync(join(root, "data", ".zcode", "commands", "user-cmd.md"), "---\ndescription: User cmd\n---\n")
+
+    const script = join(root, "fake-zcode-cmds.ts")
+    writeFileSync(
+      script,
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const modeFile = ${JSON.stringify(modeFile)};
+writeFileSync(countFile, String(Number(readFileSync(countFile, "utf8")) + 1));
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const mode = readFileSync(modeFile, "utf8").trim();
+    if (msg.method === "runtime/capabilities") {
+      send({ id: msg.id, result: { sessionWorkspaceRouting: true, historyFirst: true } });
+    } else if (msg.method === "workspace/readPresentation") {
+      if (mode === "none" || mode === "skills-only") {
+        send({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+      } else {
+        await Bun.sleep(20);
+        send({ id: msg.id, result: { workspace: msg.params.workspace, mode: "build", slashCommands: [
+          { name: "compact", description: "Compact", source: "builtin" },
+          { name: "deploy", description: "Deploy cmd", source: "custom" },
+          { name: "user-cmd", description: "User cmd", source: "custom" },
+          { name: "shared", description: "Command copy", source: "custom" },
+        ] } });
+      }
+    } else if (msg.method === "skills/referenceCatalog") {
+      if (mode === "none" || mode === "cmds-only") {
+        send({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+      } else {
+        const extra = existsSync(process.cwd() + "/.zcode/skills/added/SKILL.md")
+          ? [{ id: "3", name: "added", description: "Added skill", path: "/p", scope: "workspace", enabled: true }]
+          : [];
+        send({ id: msg.id, result: { authority: "workspace", skills: [
+          { id: "1", name: "shared", description: "Project skill copy", path: "/p", scope: "workspace", enabled: true },
+          { id: "2", name: "disabled-sk", description: "Off", path: "/p", scope: "workspace", enabled: false },
+          { id: "4", name: "u-sk", description: "User skill", path: "/u", scope: "user", enabled: true },
+          { id: "5", name: "browse", description: "Plugin skill", path: "/pl", scope: "plugin", pluginName: "browser", enabled: true },
+          ...extra,
+        ] } });
+      }
+    } else if (msg.id !== undefined) {
+      send({ id: msg.id, result: {} });
+    }
+  }
+}
+`,
+    )
+    const adapter = createZCodeAdapter({ spec, command: [process.execPath, script] })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      if (prevData === undefined) delete process.env.ZCODE_DATA_BASE_DIR
+      else process.env.ZCODE_DATA_BASE_DIR = prevData
+      rmSync(root, { recursive: true, force: true })
+    })
+
+    const [first, second] = await Promise.all([adapter.listCommands!(proj), adapter.listCommands!(proj)])
+    expect(first).toEqual(second)
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(1)
+    expect(first).toEqual([
+      { name: "browser:browse", insert: "/skill browse", kind: "skill", description: "Plugin skill", source: "plugin:browser" },
+      { name: "compact", insert: "/compact", kind: "command", description: "Compact", source: "agent" },
+      { name: "deploy", insert: "/deploy", kind: "command", description: "Deploy cmd", source: "project" },
+      { name: "shared", insert: "/skill shared", kind: "skill", description: "Project skill copy", source: "project" },
+      { name: "u-sk", insert: "/skill u-sk", kind: "skill", description: "User skill", source: "user" },
+      { name: "user-cmd", insert: "/user-cmd", kind: "command", description: "User cmd", source: "user" },
+    ])
+
+    // Adding a project skill invalidates cache immediately.
+    mkdirSync(join(proj, ".zcode", "skills", "added"), { recursive: true })
+    writeFileSync(join(proj, ".zcode", "skills", "added", "SKILL.md"), "---\nname: added\ndescription: Added skill\n---\n")
+    const refreshed = (await adapter.listCommands!(proj))!
+    expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+    expect(refreshed.find((c) => c.name === "added")).toEqual({
+      name: "added",
+      insert: "/skill added",
+      kind: "skill",
+      description: "Added skill",
+      source: "project",
+    })
+
+    // Partial and full -32601 graceful degradation.
+    adapter.forgetDetect!()
+    writeFileSync(modeFile, "cmds-only")
+    expect((await adapter.listCommands!(proj))?.every((c) => c.kind === "command")).toBe(true)
+    adapter.forgetDetect!()
+    writeFileSync(modeFile, "none")
+    expect(await adapter.listCommands!(proj)).toEqual([])
+  })
+
+  test("commandCache evicts least recently used entry past 64 directories", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rudder-zcode-lru-"))
+    const countFile = join(root, "count.txt")
+    const fakeSh = join(root, "fake-zcode.sh")
+    writeFileSync(countFile, "")
+    writeFileSync(
+      fakeSh,
+      `#!/bin/sh
+echo x >> ${JSON.stringify(countFile)}
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9]*\\).*/\\1/p')
+  [ -z "$req_id" ] && req_id=$(printf '%s' "$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/"\\1"/p')
+  case "$line" in
+    *"runtime/capabilities"*)
+      printf '{"id":%s,"result":{"sessionWorkspaceRouting":true,"historyFirst":true}}\\n' "$req_id"
+      ;;
+    *"workspace/readPresentation"*)
+      printf '{"id":%s,"result":{"mode":"build","slashCommands":[{"name":"ok","source":"builtin"}]}}\\n' "$req_id"
+      ;;
+    *"skills/referenceCatalog"*)
+      printf '{"id":%s,"result":{"authority":"workspace","skills":[]}}\\n' "$req_id"
+      ;;
+    *)
+      [ -n "$req_id" ] && printf '{"id":%s,"result":{}}\\n' "$req_id"
+      ;;
+  esac
+done
+`,
+      { mode: 0o755 },
+    )
+    const adapter = createZCodeAdapter({ spec, command: [fakeSh] })
+    cleanup.push(async () => {
+      await adapter.dispose?.()
+      rmSync(root, { recursive: true, force: true })
+    })
+    const dirs = Array.from({ length: 65 }, (_, i) => {
+      const d = join(root, `d-${i}`)
+      mkdirSync(d, { recursive: true })
+      return d
+    })
+    for (const d of dirs) await adapter.listCommands!(d)
+    const countSpawns = () => readFileSync(countFile, "utf8").trim().split("\n").filter(Boolean).length
+    expect(countSpawns()).toBe(65)
+    await adapter.listCommands!(dirs[64]!)
+    expect(countSpawns()).toBe(65)
+    await adapter.listCommands!(dirs[0]!)
+    expect(countSpawns()).toBe(66)
   })
 })

@@ -1,12 +1,14 @@
 import {
   createNotifyPolicyFsmState,
   DONE_WINDOW_MS,
+  hasRecentOtherDoneInWindow,
   type NotifyPolicyFsmState,
   type PlannedPush,
   previewNotifyPolicyTurnEnded,
+  recordNotifyPolicyAudibleDone,
   stepNotifyPolicyTurnEnded,
 } from "./notify-policy-fsm"
-import type { PushPayload } from "./push"
+import type { PushChanges, PushPayload } from "./push"
 
 export { DONE_WINDOW_MS, type PlannedPush }
 
@@ -59,5 +61,20 @@ export class NotifyPolicy {
       windowId: how.windowId,
       nowMs: this.now(),
     })
+  }
+
+  /** Records an audible `done` delivered via Live Card into the shared endpoint window. */
+  recordAudibleDone(endpointKey: string, sessionId: string, title = "", changes?: PushChanges): void {
+    recordNotifyPolicyAudibleDone(
+      this.fsm,
+      this.windowMs,
+      { endpointKey, sessionId, title, changes, nowMs: this.now() },
+      this.newId,
+    )
+  }
+
+  /** Whether another session already rang a `done` on `endpointKey` inside the active 2-minute window. */
+  hasRecentOtherDone(endpointKey: string, sessionId: string): boolean {
+    return hasRecentOtherDoneInWindow(this.fsm, this.windowMs, endpointKey, sessionId, this.now())
   }
 }

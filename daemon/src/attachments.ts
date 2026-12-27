@@ -255,6 +255,7 @@ export async function readPlainWindow(
     const version = fileVersion(opened)
     if (expectedVersion !== undefined && expectedVersion !== version) throw changedFile()
     if (opened.size > BigInt(limit)) throw tooLargeFor(limit)
+    if (opened.size > BigInt(Number.MAX_SAFE_INTEGER)) throw tooLargeFor(Number.MAX_SAFE_INTEGER)
     const bytes = Number(opened.size)
     const { start, end } = window(bytes)
     const buffer = new Uint8Array(end - start)

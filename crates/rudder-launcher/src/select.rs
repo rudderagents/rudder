@@ -124,15 +124,24 @@ impl Seed {
 }
 
 /// `current` against the seed; the higher version wins, a tie goes to `current`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn choose(runtimes: &Path, seed: Option<&Seed>) -> Option<Choice> {
+    choose_for_db_epoch(runtimes, seed, 0)
+}
+
+/// Selects a compatible runtime whose `schema_epoch >= required_epoch`.
+pub fn choose_for_db_epoch(runtimes: &Path, seed: Option<&Seed>, required_epoch: u64) -> Option<Choice> {
     let current = read_pointer(runtimes, "current").and_then(|version| {
-        runtime_binary(runtimes, &version).map(|path| Choice {
+        let path = runtime_binary(runtimes, &version)?;
+        let epoch = crate::boots::runtime_schema_epoch(runtimes, &version);
+        (epoch >= required_epoch).then_some(Choice {
             path,
             version,
             source: Source::Current,
         })
     });
-    match (current, seed) {
+    let compatible_seed = seed.filter(|s| crate::boots::seed_schema_epoch(&s.path) >= required_epoch);
+    match (current, compatible_seed) {
         (Some(c), Some(s)) if compare_versions(&s.version, &c.version) == Ordering::Greater => {
             Some(s.to_choice())
         }
@@ -285,5 +294,27 @@ mod tests {
         let bin = rt.join("1.2.0").join("rudder");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(runtime_binary(&rt, "1.2.0").is_none());
+    }
+
+    #[test]
+    fn choose_for_db_epoch_rejects_incompatible_current_and_seed() {
+        let root = fixture("epoch-guard");
+        let rt = root.join("runtimes");
+        install_runtime(&rt, "1.2.0");
+        std::fs::write(rt.join("current"), "1.2.0\n").unwrap();
+        std::fs::write(rt.join("1.2.0/runtime.json"), "{\"schemaEpoch\":0}").unwrap();
+        let old_seed = seed_at(&root, "1.3.0");
+        assert!(choose_for_db_epoch(&rt, Some(&old_seed), 1).is_none());
+
+        install_runtime(&rt, "2.0.0");
+        std::fs::write(rt.join("current"), "2.0.0\n").unwrap();
+        std::fs::write(rt.join("2.0.0/runtime.json"), "{\"schemaEpoch\":1}").unwrap();
+        let picked = choose_for_db_epoch(&rt, Some(&old_seed), 1).unwrap();
+        assert_eq!(picked.version, "2.0.0");
+        assert_eq!(picked.source, Source::Current);
+
+        std::fs::write(root.join(".schema-epoch"), "2\n").unwrap();
+        let picked_seed = choose_for_db_epoch(&rt, Some(&old_seed), 2).unwrap();
+        assert_eq!(picked_seed.source, Source::Seed);
     }
 }

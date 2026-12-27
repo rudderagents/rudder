@@ -11,6 +11,7 @@ import { Store } from "./store"
 import * as turnChangesMod from "./turn-changes"
 import {
   archiveTurnSnapshot,
+  classifyShellCommand,
   countToolDiff,
   countTreeEdits,
   diffSnapshots,
@@ -305,6 +306,375 @@ describe("turn.changes while the turn runs", () => {
     hold.release()
     await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
     await h.service.turnSettled(id)
+  })
+
+  test("provisional turn.diff serves modified and added files (and live: true) while running, then finalized after end", async () => {
+    const dir = repo()
+    const hold = held()
+    let wrote = false
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => {
+        writeFileSync(join(ctx.cwd, "a.txt"), "one\nTWO\nthree\n")
+        writeFileSync(join(ctx.cwd, "fresh.txt"), "hello\nworld\n")
+      })
+      wrote = true
+      await hold.gate
+      await ctx.emit({ type: "text", id: "r", text: "done" })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => wrote)
+    const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+
+    const modDiff = await h.call("turn.diff", { sessionId: id, turnId, path: "a.txt", provisional: true })
+    expect(modDiff.running).toBe(true)
+    expect(modDiff.patch).toContain("+TWO")
+    expect(modDiff.snapshot).toBe("one\nTWO\nthree\n")
+
+    const addDiff = await h.call("turn.diff", { sessionId: id, turnId, path: "fresh.txt", provisional: true })
+    expect(addDiff.running).toBe(true)
+    expect(addDiff.patch).toContain("+hello")
+    expect(addDiff.snapshot).toBe("hello\nworld\n")
+
+    const liveDiff = await h.call("turn.diff", { sessionId: id, turnId, path: "a.txt", live: true, provisional: true })
+    expect(liveDiff.running).toBe(true)
+    expect(liveDiff.live).toBe(true)
+    expect(liveDiff.patch).toContain("+TWO")
+
+    hold.release()
+    await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
+    await h.service.turnSettled(id)
+
+    const finalDiff = await h.call("turn.diff", { sessionId: id, turnId, path: "a.txt", provisional: true })
+    expect(finalDiff.running).toBeUndefined()
+    expect(finalDiff.patch).toContain("+TWO")
+  })
+
+  test("provisional turn.diff falls back to tool diffs outside git", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-prov-nogit-"))
+    const hold = held()
+    let wrote = false
+    const h = harness(async (_text, ctx) => {
+      const target = join(ctx.cwd, "note.ts")
+      writeFileSync(target, "export const v = 1\n")
+      await ctx.emit({
+        type: "tool", id: "e1", tool: "Edit", title: "Edit note.ts", kind: "edit", detail: target, status: "completed",
+        diffs: [{ path: target, oldText: "export const v = 0\n", newText: "export const v = 1\n" }],
+      })
+      wrote = true
+      await hold.gate
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => wrote)
+    const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+
+    const diff = await h.call("turn.diff", { sessionId: id, turnId, path: "note.ts", provisional: true })
+    expect(diff.running).toBe(true)
+    expect(diff.snapshot).toBe("export const v = 1\n")
+    hold.release()
+    await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
+    await h.service.turnSettled(id)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test("provisional turn.changes includes preview metadata and readTurnPreview skips stale caching mid-turn", async () => {
+    const dir = repo()
+    const hold = held()
+    const second = held()
+    const pngA = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f80f00000101000518d84e0000000049454e44ae426082", "hex")
+    const pngB = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cf00000201000508b1a9110000000049454e44ae426082", "hex")
+    let stage = 0
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "shot.png"), pngA))
+      stage = 1
+      await second.gate
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "shot.png"), pngB))
+      stage = 2
+      await hold.gate
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    await h.call("message.send", { sessionId: id, text: "go" })
+    await waitFor(() => stage === 1)
+    const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+
+    const summary = await h.call("turn.changes", { sessionId: id, turnId, summaryOnly: true, provisional: true })
+    const summaryFile = (summary.files as Record<string, unknown>[]).find((f) => f.path === "shot.png")
+    expect(summaryFile?.preview).toBeUndefined()
+
+    const full = await h.call("turn.changes", { sessionId: id, turnId, summaryOnly: false, provisional: true })
+    const fullFile = (full.files as Record<string, unknown>[]).find((f) => f.path === "shot.png")
+    expect(fullFile?.preview).toEqual({ after: true })
+
+    const firstBytes = await h.call("turn.preview", { sessionId: id, turnId, path: "shot.png", side: "after" })
+    expect(Buffer.from(firstBytes.data as string, "base64").equals(pngA)).toBe(true)
+
+    second.release()
+    await waitFor(() => stage === 2)
+    const secondBytes = await h.call("turn.preview", { sessionId: id, turnId, path: "shot.png", side: "after" })
+    expect(Buffer.from(secondBytes.data as string, "base64").equals(pngB)).toBe(true)
+
+    hold.release()
+    await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
+    await h.service.turnSettled(id)
+  })
+
+  test("background tool completion pushes session.upsert with runningChanges once and clears on turn end", async () => {
+    const dir = repo()
+    const hold = held()
+    let wrote = false
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => {
+        writeFileSync(join(ctx.cwd, "a.txt"), "one\nTWO\nthree\n")
+        writeFileSync(join(ctx.cwd, "b.txt"), "fresh\n")
+      })
+      wrote = true
+      await hold.gate
+      await ctx.emit({ type: "text", id: "r", text: "done" })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "go" })
+      await waitFor(() => wrote)
+      const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+      await waitFor(() => Boolean((h.pub(id) as { runningChanges?: unknown }).runningChanges), 3000)
+      const upserts = h.events.filter(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined,
+      )
+      expect(upserts.length).toBe(1)
+      expect(payload(upserts[0]!).runningChanges).toEqual({
+        turnId,
+        files: 2,
+        added: 2,
+        removed: 1,
+        names: ["a.txt", "b.txt"],
+        source: "git",
+      })
+      // Unchanged re-read does not emit a duplicate session.upsert.
+      const beforeDup = h.events.filter(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined,
+      ).length
+      const ctxInternal = (h.service as unknown as { ctx: { runningTurns: Map<string, unknown>; provisionalChanges: (s: string, r: unknown) => Promise<unknown> } }).ctx
+      const active = ctxInternal.runningTurns.get(id)
+      await ctxInternal.provisionalChanges(id, active)
+      const afterDup = h.events.filter(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined,
+      ).length
+      expect(afterDup).toBe(beforeDup)
+
+      hold.release()
+      await waitFor(() => (h.pub(id) as { status: string }).status === "idle")
+      const idleUpsert = h.events.find(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).status === "idle",
+      )
+      expect(idleUpsert).toBeDefined()
+      expect(payload(idleUpsert!).runningChanges).toBeUndefined()
+      await h.service.turnSettled(id)
+      expect((h.pub(id) as { runningChanges?: unknown }).runningChanges).toBeUndefined()
+    } finally {
+      hold.release()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("session.open warms runningChanges inline before the background debounce fires", async () => {
+    const dir = repo()
+    const hold = held()
+    let wrote = false
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => {
+        writeFileSync(join(ctx.cwd, "a.txt"), "one\nTWO\nthree\n")
+        writeFileSync(join(ctx.cwd, "added.txt"), "hello\n")
+      })
+      wrote = true
+      await hold.gate
+      await ctx.emit({ type: "text", id: "r", text: "done" })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "go" })
+      await waitFor(() => wrote)
+      const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+      const beforeUpserts = h.events.filter(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined,
+      ).length
+      const opened = await h.call("session.open", { id, outline: true, limit: 40 })
+      const openedSession = opened.session as { runningChanges?: unknown }
+      expect(openedSession.runningChanges).toEqual({
+        turnId,
+        files: 2,
+        added: 2,
+        removed: 1,
+        names: ["a.txt", "added.txt"],
+        source: "git",
+      })
+      const afterUpserts = h.events.filter(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined,
+      ).length
+      expect(afterUpserts).toBe(beforeUpserts)
+    } finally {
+      hold.release()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("session.open respects OPEN_PROVISIONAL_BUDGET_MS and broadcasts once the slow snapshot finishes", async () => {
+    const dir = repo()
+    const hold = held()
+    const slowSnapshot = held()
+    let wrote = false
+    let snapshots = 0
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "a.txt"), "one\nTWO\nthree\n"))
+      wrote = true
+      await hold.gate
+    }, dir, async (cwd, root) => {
+      snapshots += 1
+      if (snapshots === 2) await slowSnapshot.gate
+      return snapshotTree(cwd, root)
+    })
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "go" })
+      await waitFor(() => wrote)
+      const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+      const started = Date.now()
+      const opened = await h.call("session.open", { id, outline: true, limit: 40 })
+      const elapsed = Date.now() - started
+      expect(elapsed).toBeLessThan(800)
+      expect((opened.session as { runningChanges?: unknown }).runningChanges).toBeUndefined()
+
+      slowSnapshot.release()
+      await waitFor(() =>
+        h.events.some((frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined),
+      )
+      const upsert = h.events.find(
+        (frame) => frame.name === "session.upsert" && payload(frame).id === id && payload(frame).runningChanges !== undefined,
+      )!
+      expect(payload(upsert).runningChanges).toEqual({
+        turnId,
+        files: 1,
+        added: 1,
+        removed: 1,
+        names: ["a.txt"],
+        source: "git",
+      })
+    } finally {
+      slowSnapshot.release()
+      hold.release()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("approx turns omit runningChanges while non-git tool diffs tag source as tools", async () => {
+    const gitDir = repo()
+    const holdGit = held()
+    let wroteGit = false
+    const hg = harness(async (_text, ctx) => {
+      await shell(ctx, () => {
+        writeFileSync(join(ctx.cwd, "a.txt"), "changed\n")
+        writeFileSync(join(ctx.cwd, "dump.bin"), Buffer.alloc(SNAPSHOT_UNTRACKED_LIMIT + 1))
+      })
+      wroteGit = true
+      await holdGit.gate
+    }, gitDir)
+    const gitId = hg.store.createSession({ agent: "s", cwd: gitDir }).id
+    try {
+      await hg.call("message.send", { sessionId: gitId, text: "go" })
+      await waitFor(() => wroteGit)
+      const openedGit = await hg.call("session.open", { id: gitId, outline: true, limit: 40 })
+      expect((openedGit.session as { runningChanges?: unknown }).runningChanges).toBeUndefined()
+      expect((hg.pub(gitId) as { runningChanges?: unknown }).runningChanges).toBeUndefined()
+    } finally {
+      holdGit.release()
+      await hg.service.shutdown(500)
+    }
+
+    const dir = tempDir("rudder-nogit-summary-")
+    const hold = held()
+    let wrote = false
+    const h = harness(async (_text, ctx) => {
+      const target = join(ctx.cwd, "note.ts")
+      writeFileSync(target, "export const v = 1\n")
+      await ctx.emit({
+        type: "tool", id: "e1", tool: "Edit", title: "Edit note.ts", kind: "edit", detail: target, status: "completed",
+        diffs: [{ path: target, oldText: "export const v = 0\n", newText: "export const v = 1\n" }],
+      })
+      wrote = true
+      await hold.gate
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "go" })
+      await waitFor(() => wrote)
+      const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+      const opened = await h.call("session.open", { id, outline: true, limit: 40 })
+      expect((opened.session as { runningChanges?: unknown }).runningChanges).toEqual({
+        turnId,
+        files: 1,
+        added: 1,
+        removed: 1,
+        names: ["note.ts"],
+        source: "tools",
+      })
+    } finally {
+      hold.release()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("warmProvisionalForOpen re-arms summaryTimer when reusing a stale-epoch pending read", async () => {
+    const dir = repo()
+    const hold = held()
+    const slowSnapshot = held()
+    let wroteFirst = false
+    let wroteSecond = false
+    let snapshots = 0
+    const h = harness(async (_text, ctx) => {
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "a.txt"), "one\nTWO\nthree\n"))
+      wroteFirst = true
+      await waitFor(() => wroteSecond, 5000)
+      await shell(ctx, () => writeFileSync(join(ctx.cwd, "b.txt"), "second\n"))
+      await hold.gate
+    }, dir, async (cwd, root) => {
+      snapshots += 1
+      if (snapshots === 2) await slowSnapshot.gate
+      return snapshotTree(cwd, root)
+    })
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "go" })
+      await waitFor(() => wroteFirst)
+      const ctxInternal = (h.service as unknown as {
+        ctx: {
+          runningTurns: Map<string, { epoch: number; summaryEpoch?: number; summaryTimer?: ReturnType<typeof setTimeout>; read?: { epoch: number; pending: boolean } }>
+          provisionalChanges: (s: string, r: unknown) => Promise<unknown>
+        }
+      }).ctx
+      const running = ctxInternal.runningTurns.get(id)!
+      // Start a pending read at the current epoch and hold it at the snapshot step.
+      const pendingRead = ctxInternal.provisionalChanges(id, running)
+      await waitFor(() => snapshots >= 2)
+      const staleEpoch = running.read!.epoch
+      // Advance epoch with a newer tool completion (arms summaryTimer) while the older read is still pending.
+      wroteSecond = true
+      await waitFor(() => running.epoch > staleEpoch && Boolean(running.summaryTimer), 3000)
+      // Open joins the stale pending read and cancels summaryTimer; once the stale read settles, the timer must re-arm.
+      await h.call("session.open", { id, outline: true, limit: 40 })
+      slowSnapshot.release()
+      await pendingRead
+      await waitFor(() => Boolean(running.summaryTimer) || running.summaryEpoch === running.epoch, 3000)
+      expect(running.summaryEpoch === running.epoch || Boolean(running.summaryTimer)).toBe(true)
+      // The re-armed timer refreshes the summary to include b.txt from the newer epoch.
+      await waitFor(() => {
+        const summary = (h.pub(id) as { runningChanges?: { files: number; names?: string[] } }).runningChanges
+        return summary?.files === 2 && Boolean(summary.names?.includes("b.txt"))
+      }, 4000)
+    } finally {
+      slowSnapshot.release()
+      hold.release()
+      await h.service.shutdown(500)
+    }
   })
 })
 
@@ -1010,4 +1380,373 @@ test("pruneTurnSnapshotArchives enforces age and byte budgets and removes empty 
   expect(existsSync(sessA)).toBe(false)
   expect(existsSync(join(sessB, "turn-mid"))).toBe(false)
   expect(existsSync(join(sessB, "turn-new"))).toBe(true)
+})
+
+describe("classifyShellCommand", () => {
+  test("recognizes read-only, cross-repo, mutating, commit, and merge commands conservatively", () => {
+    expect(classifyShellCommand("git status && git branch -v && git log -n 20")).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("git -C /other/worktree merge feat/x", "/main/repo")).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand('sqlite3 -readonly foo.db "SELECT 1"')).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("find . -name '*.ts' | wc -l")).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("echo hi > a.txt")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("python3 tools/gen.py --write")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("sh")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand('git commit -m "fix"')).toEqual({
+      canMutate: true, gitCommit: true, gitMerge: false,
+    })
+    expect(classifyShellCommand("git merge --no-ff fix/audit")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: true,
+    })
+    // Background single `&`, in-place yq, sqlite3 dot commands, git --output, --work-tree, and process substitution.
+    expect(classifyShellCommand("echo hi & touch foo")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand('git status & git commit -m "x"')).toEqual({
+      canMutate: true, gitCommit: true, gitMerge: false,
+    })
+    expect(classifyShellCommand("yq -i '.a = 1' file.yaml")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand('sqlite3 -readonly foo.db ".output out.txt" "SELECT 1"')).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("git diff --output=patch.txt")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("git -C /other/wt --work-tree=/main/repo checkout -- .", "/main/repo")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("cat <(touch x)")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    // Quoted delimiters must not split segments or trigger false commit detection.
+    expect(classifyShellCommand('git log --format="%h; %s" -n 5')).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand('echo "x; git commit"')).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("env FOO=bar echo hi")).toEqual({
+      canMutate: false, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand('git tag -m "v1" v1')).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+    expect(classifyShellCommand("git remote -v add origin https://example.com/r.git")).toEqual({
+      canMutate: true, gitCommit: false, gitMerge: false,
+    })
+  })
+})
+
+describe("turn.changes ownership across merges, commits, read-only tools, and slack windows", () => {
+  test("fast-forward git merge does not claim merged files", async () => {
+    const dir = repo()
+    sh(dir, "git", "checkout", "-qb", "ff-branch")
+    writeFileSync(join(dir, "ff-one.txt"), "fast forward 1\n")
+    writeFileSync(join(dir, "ff-two.txt"), "fast forward 2\n")
+    sh(dir, "git", "add", "-A")
+    sh(dir, "git", "commit", "-qm", "ff commit")
+    sh(dir, "git", "checkout", "-q", "-")
+
+    const h = harness(async (_text, ctx) => {
+      await ctx.emit({ type: "tool", id: "m-ff", tool: "Bash", title: "git merge", kind: "execute", status: "running", detail: "git merge ff-branch" })
+      sh(ctx.cwd, "git", "merge", "ff-branch")
+      await ctx.emit({ type: "tool", id: "m-ff", tool: "Bash", title: "git merge", kind: "execute", status: "completed", detail: "git merge ff-branch" })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.turn(id)
+      const pub = h.pub(id) as { lastTurn: Record<string, unknown>; turn: { id: string } }
+      expect(pub.lastTurn.changes).toBeUndefined()
+      expect((await h.call("turn.changes", { sessionId: id, turnId: pub.turn.id })).files).toEqual([])
+    } finally {
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("merge --no-ff with conflict keeps only the newly resolved blob and excludes clean merged files", async () => {
+    const dir = repo()
+    sh(dir, "git", "checkout", "-qb", "conflict-branch")
+    writeFileSync(join(dir, "a.txt"), "from branch\n")
+    writeFileSync(join(dir, "clean-merged.txt"), "clean\n")
+    sh(dir, "git", "add", "-A")
+    sh(dir, "git", "commit", "-qm", "branch edits")
+    sh(dir, "git", "checkout", "-q", "-")
+    writeFileSync(join(dir, "a.txt"), "from main\n")
+    sh(dir, "git", "add", "a.txt")
+    sh(dir, "git", "commit", "-qm", "main edits")
+
+    const h = harness(async (_text, ctx) => {
+      await ctx.emit({
+        type: "tool", id: "m-cf", tool: "Bash", title: "git merge", kind: "execute", status: "running",
+        detail: "git merge --no-ff conflict-branch",
+      })
+      Bun.spawnSync(["git", "merge", "--no-ff", "--no-edit", "conflict-branch"], { cwd: ctx.cwd })
+      // Resolve conflict with a brand-new blob distinct from both parents.
+      writeFileSync(join(ctx.cwd, "a.txt"), "from main + from branch\n")
+      sh(ctx.cwd, "git", "add", "a.txt")
+      sh(ctx.cwd, "git", "commit", "-qm", "merge conflict-branch")
+      await ctx.emit({
+        type: "tool", id: "m-cf", tool: "Bash", title: "git merge", kind: "execute", status: "completed",
+        detail: "git merge --no-ff conflict-branch",
+      })
+    }, dir)
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.turn(id)
+      const turnId = (h.pub(id) as { turn: { id: string } }).turn.id
+      const files = ((await h.call("turn.changes", { sessionId: id, turnId })).files as { path: string }[]).map((f) => f.path)
+      expect(files).toEqual(["a.txt"])
+    } finally {
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("bystander sessions and clean git merge --no-ff do not claim 225 merged files", async () => {
+    const dir = repo()
+    sh(dir, "git", "checkout", "-qb", "fix/copy-audit")
+    for (let i = 0; i < 225; i += 1) {
+      writeFileSync(join(dir, `merged-${String(i).padStart(3, "0")}.txt`), `audit line ${i}\n`)
+    }
+    sh(dir, "git", "add", "-A")
+    sh(dir, "git", "commit", "-qm", "audit: 225 files")
+    sh(dir, "git", "checkout", "-q", "-")
+
+    const mergeStarted = Promise.withResolvers<void>()
+    const mergeDone = Promise.withResolvers<void>()
+    const bystanderDone = Promise.withResolvers<void>()
+    let bystanderId = ""
+    let mergerId = ""
+
+    const h = harness(async (_text, ctx) => {
+      if (ctx.sessionId === bystanderId) {
+        await ctx.emit({ type: "tool", id: "r1", tool: "Read", title: "Read", kind: "read", status: "running", detail: "a.txt" })
+        await ctx.emit({ type: "tool", id: "sub1", tool: "invoke_subagent", title: "subagent", kind: "other", status: "running", detail: "" })
+        await mergeDone.promise
+        // Simulate a read-only command running within the old 2s slack right after merge.
+        await ctx.emit({ type: "tool", id: "ro1", tool: "Bash", title: "Run command", kind: "execute", status: "running", detail: "git log -n 5" })
+        await ctx.emit({ type: "tool", id: "ro1", tool: "Bash", title: "Run command", kind: "execute", status: "completed", detail: "git log -n 5" })
+        await ctx.emit({ type: "tool", id: "non-ro", tool: "Bash", title: "Run command", kind: "execute", status: "running", detail: "python3 -c 'print(1)'" })
+        await ctx.emit({ type: "tool", id: "non-ro", tool: "Bash", title: "Run command", kind: "execute", status: "completed", detail: "python3 -c 'print(1)'" })
+        await ctx.emit({ type: "tool", id: "r1", tool: "Read", title: "Read", kind: "read", status: "completed", detail: "a.txt" })
+        await ctx.emit({ type: "tool", id: "sub1", tool: "invoke_subagent", title: "subagent", kind: "other", status: "completed", detail: "" })
+        bystanderDone.resolve()
+        return
+      }
+      await mergeStarted.promise
+      await ctx.emit({
+        type: "tool", id: "m1", tool: "Bash", title: "git merge", kind: "execute", status: "running",
+        detail: "git merge --no-ff fix/copy-audit",
+      })
+      sh(ctx.cwd, "git", "merge", "--no-ff", "--no-edit", "fix/copy-audit")
+      await ctx.emit({
+        type: "tool", id: "m1", tool: "Bash", title: "git merge", kind: "execute", status: "completed",
+        detail: "git merge --no-ff fix/copy-audit",
+      })
+      mergeDone.resolve()
+      await bystanderDone.promise
+    }, dir)
+
+    bystanderId = h.store.createSession({ agent: "s", cwd: dir }).id
+    mergerId = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      const bystanderTurn = h.turn(bystanderId)
+      await Bun.sleep(20)
+      mergeStarted.resolve()
+      const mergerTurn = h.turn(mergerId)
+      await Promise.all([bystanderTurn, mergerTurn])
+
+      const bystanderPub = h.pub(bystanderId) as { lastTurn: Record<string, unknown>; turn: { id: string } }
+      expect(bystanderPub.lastTurn.changes).toBeUndefined()
+      expect((await h.call("turn.changes", { sessionId: bystanderId, turnId: bystanderPub.turn.id })).files).toEqual([])
+
+      const mergerPub = h.pub(mergerId) as { lastTurn: Record<string, unknown>; turn: { id: string } }
+      expect(mergerPub.lastTurn.changes).toBeUndefined()
+      expect((await h.call("turn.changes", { sessionId: mergerId, turnId: mergerPub.turn.id })).files).toEqual([])
+    } finally {
+      mergeStarted.resolve()
+      mergeDone.resolve()
+      bystanderDone.resolve()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("linear commit inside a turn keeps the turn's edited and shell-generated files while bystander gets none", async () => {
+    const dir = repo()
+    const committed = Promise.withResolvers<void>()
+    let committerId = ""
+    let bystanderId = ""
+    const h = harness(async (_text, ctx) => {
+      if (ctx.sessionId === bystanderId) {
+        await committed.promise
+        await ctx.emit({ type: "tool", id: "ro", tool: "Bash", title: "Run command", kind: "execute", status: "running", detail: "git status && git log -n 1" })
+        await ctx.emit({ type: "tool", id: "ro", tool: "Bash", title: "Run command", kind: "execute", status: "completed", detail: "git status && git log -n 1" })
+        return
+      }
+      const aPath = join(ctx.cwd, "a.txt")
+      await ctx.emit({ type: "tool", id: "e1", tool: "Edit", title: "Edit a.txt", kind: "edit", status: "running", detail: aPath })
+      writeFileSync(aPath, "one\nTWO\nthree\n")
+      await ctx.emit({
+        type: "tool", id: "e1", tool: "Edit", title: "Edit a.txt", kind: "edit", status: "completed", detail: aPath,
+        diffs: [{ path: aPath, oldText: "two", newText: "TWO" }],
+      })
+      await ctx.emit({ type: "tool", id: "c1", tool: "Bash", title: "commit", kind: "execute", status: "running", detail: "git add -A && git commit -m feat" })
+      writeFileSync(join(ctx.cwd, "gen.txt"), "generated\n")
+      sh(ctx.cwd, "git", "add", "-A")
+      const proc = Bun.spawnSync(["git", "commit", "-qm", "feat: both"], {
+        cwd: ctx.cwd,
+        env: { ...process.env, GIT_AUTHOR_DATE: "2026-12-26T12:00:00+08:00", GIT_COMMITTER_DATE: "2026-12-26T12:00:00+08:00" },
+      })
+      if (proc.exitCode !== 0) throw new Error(proc.stderr.toString())
+      await ctx.emit({ type: "tool", id: "c1", tool: "Bash", title: "commit", kind: "execute", status: "completed", detail: "git add -A && git commit -m feat" })
+      committed.resolve()
+    }, dir)
+
+    committerId = h.store.createSession({ agent: "s", cwd: dir }).id
+    bystanderId = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await Promise.all([h.turn(committerId), h.turn(bystanderId)])
+      const committerTurn = (h.pub(committerId) as { turn: { id: string } }).turn.id
+      const committerFiles = ((await h.call("turn.changes", { sessionId: committerId, turnId: committerTurn })).files as { path: string }[])
+        .map((file) => file.path)
+        .sort()
+      expect(committerFiles).toEqual(["a.txt", "gen.txt"])
+      expect((h.pub(bystanderId) as { lastTurn: Record<string, unknown> }).lastTurn.changes).toBeUndefined()
+    } finally {
+      committed.resolve()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("tight write-window claim prevents bystander 2s slack from claiming another session's shell write", async () => {
+    const dir = repo()
+    const wrote = Promise.withResolvers<void>()
+    let writerId = ""
+    let bystanderId = ""
+    const h = harness(async (_text, ctx) => {
+      if (ctx.sessionId === writerId) {
+        await ctx.emit({ type: "tool", id: "w", tool: "Bash", title: "build", kind: "execute", status: "running", detail: "bun run build" })
+        writeFileSync(join(ctx.cwd, "built.txt"), "output\n")
+        await ctx.emit({ type: "tool", id: "w", tool: "Bash", title: "build", kind: "execute", status: "completed", detail: "bun run build" })
+        wrote.resolve()
+        return
+      }
+      await wrote.promise
+      // 1.2s later: inside TOOL_WINDOW_SLACK_MS (2000ms), outside TIGHT_WINDOW_SLACK_MS (50ms).
+      await Bun.sleep(1200)
+      await ctx.emit({ type: "tool", id: "b", tool: "Bash", title: "script", kind: "execute", status: "running", detail: "python3 -c 'pass'" })
+      await ctx.emit({ type: "tool", id: "b", tool: "Bash", title: "script", kind: "execute", status: "completed", detail: "python3 -c 'pass'" })
+    }, dir)
+
+    writerId = h.store.createSession({ agent: "s", cwd: dir }).id
+    bystanderId = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await Promise.all([h.turn(writerId), h.turn(bystanderId)])
+      const writerTurn = (h.pub(writerId) as { turn: { id: string } }).turn.id
+      const writerFiles = ((await h.call("turn.changes", { sessionId: writerId, turnId: writerTurn })).files as { path: string }[])
+        .map((file) => file.path)
+      expect(writerFiles).toEqual(["built.txt"])
+      expect((h.pub(bystanderId) as { lastTurn: Record<string, unknown> }).lastTurn.changes).toBeUndefined()
+    } finally {
+      wrote.resolve()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("open long-running shell window in another session does not swallow a fast writer with >50ms event lag", async () => {
+    const dir = repo()
+    const longOpen = Promise.withResolvers<void>()
+    const writerDone = Promise.withResolvers<void>()
+    let longId = ""
+    let writerId = ""
+    const h = harness(async (_text, ctx) => {
+      if (ctx.sessionId === longId) {
+        await ctx.emit({ type: "tool", id: "long", tool: "Bash", title: "dev", kind: "execute", status: "running", detail: "bun run dev" })
+        longOpen.resolve()
+        await writerDone.promise
+        await ctx.emit({ type: "tool", id: "long", tool: "Bash", title: "dev", kind: "execute", status: "completed", detail: "bun run dev" })
+        return
+      }
+      await longOpen.promise
+      writeFileSync(join(ctx.cwd, "fast.txt"), "fast write\n")
+      // Simulate 120ms delay before the writer's tool event reaches rudderd (> TIGHT_WINDOW_SLACK_MS = 50ms).
+      await Bun.sleep(120)
+      await ctx.emit({ type: "tool", id: "w-fast", tool: "Bash", title: "write", kind: "execute", status: "running", detail: "python3 -c 'pass'" })
+      await ctx.emit({ type: "tool", id: "w-fast", tool: "Bash", title: "write", kind: "execute", status: "completed", detail: "python3 -c 'pass'" })
+    }, dir)
+
+    longId = h.store.createSession({ agent: "s", cwd: dir }).id
+    writerId = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      const longTurn = h.turn(longId)
+      await longOpen.promise
+      await h.turn(writerId)
+      await h.service.turnSettled(writerId)
+      // Close the long-running shell only after writerId has finalized its ownership.
+      writerDone.resolve()
+      await longTurn
+      const writerTurn = (h.pub(writerId) as { turn: { id: string } }).turn.id
+      const writerFiles = ((await h.call("turn.changes", { sessionId: writerId, turnId: writerTurn })).files as { path: string }[])
+        .map((file) => file.path)
+      expect(writerFiles).toEqual(["fast.txt"])
+    } finally {
+      longOpen.resolve()
+      writerDone.resolve()
+      await h.service.shutdown(500)
+    }
+  })
+
+  test("read, search, fetch, think, other, and read-only execute trigger zero background provisional snapshots", async () => {
+    const dir = repo()
+    let snapshots = 0
+    const hold = Promise.withResolvers<void>()
+    const emittedAll = Promise.withResolvers<void>()
+    const h = harness(async (_text, ctx) => {
+      for (const [id, kind, detail] of [
+        ["t1", "read", "a.txt"],
+        ["t2", "search", "two"],
+        ["t3", "fetch", "https://example.com"],
+        ["t4", "think", "plan"],
+        ["t5", "other", "subagent"],
+        ["t6", "execute", "git status && git log -n 5"],
+      ] as const) {
+        await ctx.emit({ type: "tool", id, tool: id, title: id, kind, status: "running", detail })
+        await ctx.emit({ type: "tool", id, tool: id, title: id, kind, status: "completed", detail })
+      }
+      emittedAll.resolve()
+      await hold.promise
+    }, dir, async (cwd, root) => {
+      snapshots += 1
+      return snapshotTree(cwd, root)
+    })
+    const id = h.store.createSession({ agent: "s", cwd: dir }).id
+    try {
+      await h.call("message.send", { sessionId: id, text: "go" })
+      await emittedAll.promise
+      // Longer than PROVISIONAL_BACKGROUND_DEBOUNCE_MS (1200ms).
+      await Bun.sleep(1500)
+      // Only the initial turn-start snapshot should have been taken.
+      expect(snapshots).toBe(1)
+    } finally {
+      hold.resolve()
+      await h.service.shutdown(500)
+    }
+  })
 })

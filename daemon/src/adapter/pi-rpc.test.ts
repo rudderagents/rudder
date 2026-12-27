@@ -669,3 +669,111 @@ for await (const chunk of Bun.stdin.stream()) {
   expect(c.map((m) => m.id)).toEqual(["p/m-2"])
   expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
 })
+
+test("listCommands discovers project/user skills, respects trust boundary, coalesces, invalidates on dir change, and caps LRU at 64", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rudder-pi-cmds-")))
+  const proj = join(root, "proj")
+  mkdirSync(proj, { recursive: true })
+  const countFile = join(root, "count.txt")
+  const argvLog = join(root, "argv.jsonl")
+  const failFile = join(root, "fail.txt")
+  writeFileSync(countFile, "0")
+  writeFileSync(argvLog, "")
+  writeFileSync(failFile, "")
+  process.env.PI_CODING_AGENT_DIR = join(root, "agent")
+
+  const script = join(root, "fake-pi-cmds.ts")
+  writeFileSync(
+    script,
+    `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const argvLog = ${JSON.stringify(argvLog)};
+const failFile = ${JSON.stringify(failFile)};
+const n = Number(readFileSync(countFile, "utf8")) + 1;
+writeFileSync(countFile, String(n));
+appendFileSync(argvLog, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + "\\n");
+const hasProjSkill = existsSync(process.cwd() + "/.pi/skills/new-sk/SKILL.md");
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "get_commands") {
+      if (readFileSync(failFile, "utf8").trim() === "1") {
+        send({ id: msg.id, type: "response", command: "get_commands", success: true, data: { commands: "bad" } });
+        continue;
+      }
+      await Bun.sleep(20);
+      const commands = [
+        { name: "mcp", description: "Manage MCP", source: "extension", sourceInfo: { scope: "temporary" } },
+        { name: "skill:user-sk", description: "User skill", source: "skill", sourceInfo: { scope: "user" } },
+        { name: "proj-prompt", description: "Proj prompt", source: "prompt", sourceInfo: { scope: "project" } },
+        ...(hasProjSkill ? [{ name: "skill:new-sk", description: "New proj skill", source: "skill", sourceInfo: { scope: "project" } }] : []),
+      ];
+      send({ id: msg.id, type: "response", command: "get_commands", success: true, data: { commands } });
+    }
+  }
+}
+`,
+  )
+  const adapter = createPiAdapter({ spec, command: [process.execPath, script] })
+  cleanup.push(async () => {
+    await adapter.dispose?.()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  // Concurrent calls coalesce onto one --no-session probe without --approve.
+  const [first, second] = await Promise.all([adapter.listCommands!(proj), adapter.listCommands!(proj)])
+  expect(first).toEqual(second)
+  expect(Number(readFileSync(countFile, "utf8"))).toBe(1)
+  const spawned = JSON.parse(readFileSync(argvLog, "utf8").trim())
+  expect(spawned.argv).toContain("--no-session")
+  expect(spawned.argv).not.toContain("--approve")
+  expect(first).toEqual([
+    { name: "mcp", insert: "/mcp", kind: "command", description: "Manage MCP", source: "agent" },
+    { name: "proj-prompt", insert: "/proj-prompt", kind: "command", description: "Proj prompt", source: "project" },
+    { name: "skill:user-sk", insert: "/skill:user-sk", kind: "skill", description: "User skill", source: "user" },
+  ])
+
+  // Cache hit avoids respawn.
+  expect(await adapter.listCommands!(proj)).toEqual(first)
+  expect(Number(readFileSync(countFile, "utf8"))).toBe(1)
+
+  // Adding a project skill invalidates immediately.
+  mkdirSync(join(proj, ".pi", "skills", "new-sk"), { recursive: true })
+  writeFileSync(join(proj, ".pi", "skills", "new-sk", "SKILL.md"), "---\nname: new-sk\ndescription: New proj skill\n---\n")
+  const updated = await adapter.listCommands!(proj)
+  expect(Number(readFileSync(countFile, "utf8"))).toBe(2)
+  expect(updated).toContainEqual({
+    name: "skill:new-sk",
+    insert: "/skill:new-sk",
+    kind: "skill",
+    description: "New proj skill",
+    source: "project",
+  })
+
+  // Failed probe is evicted (no negative cache poisoning).
+  const badProj = join(root, "bad-proj")
+  mkdirSync(badProj, { recursive: true })
+  writeFileSync(failFile, "1")
+  await expect(adapter.listCommands!(badProj)).rejects.toThrow("get_commands")
+  writeFileSync(failFile, "")
+  expect((await adapter.listCommands!(badProj))?.length ?? 0).toBeGreaterThan(0)
+
+  // LRU cache cap at 64: inserting 66 distinct dirs evicts the oldest entry (`proj`).
+  const beforeCap = Number(readFileSync(countFile, "utf8"))
+  for (let i = 0; i < 66; i++) {
+    const d = join(root, `cap-${i}`)
+    mkdirSync(d, { recursive: true })
+    await adapter.listCommands!(d)
+  }
+  const afterCap = Number(readFileSync(countFile, "utf8"))
+  expect(afterCap - beforeCap).toBe(66)
+  await adapter.listCommands!(proj)
+  expect(Number(readFileSync(countFile, "utf8"))).toBe(afterCap + 1)
+})

@@ -131,6 +131,44 @@ export function previewNotifyPolicyTurnEnded(
   return formatWindowPush(active?.id ?? input.windowId ?? "preview", nextRevision, list, input.payload)
 }
 
+/** Records an audible `done` delivered outside `stepNotifyPolicyTurnEnded` (e.g. a Live Card alert) into the shared window. */
+export function recordNotifyPolicyAudibleDone(
+  state: NotifyPolicyFsmState,
+  windowMs: number,
+  input: { endpointKey: string; sessionId: string; title: string; changes?: PushChanges; nowMs: number },
+  nextWindowId: () => string,
+): NotifyWindow {
+  pruneExpiredNotifyWindows(state, input.nowMs, windowMs)
+  let window = state.windows.get(input.endpointKey)
+  if (!window) {
+    window = { id: nextWindowId(), startedAt: input.nowMs, finished: [], revision: 0 }
+    state.windows.set(input.endpointKey, window)
+  }
+  const finished: FinishedEntry = {
+    sessionId: input.sessionId,
+    title: input.title,
+    ...(input.changes ? { changes: input.changes } : {}),
+  }
+  const index = window.finished.findIndex((entry) => entry.sessionId === input.sessionId)
+  if (index >= 0) window.finished[index] = finished
+  else window.finished.push(finished)
+  window.revision += 1
+  return window
+}
+
+/** Whether another session already produced an audible `done` on `endpointKey` inside the active window. */
+export function hasRecentOtherDoneInWindow(
+  state: NotifyPolicyFsmState,
+  windowMs: number,
+  endpointKey: string,
+  sessionId: string,
+  nowMs: number,
+): boolean {
+  const window = state.windows.get(endpointKey)
+  if (!window || nowMs - window.startedAt >= windowMs) return false
+  return window.finished.some((entry) => entry.sessionId !== sessionId)
+}
+
 /** Validates invariants over active notification batch windows. */
 export function checkNotifyPolicyInvariants(state: NotifyPolicyFsmState): string[] {
   const issues: string[] = []

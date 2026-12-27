@@ -11,6 +11,6 @@ pub fn run(program: &Path, arg0: &OsString, args: &[OsString], envs: &[(&str, Os
         cmd.env(k, v);
     }
     let err = cmd.exec();
-    eprintln!("rudder-launcher: cannot exec {}: {err}", program.display());
+    eprintln!("rudder-launcher: cannot start {}: {err}", program.display());
     126
 }

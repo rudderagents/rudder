@@ -1,12 +1,12 @@
 import type { SessionActorMetrics, SessionActorPool } from "./actor"
 import type { dispatchRpc as __dispatch } from "../rpc/router"
-import type { refreshAgents as __refreshAgents, agentList as __agentList, noteAgentVersion as __noteAgentVersion, settledAgentVersion as __settledAgentVersion, versionGate as __versionGate, forgetAvailability as __forgetAvailability, availability as __availability, listCommands as __listCommands, agentModels as __agentModels, saveModelCatalog as __saveModelCatalog, savedModelCatalog as __savedModelCatalog, modelDraftKey as __modelDraftKey, adoptIdleDraft as __adoptIdleDraft, prepareDraftModels as __prepareDraftModels, listModels as __listModels, effortRefusals as __effortRefusals, effortRefused as __effortRefused, rememberEffortRefused as __rememberEffortRefused, permissionModes as __permissionModes, publishedModeInfos as __publishedModeInfos, supportedModes as __supportedModes, agentMayEnterMode as __agentMayEnterMode, requirePermissionMode as __requirePermissionMode, choosePermissionMode as __choosePermissionMode, modeForLaunch as __modeForLaunch, loadLastQuota as __loadLastQuota, cachedQuotaSnapshot as __cachedQuotaSnapshot, refreshQuotaInBackground as __refreshQuotaInBackground, readQuota as __readQuota, quotaLimits as __quotaLimits, warmQuota as __warmQuota } from "./agent-catalog"
+import type { refreshAgents as __refreshAgents, agentList as __agentList, noteAgentVersion as __noteAgentVersion, settledAgentVersion as __settledAgentVersion, versionGate as __versionGate, forgetAvailability as __forgetAvailability, availability as __availability, listCommands as __listCommands, saveCommandCatalog as __saveCommandCatalog, savedCommandCatalog as __savedCommandCatalog, agentModels as __agentModels, saveModelCatalog as __saveModelCatalog, savedModelCatalog as __savedModelCatalog, modelDraftKey as __modelDraftKey, adoptIdleDraft as __adoptIdleDraft, prepareDraftModels as __prepareDraftModels, listModels as __listModels, effortRefusals as __effortRefusals, effortRefused as __effortRefused, rememberEffortRefused as __rememberEffortRefused, permissionModes as __permissionModes, publishedModeInfos as __publishedModeInfos, supportedModes as __supportedModes, agentMayEnterMode as __agentMayEnterMode, requirePermissionMode as __requirePermissionMode, choosePermissionMode as __choosePermissionMode, modeForLaunch as __modeForLaunch, loadLastQuota as __loadLastQuota, cachedQuotaSnapshot as __cachedQuotaSnapshot, refreshQuotaInBackground as __refreshQuotaInBackground, readQuota as __readQuota, quotaLimits as __quotaLimits, warmQuota as __warmQuota } from "./agent-catalog"
 import type { hello as __hello, usageSummary as __usageSummary, machineName as __machineName, machine as __machine, publicSession as __publicSession, directoryProjection as __directoryProjection, presentRow as __presentRow, pendingKind as __pendingKind, pendingKinds as __pendingKinds, needsYouCount as __needsYouCount, watchHome as __watchHome, watchSession as __watchSession, syncCursor as __syncCursor, listSessions as __listSessions } from "./session-views"
-import type { settingOn as __settingOn, limitResumeDueAt as __limitResumeDueAt, scheduleLimitResume as __scheduleLimitResume, armLimitResume as __armLimitResume, cancelLimitResume as __cancelLimitResume, canContinue as __canContinue, emitRecoveryCard as __emitRecoveryCard, fireLimitResume as __fireLimitResume, planRestartResumes as __planRestartResumes, createSession as __createSession, deleteSession as __deleteSession, cleanupAttachmentJobs as __cleanupAttachmentJobs, clearSession as __clearSession, patchAutoResume as __patchAutoResume, rearmLimitResume as __rearmLimitResume, limitResetAfterLastPrompt as __limitResetAfterLastPrompt, reopenSession as __reopenSession, forkSession as __forkSession, switchAgent as __switchAgent, requireRecoveryTurn as __requireRecoveryTurn, rewindSession as __rewindSession, rewindNative as __rewindNative, restoreRemovedTurns as __restoreRemovedTurns, scheduleWarm as __scheduleWarm, warm as __warm, carryOver as __carryOver, forgetAgentSession as __forgetAgentSession, exportSession as __exportSession } from "./lifecycle"
-import type { snapshotRead as __snapshotRead, snapshotWindow as __snapshotWindow, recentFullMessages as __recentFullMessages, openSession as __openSession, queueList as __queueList, outlineWindow as __outlineWindow, tailFrame as __tailFrame, pushTail as __pushTail, messageChanges as __messageChanges, changesPage as __changesPage, historyPage as __historyPage, messageBodies as __messageBodies, fileRoot as __fileRoot, writableFolder as __writableFolder, writableNow as __writableNow, attachmentRoots as __attachmentRoots, savedAttachment as __savedAttachment, saveSessionAttachment as __saveSessionAttachment, uploadAttachment as __uploadAttachment, putAttachment as __putAttachment, getAttachment as __getAttachment, fileCall as __fileCall, fetchAttachment as __fetchAttachment, previewTurnSlice as __previewTurnSlice, searchSession as __searchSession, readAttachment as __readAttachment, readTurnPreview as __readTurnPreview } from "./history-rpc"
+import type { settingOn as __settingOn, limitResumeDueAt as __limitResumeDueAt, scheduleLimitResume as __scheduleLimitResume, armLimitResume as __armLimitResume, cancelLimitResume as __cancelLimitResume, canContinue as __canContinue, emitRecoveryCard as __emitRecoveryCard, fireLimitResume as __fireLimitResume, planRestartResumes as __planRestartResumes, createSession as __createSession, deleteSession as __deleteSession, deleteManySessions as __deleteManySessions, cleanupAttachmentJobs as __cleanupAttachmentJobs, clearSession as __clearSession, patchAutoResume as __patchAutoResume, rearmLimitResume as __rearmLimitResume, limitResetAfterLastPrompt as __limitResetAfterLastPrompt, reopenSession as __reopenSession, forkSession as __forkSession, switchAgent as __switchAgent, requireRecoveryTurn as __requireRecoveryTurn, rewindSession as __rewindSession, rewindNative as __rewindNative, restoreRemovedTurns as __restoreRemovedTurns, scheduleWarm as __scheduleWarm, warm as __warm, carryOver as __carryOver, forgetAgentSession as __forgetAgentSession, exportSession as __exportSession } from "./lifecycle"
+import type { snapshotRead as __snapshotRead, snapshotWindow as __snapshotWindow, recentFullMessages as __recentFullMessages, openSession as __openSession, queueList as __queueList, outlineWindow as __outlineWindow, tailFrame as __tailFrame, pushTail as __pushTail, messageChanges as __messageChanges, changesPage as __changesPage, historyPage as __historyPage, messageBodies as __messageBodies, fileRoot as __fileRoot, writableFolder as __writableFolder, writableNow as __writableNow, attachmentRoots as __attachmentRoots, savedAttachment as __savedAttachment, saveSessionAttachment as __saveSessionAttachment, uploadAttachment as __uploadAttachment, putAttachment as __putAttachment, getAttachment as __getAttachment, fileCall as __fileCall, fetchAttachment as __fetchAttachment, previewTurnSlice as __previewTurnSlice, searchSession as __searchSession, openLanFile as __openLanFile, readAttachment as __readAttachment, readTurnPreview as __readTurnPreview } from "./history-rpc"
 import type { startScheduler as __startScheduler, stopScheduler as __stopScheduler, armScheduler as __armScheduler, tickScheduled as __tickScheduled, fireDueScheduled as __fireDueScheduled, ensureSteerProbe as __ensureSteerProbe, requireSpeed as __requireSpeed, requireContextWindow as __requireContextWindow, sendRecordingWait as __sendRecordingWait, sendOnce as __sendOnce, identifySend as __identifySend, senderId as __senderId, sendResult as __sendResult, sendWithAttachments as __sendWithAttachments, requireSendGeneration as __requireSendGeneration, loadSendAttachments as __loadSendAttachments, sendMessage as __sendMessage, restoreAcceptedDelivery as __restoreAcceptedDelivery, startAcceptedTurn as __startAcceptedTurn, requireMutationFree as __requireMutationFree, withSessionMutation as __withSessionMutation, requireUnarchived as __requireUnarchived, releaseUnarchived as __releaseUnarchived, requireIdle as __requireIdle, enqueueSend as __enqueueSend, removeQueued as __removeQueued, sendQueued as __sendQueued, editQueued as __editQueued, steerQueued as __steerQueued, resumeQueue as __resumeQueue, flushOutbound as __flushOutbound, continueFromAgent as __continueFromAgent, staleOffer as __staleOffer, startContinuation as __startContinuation, dropContinuation as __dropContinuation, queueFrame as __queueFrame, finishQueued as __finishQueued, cancelQueued as __cancelQueued, waitForLimitBackground as __waitForLimitBackground, noteBackground as __noteBackground, yieldHeldTurn as __yieldHeldTurn, dropPendingForks as __dropPendingForks, yieldToQueue as __yieldToQueue, closeBackground as __closeBackground, stopBackground as __stopBackground, checkStuck as __checkStuck, recordStop as __recordStop, stopTurn as __stopTurn, steerMessage as __steerMessage, configPermissionMode as __configPermissionMode, defaultPermissionMode as __defaultPermissionMode, setConfig as __setConfig, patchMachine as __patchMachine, cancelScheduled as __cancelScheduled, setDraft as __setDraft, getDraft as __getDraft } from "./turn-intake"
 import type { findRule as __findRule, revokeRule as __revokeRule, restoreRule as __restoreRule, removeRule as __removeRule, revokeFileTransfers as __revokeFileTransfers, requirePairedCaller as __requirePairedCaller, revokeDevice as __revokeDevice, registerPush as __registerPush, actorOf as __actorOf, awaitsAnswer as __awaitsAnswer, respondPermission as __respondPermission, deliverReview as __deliverReview, respondQuestion as __respondQuestion, respondFormQuestion as __respondFormQuestion, replyQuestionFor as __replyQuestionFor, replyCardFor as __replyCardFor, updateReplyState as __updateReplyState, respondReplyCardQuestion as __respondReplyCardQuestion, askPermission as __askPermission, modeAllows as __modeAllows, ruleAllows as __ruleAllows, sessionCwd as __sessionCwd, releaseForMode as __releaseForMode, askQuestion as __askQuestion, settlePermission as __settlePermission, settleQuestion as __settleQuestion, cancelPermission as __cancelPermission, asksBlocking as __asksBlocking, supersedeQuestions as __supersedeQuestions, cancelQuestion as __cancelQuestion, resumeStatus as __resumeStatus, rejectPendingFor as __rejectPendingFor } from "./interaction-rpc"
-import type { generate as __generate, trackTool as __trackTool, claimsOf as __claimsOf, toolOwnership as __toolOwnership, keepToolClaims as __keepToolClaims, replyImages as __replyImages, attachTurnImages as __attachTurnImages, recordTurnOutcome as __recordTurnOutcome, setTurnOutcome as __setTurnOutcome, finishTurnChanges as __finishTurnChanges, countTurnChanges as __countTurnChanges, provisionalChanges as __provisionalChanges, turnSettled as __turnSettled, queueSnapshot as __queueSnapshot, turnChanges as __turnChanges, turnDiff as __turnDiff, buildTurnEndPushData as __buildTurnEndPushData, agentLabel as __agentLabel, handleEvent as __handleEvent, agentFlags as __agentFlags, ownsLimitExecution as __ownsLimitExecution, executionIsCurrent as __executionIsCurrent, storeImage as __storeImage, writeAgentImage as __writeAgentImage, recoverAgentImage as __recoverAgentImage, pruneAgentImages as __pruneAgentImages, scheduleImagePrune as __scheduleImagePrune } from "./turn-orchestrator"
+import type { generate as __generate, trackTool as __trackTool, claimsOf as __claimsOf, toolOwnership as __toolOwnership, keepToolClaims as __keepToolClaims, replyImages as __replyImages, attachTurnImages as __attachTurnImages, recordTurnOutcome as __recordTurnOutcome, setTurnOutcome as __setTurnOutcome, finishTurnChanges as __finishTurnChanges, countTurnChanges as __countTurnChanges, provisionalChanges as __provisionalChanges, warmProvisionalForOpen as __warmProvisionalForOpen, clearRunningTurn as __clearRunningTurn, turnSettled as __turnSettled, queueSnapshot as __queueSnapshot, turnChanges as __turnChanges, turnDiff as __turnDiff, buildTurnEndPushData as __buildTurnEndPushData, agentLabel as __agentLabel, handleEvent as __handleEvent, agentFlags as __agentFlags, ownsLimitExecution as __ownsLimitExecution, executionIsCurrent as __executionIsCurrent, storeImage as __storeImage, writeAgentImage as __writeAgentImage, recoverAgentImage as __recoverAgentImage, pruneAgentImages as __pruneAgentImages, scheduleImagePrune as __scheduleImagePrune } from "./turn-orchestrator"
 import type { stream as __stream, requireStreamBudget as __requireStreamBudget, streamText as __streamText, streamReasoning as __streamReasoning, scheduleFlush as __scheduleFlush, persistStreams as __persistStreams, persistStream as __persistStream, flushStream as __flushStream, broadcastBlock as __broadcastBlock, timedStreamFlush as __timedStreamFlush, retryStream as __retryStream, armStreamRetry as __armStreamRetry, dropStream as __dropStream, publishDomainEvent as __publishDomainEvent, discardStream as __discardStream, appendMessage as __appendMessage, markSteerRead as __markSteerRead, observeTurnLimit as __observeTurnLimit, publishTurnLimit as __publishTurnLimit, appendError as __appendError, agentErrorInfo as __agentErrorInfo, nameFromMessage as __nameFromMessage, nameFromSteer as __nameFromSteer, nameFromReply as __nameFromReply, retitleFromAgent as __retitleFromAgent, toolStep as __toolStep, setStep as __setStep, endStep as __endStep, emitStatus as __emitStatus, liveStatus as __liveStatus, emitTurn as __emitTurn, requireLive as __requireLive, assistantSentence as __assistantSentence, noteVolatile as __noteVolatile, notifySession as __notifySession } from "./stream-writer"
 import type { DirectorySync } from "../directory-sync"
 import type { GitPrRunner } from "../git-actions"
@@ -100,7 +100,7 @@ export type SessionServiceFacade = {
     method: string,
     params: Record<string, unknown> | undefined,
     id: string,
-    context?: { deviceKey?: string; actor?: Actor; fileAccess?: FileAccess; frameBytes?: number },
+    context?: { deviceKey?: string; actor?: Actor; fileAccess?: FileAccess; frameBytes?: number; lan?: boolean },
   ): Promise<Frame>
 }
 
@@ -193,6 +193,7 @@ export interface SessionServiceHost {
   runningTurns: Map<string, RunningTurn>
   lastLiveTailAt: Map<string, number>
   toolClaims: ToolClaim[]
+  writeClaims: WriteWindowClaim[]
   steps: Map<string, { id: string; step: SessionStep }>
   replyDispositions: Map<string, Extract<AgentEvent, { type: "replyDisposition" }>>
   lateEvents: LateAgentEvents
@@ -207,6 +208,7 @@ export interface SessionServiceHost {
   agentRefresh: Promise<void> | undefined
   pendingSteer: Map<string, string | null>
   openAsks: Set<string>
+  skippedQuestionTurns: Map<string, string>
   replyDeliveries: Map<string, { sourceTurnId: string; messageId: string; question?: QuestionPayload; replyCard?: ReplyCard }>
   volatileAtVersion: Map<string, number>
   volatilePrunedVersion: number
@@ -222,6 +224,8 @@ export interface SessionServiceHost {
   forgetAvailability: typeof __forgetAvailability
   availability: typeof __availability
   listCommands: typeof __listCommands
+  saveCommandCatalog: typeof __saveCommandCatalog
+  savedCommandCatalog: typeof __savedCommandCatalog
   agentModels: typeof __agentModels
   saveModelCatalog: typeof __saveModelCatalog
   savedModelCatalog: typeof __savedModelCatalog
@@ -270,6 +274,7 @@ export interface SessionServiceHost {
   planRestartResumes: typeof __planRestartResumes
   createSession: typeof __createSession
   deleteSession: typeof __deleteSession
+  deleteManySessions: typeof __deleteManySessions
   cleanupAttachmentJobs: typeof __cleanupAttachmentJobs
   clearSession: typeof __clearSession
   patchAutoResume: typeof __patchAutoResume
@@ -312,6 +317,7 @@ export interface SessionServiceHost {
   fetchAttachment: typeof __fetchAttachment
   previewTurnSlice: typeof __previewTurnSlice
   searchSession: typeof __searchSession
+  openLanFile: typeof __openLanFile
   readAttachment: typeof __readAttachment
   readTurnPreview: typeof __readTurnPreview
   startScheduler: typeof __startScheduler
@@ -414,6 +420,8 @@ export interface SessionServiceHost {
   finishTurnChanges: typeof __finishTurnChanges
   countTurnChanges: typeof __countTurnChanges
   provisionalChanges: typeof __provisionalChanges
+  warmProvisionalForOpen: typeof __warmProvisionalForOpen
+  clearRunningTurn: typeof __clearRunningTurn
   turnSettled: typeof __turnSettled
   queueSnapshot: typeof __queueSnapshot
   turnChanges: typeof __turnChanges
@@ -600,12 +608,14 @@ export type OpenParams = {
   draft: boolean
   queue: boolean
   liveOutline: boolean
+  omitWindowWhenDeltaFits: boolean
 }
 
 export type SessionOpenResult = {
   session: ReturnType<typeof sessionPublic>
   messages: Array<OutlineMessage | PublicMessage>
   hasMore: boolean
+  windowOmitted?: boolean
   cardPage?: CardPageSummary
   eventId?: number
   steerControl: SteerControl
@@ -657,6 +667,7 @@ export function readOpenParams(params: Record<string, unknown>): OpenParams {
     draft: params.draft === true,
     queue: params.queue === true,
     liveOutline: liveOutlineParam(params),
+    omitWindowWhenDeltaFits: params.omitWindowWhenDeltaFits === true,
   }
 }
 
@@ -977,9 +988,12 @@ export function readReview(params: Record<string, unknown>): { note: string; cou
   return { note: params.note, count: comments.length }
 }
 
+export type WriteWindowClaim = { sessionId: string; cwd: string; start: number; end: number }
+export const MAX_WRITE_CLAIMS = 512
+
 export type TurnToolTrack = {
 
-  tools: Map<string, { title: string; status: string; exitCode?: number }>
+  tools: Map<string, { title: string; status: string; kind?: ToolKind; detail?: string; exitCode?: number }>
   diffs: Map<string, ToolDiff[]>
   // picture files the turn wrote or named.
   images: TurnImageScan
@@ -987,9 +1001,19 @@ export type TurnToolTrack = {
   // close), the file paths each tool named, whether a shell command ran, and the folder relative paths resolve in.
   startedAt: number
   cwd?: string
+  repoTop?: string
   windows: Map<string, ToolWindow>
   named: Map<string, string[]>
   shell: boolean
+}
+
+export type RunningTurnChangesSummary = {
+  turnId: string
+  files: number
+  added: number
+  removed: number
+  names?: string[]
+  source?: "git" | "tools"
 }
 
 /**
@@ -1005,15 +1029,32 @@ export type RunningTurn = {
   late: () => boolean
   track: TurnToolTrack
   epoch: number
-  read?: { epoch: number; at: number; pending: boolean; value: Promise<TurnChanges | undefined> }
+  read?: { epoch: number; at: number; pending: boolean; broadcast: boolean; value: Promise<TurnChanges | undefined> }
+  summary?: RunningTurnChangesSummary
+  summaryEpoch?: number
+  summaryTimer?: ReturnType<typeof setTimeout>
 }
 /** Provisional reads are reused while no tool event came, up to this age (a shell's background job writes unseen). */
 export const PROVISIONAL_REUSE_MS = 10_000
 /** Two provisional snapshots of one turn are at least this far apart, however many tool events come. */
 export const PROVISIONAL_MIN_INTERVAL_MS = 1000
+/** Background debounce after a file-mutating tool completes before refreshing `runningChanges`. */
+export const PROVISIONAL_BACKGROUND_DEBOUNCE_MS = 1200
+/** Maximum time `session.open` waits for a cold provisional summary before returning immediately. */
+export const OPEN_PROVISIONAL_BUDGET_MS = 250
+/** First changed file base names embedded in `session.runningChanges` (matches client card display cap). */
+export const RUNNING_SUMMARY_NAMES_LIMIT = 6
 
 /** `ownFiles`'s view of a turn's tools, less the end time. */
-export type ToolOwnership = { windows: ToolWindow[]; named: Set<string>; others: Set<string>; shell: boolean }
+export type ToolOwnership = {
+  windows: ToolWindow[]
+  otherWindows?: ToolWindow[]
+  named: Set<string>
+  others: Set<string>
+  shell: boolean
+  ranGitCommit?: boolean
+  ranGitMerge?: boolean
+}
 
 export const CLOSED_TOOL = new Set(["completed", "failed", "declined", "cancelled"])
 

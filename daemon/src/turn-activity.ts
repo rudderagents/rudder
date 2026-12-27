@@ -21,7 +21,7 @@ export type TurnActivity = {
   progressAt: number
   /** True when the newest non-whitespace text chunk ended mid-sentence/mid-token (no sentence or line terminator). */
   midSentence?: boolean
-  retry?: { attempt: number; until: number }
+  retry?: { attempt: number; until: number; preserveQuietSince?: boolean }
   published?: JudgedActivity
   /** Longest quiet spell per stage, tool and waiting time excluded; logged at the turn's end to calibrate the limits. */
   longest: Partial<Record<ActivityStage, number>>
@@ -92,8 +92,18 @@ export function noteProgress(activity: TurnActivity, stage: ActivityStage, now: 
   }
 }
 
-export function noteRetry(activity: TurnActivity, attempt: number, delayMs: number, now: number): void {
-  activity.retry = { attempt, until: now + delayMs }
+export function noteRetry(
+  activity: TurnActivity,
+  attempt: number,
+  delayMs: number,
+  now: number,
+  options?: { preserveQuietSince?: boolean },
+): void {
+  activity.retry = {
+    attempt,
+    until: now + delayMs,
+    ...(options?.preserveQuietSince ? { preserveQuietSince: true } : {}),
+  }
 }
 
 /** Open work or a slept computer: silence so far says nothing about the model, so the clock starts again from here. */
@@ -109,13 +119,14 @@ export function hasOpenGate(gates: ActivityGates): boolean {
 export function judgeActivity(activity: TurnActivity, gates: ActivityGates, now: number, limits: ActivityLimits): JudgedActivity | undefined {
   if (hasOpenGate(gates)) return undefined
   const { retry } = activity
-  if (retry && now <= retry.until + limits.retryGraceMs) return { state: "retrying", attempt: retry.attempt }
   const limit = activity.stage === "writing" ? limits.writingMs : limits.thinkingMs
+  if (retry?.preserveQuietSince && now - activity.progressAt > limit) return { state: "stalled" }
+  if (retry && now <= retry.until + limits.retryGraceMs) return { state: "retrying", attempt: retry.attempt }
   return now - quietSince(activity) > limit ? { state: "stalled" } : undefined
 }
 
 export function quietSince(activity: TurnActivity): number {
-  return Math.max(activity.progressAt, activity.retry?.until ?? 0)
+  return activity.retry?.preserveQuietSince ? activity.progressAt : Math.max(activity.progressAt, activity.retry?.until ?? 0)
 }
 
 export function publicActivity(activity: TurnActivity | undefined, now = Date.now()): PublicActivity | undefined {

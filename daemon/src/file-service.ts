@@ -9,18 +9,19 @@
  */
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto"
 import { type BigIntStats, constants } from "node:fs"
-import { copyFile, type FileHandle, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
-import { basename, dirname, extname, isAbsolute, join, relative } from "node:path"
+import { copyFile, type FileHandle, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { basename, dirname, extname, isAbsolute, join, posix, relative, win32 } from "node:path"
 import { ATTACHMENT_LIMIT_BYTES, type LocatedAttachment, type PlainFileAccess, fileVersion, findAttachment, openPlainFile, readPlainFile, readPlainWindow } from "./attachments"
 import { attachBinaryPayload } from "./binary-frame"
-import { imageMagic, jpegOrientation, sniffImage } from "./image-bytes"
+import { jpegOrientation, sniffImage, verifiedMediaMagic } from "./image-bytes"
 import { isRustImageAvailable, rustImageEncodeJpeg, rustImageEncodeJpegLadder, RustFfiError, RustStatus } from "./native/rust-bridge"
 import { copyError, phoneCopy } from "./phone-copy"
 import { formatSliceResult, sliceWindow } from "./relay-attachment"
 import { absolutePath, isPictureName, PICTURE_LIMIT_BYTES, picturePlacesInReply, readReply, type ReadReply, replyPictureForMention, touchedPicturePlaces } from "./reply-files"
 import { isUncPath, isWindows, refusesExternalPicture, windowsPathProblem } from "./platform"
 import { isWorkerPoolEnabled, sharedCpuPool } from "./worker-pool"
-import { assertNotProtected, hasHiddenSegment, realpathDeepAsync, warmProtectedRoots } from "./workspace"
+import { assertNotProtected, hasHiddenSegment, openRegular, realpathDeepAsync, resolveSafeAsync, warmProtectedRoots, WORKSPACE_ROOT } from "./workspace"
 
 export const FILE_LIMIT_BYTES = ATTACHMENT_LIMIT_BYTES
 export const THUMB_MAX_EDGE = 360
@@ -101,6 +102,23 @@ const MEDIA_TYPES: Record<string, string> = {
   ".webm": "video/webm",
   ".mkv": "video/x-matroska",
   ".avi": "video/x-msvideo",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".aiff": "audio/aiff",
+  ".caf": "audio/x-caf",
+  ".svg": "image/svg+xml",
+  ".rtf": "application/rtf",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   ".txt": "text/plain",
   ".md": "text/markdown",
   ".json": "application/json",
@@ -151,8 +169,28 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   }
   await warmProtectedRoots()
   assertNotProtected([candidate])
+  if (isSystemSensitivePath(candidate, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   const resolvedParent = await realpathDeepAsync(dirname(candidate)).catch(() => null)
-  if (resolvedParent) assertNotProtected([join(resolvedParent, basename(candidate))])
+  if (resolvedParent) {
+    const resolvedCandidate = join(resolvedParent, basename(candidate))
+    assertNotProtected([resolvedCandidate])
+    if (isSystemSensitivePath(resolvedCandidate, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+  }
+  const linkStat = await lstat(candidate).catch(() => null)
+  if (linkStat?.isSymbolicLink()) {
+    const linkTarget = await readlink(candidate).catch(() => null)
+    if (linkTarget) {
+      const targetPath = isAbsolute(linkTarget) ? linkTarget : join(resolvedParent ?? dirname(candidate), linkTarget)
+      assertNotProtected([targetPath])
+      if (isSystemSensitivePath(targetPath, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+      const targetParent = await realpathDeepAsync(dirname(targetPath)).catch(() => null)
+      if (targetParent) {
+        const resolvedTarget = join(targetParent, basename(targetPath))
+        assertNotProtected([resolvedTarget])
+        if (isSystemSensitivePath(resolvedTarget, windows)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
+      }
+    }
+  }
   const root = await realpath(cwd).catch(() => null)
   if (!root) throw fail("session folder not found", "not_found")
   const real = await realpath(candidate).catch((error: NodeJS.ErrnoException) => {
@@ -162,7 +200,7 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   const hidden = !options.allowHidden && (hasHiddenSegment(rel) || hasHiddenSegment(relative(cwd, candidate)))
   assertNotProtected([candidate, real])
-  const access: PlainFileAccess = { root: { path: root, identity: await lstat(root) }, check: hidden ? requireImage : undefined }
+  const access: PlainFileAccess = { root: { path: root, identity: await lstat(root) }, check: hidden ? (handle) => requireVerifiedMedia(handle, basename(real)) : undefined }
   const handle = await openPlainFile(real, undefined, false, access).catch((error: NodeJS.ErrnoException) => {
     if (hidden && error.code === "not_file") throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
     throw error
@@ -171,14 +209,65 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   return { path: real, access }
 }
 
-async function requireImage(handle: FileHandle): Promise<void> {
-  const head = new Uint8Array(12)
+const POSIX_SENSITIVE_ROOTS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/System", "/proc", "/sys", "/dev"]
+const WINDOWS_SENSITIVE_USER_DIRS = [
+  "\\google\\chrome\\user data",
+  "\\microsoft\\edge\\user data",
+  "\\bravesoftware",
+  "\\mozilla\\firefox\\profiles",
+  "\\1password",
+]
+
+function hasPathHiddenSegment(path: string): boolean {
+  return path.split(/[\\/]+/).some((segment) => segment.startsWith(".") && segment !== "." && segment !== "..")
+}
+
+function isSystemSensitivePath(path: string, windows: boolean): boolean {
+  if (windows) {
+    const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase().replace(/^[a-z]:/, "")
+    return unified === "\\windows\\system32\\config"
+      || unified.startsWith("\\windows\\system32\\config\\")
+      || unified === "\\windows\\ntds"
+      || unified.startsWith("\\windows\\ntds\\")
+  }
+  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "") || "/"
+  const fold = process.platform === "darwin"
+  const candidate = fold ? normalized.toLowerCase() : normalized
+  for (const root of POSIX_SENSITIVE_ROOTS) {
+    const target = fold ? root.toLowerCase() : root
+    if (candidate === target || candidate.startsWith(`${target}/`)) return true
+  }
+  return false
+}
+
+export function isSensitiveUserLibraryPath(path: string, windows: boolean): boolean {
+  if (windows) {
+    const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase()
+    return WINDOWS_SENSITIVE_USER_DIRS.some((segment) => unified.includes(`${segment}\\`) || unified.endsWith(segment))
+  }
+  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "") || "/"
+  const fold = process.platform === "darwin"
+  const candidate = fold ? normalized.toLowerCase() : normalized
+  const rawLibRoot = posix.normalize(join(homedir(), "Library").replace(/\\/g, "/")).replace(/\/+$/, "")
+  const libRoot = fold ? rawLibRoot.toLowerCase() : rawLibRoot
+  const icloudRoot = `${libRoot}/${fold ? "mobile documents" : "Mobile Documents"}`
+  if (candidate === icloudRoot || candidate.startsWith(`${icloudRoot}/`)) return false
+  return candidate === libRoot || candidate.startsWith(`${libRoot}/`)
+}
+
+async function requireVerifiedMedia(handle: FileHandle, name: string): Promise<void> {
+  const ext = extname(name).toLowerCase()
+  const info = await handle.stat()
+  if (!info.isFile() || info.size === 0) throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
+  if (info.nlink !== 1) throw fail(`${name} has other names`, "forbidden")
+  const head = new Uint8Array(Math.min(info.size, PICTURE_HEAD_BYTES))
   const { bytesRead } = await handle.read(head, 0, head.length, 0)
-  if (!imageMagic(head.subarray(0, bytesRead))) throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
+  const slice = head.subarray(0, bytesRead)
+  if (!verifiedMediaMagic(slice, ext)) throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
 }
 
 /** The shared read policy for turn attachments and file cards, including cards from stored replies. */
-export async function locateReplyPicture(cwd: string, input: string, options: { windows?: boolean } = {}): Promise<Located> {
+export async function locateReplyPicture(cwd: string, input: string, options: { windows?: boolean; maxBytes?: number | null } = {}): Promise<Located> {
   const name = basename(input)
   if (!input || input.includes("\0")) throw fail("path required", "invalid")
   if (!isAbsolute(input) || !isPictureName(input)) throw fail(`${name} is not a picture path`, "forbidden")
@@ -187,24 +276,30 @@ export async function locateReplyPicture(cwd: string, input: string, options: { 
   if (refusesExternalPicture(input, windows) || (windows && windowsPathProblem(input))) {
     throw fail(`${name} is outside the session folder`, "forbidden")
   }
+  const maxBytes = options.maxBytes === undefined ? PICTURE_LIMIT_BYTES : options.maxBytes
 
   // Verified real pictures may live in any non-protected directory, hidden or not; every open re-checks
-  // plain-file status, single link, size cap, and full image headers.
+  // plain-file status, single link, size cap (unless unlimited LAN), and full image headers.
   let path: string
   let anchor: NonNullable<PlainFileAccess["root"]>
   try {
     await warmProtectedRoots()
     assertNotProtected([input])
+    if (isSystemSensitivePath(input, windows)) throw fail(`${name} is outside the session folder`, "forbidden")
     // Resolve the parent before lstat(input) so firmlinks or ancestor symlinks into protected roots
     // return forbidden without leaking whether the leaf exists.
     const resolvedParent = await realpathDeepAsync(dirname(input)).catch(() => null)
-    if (resolvedParent) assertNotProtected([join(resolvedParent, name)])
+    if (resolvedParent) {
+      assertNotProtected([join(resolvedParent, name)])
+      if (isSystemSensitivePath(join(resolvedParent, name), windows)) throw fail(`${name} is outside the session folder`, "forbidden")
+    }
     if (!(await lstat(input)).isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
     path = await realpath(input)
     if (refusesExternalPicture(path, windows) || (windows && windowsPathProblem(path))) {
       throw fail(`${name} is outside the session folder`, "forbidden")
     }
     assertNotProtected([input, path])
+    if (isSystemSensitivePath(path, windows)) throw fail(`${name} is outside the session folder`, "forbidden")
     const parent = dirname(path)
     anchor = { path: parent, identity: await lstat(parent) }
   } catch (error) {
@@ -214,26 +309,101 @@ export async function locateReplyPicture(cwd: string, input: string, options: { 
   }
   const access: PlainFileAccess = {
     root: anchor,
-    check: async handle => void (await checkPicture(handle, name)),
+    check: async handle => void (await checkPicture(handle, name, maxBytes)),
   }
   const handle = await openPlainFile(path, undefined, false, access)
   await handle.close()
   return { path, name, singleLink: true, picture: true, access }
 }
 
+/**
+ * Explicit absolute local files outside the session workspace. Protected Rudder/Keychain/LaunchAgents and OS-sensitive
+ * roots, Windows UNC/device/ADS paths, leaf symlinks, non-regular files, and hard links are always refused; paths
+ * touching any hidden segment must pass full media/PDF/audio magic-byte verification.
+ */
+export async function locateExternalFile(cwd: string, input: string, options: { windows?: boolean; unlimited?: boolean } = {}): Promise<Located> {
+  const name = basename(input)
+  if (!input || input.includes("\0")) throw fail("path required", "invalid")
+  if (!isAbsolute(input)) throw fail(`${name} is outside the session folder`, "forbidden")
+  if (inside(cwd, input)) return { ...await checkedLocation(cwd, input, options), name }
+  const windows = options.windows ?? isWindows()
+  if (refusesExternalPicture(input, windows) || (windows && windowsPathProblem(input))) {
+    throw fail(`${name} is outside the session folder`, "forbidden")
+  }
+
+  let path: string
+  let anchor: NonNullable<PlainFileAccess["root"]>
+  try {
+    await warmProtectedRoots()
+    assertNotProtected([input])
+    if (isSystemSensitivePath(input, windows) || isSensitiveUserLibraryPath(input, windows)) {
+      throw fail(`${name} is outside the session folder`, "forbidden")
+    }
+    const resolvedParent = await realpathDeepAsync(dirname(input)).catch(() => null)
+    if (resolvedParent) {
+      const candidate = join(resolvedParent, name)
+      assertNotProtected([candidate])
+      if (isSystemSensitivePath(candidate, windows) || isSensitiveUserLibraryPath(candidate, windows)) {
+        throw fail(`${name} is outside the session folder`, "forbidden")
+      }
+    }
+    if (!(await lstat(input)).isFile()) throw fail(`${name} is not a plain file`, "forbidden")
+    path = await realpath(input)
+    if (refusesExternalPicture(path, windows) || (windows && windowsPathProblem(path))) {
+      throw fail(`${name} is outside the session folder`, "forbidden")
+    }
+    assertNotProtected([input, path])
+    if (isSystemSensitivePath(path, windows) || isSensitiveUserLibraryPath(path, windows)) {
+      throw fail(`${name} is outside the session folder`, "forbidden")
+    }
+    const parent = dirname(path)
+    anchor = { path: parent, identity: await lstat(parent) }
+  } catch (error) {
+    const missing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
+    if (missing) throw fail(`${name} not found`, "not_found")
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { code: "forbidden" })
+  }
+  const hidden = hasPathHiddenSegment(input) || hasPathHiddenSegment(path)
+  const access: PlainFileAccess = {
+    root: anchor,
+    check: async (handle) => {
+      const info = await handle.stat()
+      if (!info.isFile()) throw fail(`${name} is not a plain file`, "forbidden")
+      if (info.nlink !== 1) throw fail(`${name} has other names`, "forbidden")
+      if (hidden) await checkVerifiedMediaFile(handle, name, info.size, options.unlimited ? null : FILE_LIMIT_BYTES)
+    },
+  }
+  const handle = await openPlainFile(path, undefined, true, access)
+  await handle.close()
+  return { path, name, singleLink: true, access }
+}
+
 const PICTURE_HEAD_BYTES = 256 * 1024
 
-/** The picture checks on an open handle: a plain file, one name, at most PICTURE_LIMIT_BYTES, valid image header. */
-async function checkPicture(handle: FileHandle, name: string) {
+/** The picture checks on an open handle: a plain file, one name, optional size cap, valid image header. */
+async function checkPicture(handle: FileHandle, name: string, maxBytes: number | null = PICTURE_LIMIT_BYTES) {
   const info = await handle.stat()
   if (!info.isFile()) throw fail(`${name} is not a plain picture file`, "forbidden")
   if (info.nlink !== 1) throw fail(`${name} has other names`, "forbidden")
   if (info.size === 0) throw fail(`${name} is not a picture`, "forbidden")
-  if (info.size > PICTURE_LIMIT_BYTES) throw fail(`${name} exceeds ${PICTURE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
+  if (maxBytes !== null && info.size > maxBytes) throw fail(`${name} exceeds ${Math.round(maxBytes / 1024 / 1024)} MB`, "too_large")
   const head = new Uint8Array(Math.min(info.size, PICTURE_HEAD_BYTES))
   const { bytesRead } = await handle.read(head, 0, head.length, 0)
   if (sniffImage(head.subarray(0, bytesRead)) === null) throw fail(`${name} is not a picture`, "forbidden")
   return info
+}
+
+async function checkVerifiedMediaFile(handle: FileHandle, name: string, size: number, imageMaxBytes: number | null) {
+  if (size === 0) throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
+  const ext = extname(name).toLowerCase()
+  const head = new Uint8Array(Math.min(size, PICTURE_HEAD_BYTES))
+  const { bytesRead } = await handle.read(head, 0, head.length, 0)
+  if (!verifiedMediaMagic(head.subarray(0, bytesRead), ext)) {
+    throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
+  }
+  if (kindOf(mediaTypeOf(name)) === "image" && imageMaxBytes !== null && size > imageMaxBytes) {
+    throw fail(`${name} exceeds ${Math.round(imageMaxBytes / 1024 / 1024)} MB`, "too_large")
+  }
 }
 
 const defaultRun: ToolRunner = async (argv, timeoutMs) => {
@@ -305,6 +475,7 @@ export class FileService {
   private readonly metaCache = new Map<string, Pick<FileStat, "width" | "height" | "durationMs">>()
   private cacheBytes: number | null = null
   private readonly fetched = new Map<string, ShippedFetch>()
+  private readonly baseAllowedBlobOrigins = new Set<string>()
   private readonly replies = new Map<string, { length: number; hash: string; read: Promise<ReadReply>; touched?: string[] }>()
 
   constructor(private readonly options: FileServiceOptions) {
@@ -314,10 +485,24 @@ export class FileService {
     this.defaultBlobBase = options.blobBase.replace(/\/+$/, "")
     for (const candidate of [options.blobBase, ...(options.allowedBlobBases ?? [])]) {
       const origin = parseAllowedOrigin(candidate)
-      if (origin) this.allowedBlobOrigins.add(origin)
+      if (origin) {
+        this.baseAllowedBlobOrigins.add(origin)
+        this.allowedBlobOrigins.add(origin)
+      }
     }
     this.cacheLimit = options.cacheLimitBytes ?? THUMB_CACHE_BYTES
     this.maxPreviewQueue = Math.max(0, options.maxPreviewQueue ?? MAX_PREVIEW_QUEUE)
+  }
+
+  /** Replaces dynamically discovered relay/blob origins while keeping initial default blob bases allowed. */
+  setAllowedBlobBases(bases: readonly string[]): void {
+    const next = new Set<string>(this.baseAllowedBlobOrigins)
+    for (const candidate of bases) {
+      const origin = parseAllowedOrigin(candidate)
+      if (origin) next.add(origin)
+    }
+    this.allowedBlobOrigins.clear()
+    for (const origin of next) this.allowedBlobOrigins.add(origin)
   }
 
   private resolveBlobBase(raw: unknown): string {
@@ -383,7 +568,14 @@ export class FileService {
    * in (`messageId`, keyed by session and message); a picture it names is found the way turn images find it
    * (`reply-files.ts`). A `~/` path is under the home folder.
    */
-  async locate(cwd: string, sessionId: string, params: Record<string, unknown>, knownAttachment?: LocatedAttachment, reply?: Reply): Promise<Located> {
+  async locate(
+    cwd: string,
+    sessionId: string,
+    params: Record<string, unknown>,
+    knownAttachment?: LocatedAttachment,
+    reply?: Reply,
+    options?: { unlimited?: boolean },
+  ): Promise<Located> {
     if (typeof params.attachmentId === "string" && params.attachmentId) {
       const found = knownAttachment ?? await findAttachment(cwd, sessionId, params.attachmentId)
       if (!found) throw fail("attachment not found", "not_found")
@@ -392,16 +584,24 @@ export class FileService {
     }
     if (typeof params.path !== "string" || !params.path) throw fail("path or attachmentId required", "invalid")
     const mention = params.path
-    if (reply && isPictureName(mention) && !mention.includes("\0")) return this.locateNamedPicture(cwd, await this.read(reply), mention, () => this.touched(reply))
+    if (reply && isPictureName(mention) && !mention.includes("\0")) {
+      return this.locateNamedPicture(cwd, await this.read(reply), mention, () => this.touched(reply), { unlimited: options?.unlimited })
+    }
     const isHome = mention.startsWith("~/") || (isWindows() && mention.startsWith("~\\"))
     const input = isHome ? absolutePath(mention, cwd) : mention
+    if (isHome && !inside(homedir(), input)) throw fail(`${basename(mention)} is outside the session folder`, "forbidden")
     try {
       const location = await checkedLocation(cwd, input)
       return { ...location, name: basename(location.path) }
     } catch (error) {
-      // An absolute picture path outside the session folder (owner 2026-11-24): read under the turn images' checks.
-      if ((error as { code?: string }).code !== "forbidden" || !isPictureName(input) || !isAbsolute(input) || inside(cwd, input)) throw error
-      return locateReplyPicture(cwd, input)
+      // Only explicit absolute or ~/ paths staying inside homedir may leave the session folder;
+      // relative `..`, `~/..`, and symlink escapes stay forbidden.
+      const allowExternal = (isHome || isAbsolute(mention)) && isAbsolute(input) && !inside(cwd, input) && (!isHome || inside(homedir(), input))
+      if ((error as { code?: string }).code !== "forbidden" || !allowExternal) throw error
+      if (isPictureName(input)) {
+        return locateReplyPicture(cwd, input, { maxBytes: options?.unlimited ? null : PICTURE_LIMIT_BYTES })
+      }
+      return locateExternalFile(cwd, input, { unlimited: options?.unlimited })
     }
   }
 
@@ -439,14 +639,21 @@ export class FileService {
    * The first place `mention` in `reply` may be that resolves: in the session folder by its rules, elsewhere as a
    * picture anywhere. A bare name missed everywhere is not_found.
    */
-  private async locateNamedPicture(cwd: string, reply: ReadReply, mention: string, touched?: () => string[]): Promise<Located> {
+  private async locateNamedPicture(
+    cwd: string,
+    reply: ReadReply,
+    mention: string,
+    touched?: () => string[],
+    options?: { unlimited?: boolean },
+  ): Promise<Located> {
+    const pictureOptions = options?.unlimited ? { maxBytes: null } : undefined
     const { picture, named } = replyPictureForMention(reply, mention)
     let first: unknown
     let attempts = 0
     for await (const place of picturePlacesInReply(cwd)(picture, named)) {
       attempts++
       try {
-        return await locateReplyPicture(cwd, place)
+        return await locateReplyPicture(cwd, place, pictureOptions)
       } catch (error) {
         first ??= error
       }
@@ -454,18 +661,18 @@ export class FileService {
     // Words that miss from the session folder: the same picture the turn itself read or edited (`touchedPicturePlaces`).
     for (const place of touched ? touchedPicturePlaces(picture, touched()) : []) {
       try {
-        return await locateReplyPicture(cwd, place)
+        return await locateReplyPicture(cwd, place, pictureOptions)
       } catch {}
     }
     if (attempts === 1 && first) throw first
     throw fail(`${basename(mention)} not found`, "not_found")
   }
 
-  async stat(located: Located, variant: FileVariant = "original"): Promise<FileStat> {
+  async stat(located: Located, variant: FileVariant = "original", options?: { unlimited?: boolean }): Promise<FileStat> {
     const handle = await this.openLocated(located)
     try {
       const info = await handle.stat()
-      if (info.size > FILE_LIMIT_BYTES) throw fail(`file exceeds ${FILE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
+      if (variant === "screen" && info.size > FILE_LIMIT_BYTES) throw fail(`file exceeds ${FILE_LIMIT_BYTES / 1024 / 1024} MB`, "too_large")
       const mediaType = mediaTypeOf(located.name)
       const kind = kindOf(mediaType)
       const out: FileStat = { name: located.name, size: info.size, mediaType, kind, mtimeMs: info.mtimeMs }
@@ -473,6 +680,9 @@ export class FileService {
         if (variant === "screen") throw fail("screen-size copies need macOS", "unsupported")
         return out
       }
+      const oversized = info.size > FILE_LIMIT_BYTES
+      const allowOversized = variant === "original" && (options?.unlimited === true || allowsOffLanOversizedPreview(kind))
+      if (oversized && !allowOversized) return out
       if (variant === "original" && kind === "image") {
         const head = HEADER_IMAGE_TYPES.has(mediaType) ? await this.inspectImageHead(handle, info.size) : null
         if (head?.size) {
@@ -480,7 +690,7 @@ export class FileService {
         } else {
           Object.assign(out, await this.cachedMeta(located, handle, async () => {
             const found: Pick<FileStat, "width" | "height"> = {}
-            await this.withMetadataCopy(located, handle, async (copy) => { Object.assign(found, await this.dimensions(copy)) })
+            await this.withMetadataProbe(located, handle, async (probePath) => { Object.assign(found, await this.dimensions(probePath)) }, oversized)
             return found
           }))
         }
@@ -494,13 +704,13 @@ export class FileService {
           out.screenSize = info.size
         }
       }
-      if (kind === "video") {
+      if (variant === "original" && kind === "video") {
         Object.assign(out, await this.cachedMeta(located, handle, async () => {
           const found: Pick<FileStat, "durationMs"> = {}
-          await this.withMetadataCopy(located, handle, async (copy) => {
-            const seconds = await this.videoSeconds(copy)
+          await this.withMetadataProbe(located, handle, async (probePath) => {
+            const seconds = await this.videoSeconds(probePath)
             if (seconds !== null) found.durationMs = Math.round(seconds * 1000)
-          })
+          }, oversized)
           return found
         }))
       }
@@ -519,19 +729,20 @@ export class FileService {
 
   /** `file.thumb`: JPEG, long edge ≤ 360 (≤ 64 KB) by default or ≤ 720 (≤ 128 KB) when requested for image bubbles. */
   async thumb(located: Located, maxEdge?: number): Promise<{ mediaType: "image/jpeg"; data: string; width: number; height: number }>
-  async thumb(located: Located, maxEdge: number | undefined, preferBinary: boolean): Promise<{ mediaType: "image/jpeg"; data?: string; binary?: boolean; width: number; height: number }>
-  async thumb(located: Located, maxEdge?: number, preferBinary = false): Promise<{ mediaType: "image/jpeg"; data?: string; binary?: boolean; width: number; height: number }> {
+  async thumb(located: Located, maxEdge: number | undefined, preferBinary: boolean, options?: { unlimited?: boolean }): Promise<{ mediaType: "image/jpeg"; data?: string; binary?: boolean; width: number; height: number }>
+  async thumb(located: Located, maxEdge?: number, preferBinary = false, options?: { unlimited?: boolean }): Promise<{ mediaType: "image/jpeg"; data?: string; binary?: boolean; width: number; height: number }> {
     if (this.platform !== "darwin") throw fail("thumbnails need macOS", "unsupported")
     const kind = kindOf(mediaTypeOf(located.name))
+    const allowOversizedDirect = options?.unlimited === true || allowsOffLanOversizedPreview(kind)
     const profile = resolveThumbProfile(kind, maxEdge)
-    return this.withCached(located, profile.variant, (out, source) => this.makeThumb(located, out, source, profile), async (file) => {
+    return this.withCached(located, profile.variant, (out, source) => this.makeThumb(located, out, source, profile, allowOversizedDirect), async (file) => {
       const data = await readPlainFile(file, profile.maxBytes)
       const size = imageDimensions(data) ?? { width: 0, height: 0 }
       if (preferBinary) {
         return attachBinaryPayload({ mediaType: "image/jpeg" as const, binary: true, ...size }, data)
       }
       return { mediaType: "image/jpeg" as const, data: Buffer.from(data).toString("base64"), ...size }
-    })
+    }, { allowOversizedDirect })
   }
 
   /**
@@ -602,14 +813,52 @@ export class FileService {
 
   /** `file.get`: one window, the same `{bytes, offset, data}` or `\0RB1` binary shape as `attachment.get`. */
   async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version?: unknown): Promise<{ bytes: number; offset: number; data: string; version: string }>
-  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version: unknown, preferBinary: boolean): Promise<{ bytes: number; offset: number; data?: string; binary?: boolean; version: string }>
-  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version?: unknown, preferBinary = false): Promise<{ bytes: number; offset: number; data?: string; binary?: boolean; version: string }> {
+  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version: unknown, preferBinary: boolean, options?: { unlimited?: boolean }): Promise<{ bytes: number; offset: number; data?: string; binary?: boolean; version: string }>
+  async slice(located: Located, variant: FileVariant, offset: unknown, length: unknown, version?: unknown, preferBinary = false, options?: { unlimited?: boolean }): Promise<{ bytes: number; offset: number; data?: string; binary?: boolean; version: string }> {
+    const limit = options?.unlimited === true && variant === "original" ? Number.MAX_SAFE_INTEGER : FILE_LIMIT_BYTES
     return this.withVariant(located, variant, async (path) => {
-      const window = await readPlainWindow(path, FILE_LIMIT_BYTES, (bytes) => sliceWindow(bytes, offset, length),
+      const window = await readPlainWindow(path, limit, (bytes) => sliceWindow(bytes, offset, length),
         undefined,
         variant === "original" && located.singleLink === true, version, variant === "original" ? located.access : undefined)
       return formatSliceResult(window, preferBinary)
     })
+  }
+
+  /** Opens a verified plain file handle for LAN-only HTTP Range streaming without loading it into RAM. */
+  async openStream(located: Located): Promise<{
+    handle: FileHandle
+    size: number
+    mediaType: string
+    name: string
+    version: string
+    isUnchanged: () => Promise<boolean>
+  }> {
+    const handle = await openPlainFile(located.path, undefined, located.singleLink === true, located.access)
+    try {
+      const before = await handle.stat({ bigint: true })
+      await located.access?.check?.(handle)
+      const opened = await handle.stat({ bigint: true })
+      const version = fileVersion(opened)
+      if (!opened.isFile() || version !== fileVersion(before)) {
+        throw fail("file changed", "file_changed")
+      }
+      if (opened.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw fail("file exceeds safe streaming size", "too_large")
+      }
+      const mediaType = mediaTypeOf(located.name)
+      const isUnchanged = async () => {
+        try {
+          const current = await handle.stat({ bigint: true })
+          return current.isFile() && fileVersion(current) === version
+        } catch {
+          return false
+        }
+      }
+      return { handle, size: Number(opened.size), mediaType, name: located.name, version, isUnchanged }
+    } catch (error) {
+      await handle.close().catch(() => undefined)
+      throw error
+    }
   }
 
   /** `file.ship`: the whole file, AES-256-GCM with the phone's key, PUT to the blob lane. */
@@ -787,30 +1036,93 @@ export class FileService {
     }, use)
   }
 
-  private async makeThumb(located: Located, out: string, original: FileHandle, profile: ThumbProfile) {
+  private async verifyDirectPathIdentity(located: Located, source: FileHandle): Promise<string> {
+    const fdInfo = await source.stat({ bigint: true })
+    const chain: string[] = [fileVersion(fdInfo)]
+    if (located.access?.root) {
+      const rootPath = located.access.root.path
+      const rootStat = await lstat(rootPath, { bigint: true }).catch(() => null)
+      const expected = located.access.root.identity
+      if (!rootStat?.isDirectory()
+        || rootStat.dev !== BigInt(expected.dev)
+        || rootStat.ino !== BigInt(expected.ino)) {
+        throw fail("file changed while preparing preview; retry", "file_changed")
+      }
+      chain.push(`${rootStat.dev}:${rootStat.ino}`)
+      const rel = relative(rootPath, located.path)
+      const windows = isWindows()
+      if (!rel || rel === ".." || rel.startsWith("../") || (windows && rel.startsWith("..\\")) || isAbsolute(rel)) {
+        throw fail("file changed while preparing preview; retry", "file_changed")
+      }
+      const segments = windows ? rel.split(/[\\/]+/) : rel.split("/")
+      let current = rootPath
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        current = join(current, segments[i]!)
+        const dirStat = await lstat(current, { bigint: true }).catch(() => null)
+        if (!dirStat?.isDirectory()) {
+          throw fail("file changed while preparing preview; retry", "file_changed")
+        }
+        chain.push(`${dirStat.dev}:${dirStat.ino}`)
+      }
+    }
+    const pathStat = await lstat(located.path, { bigint: true }).catch(() => null)
+    if (!pathStat?.isFile() || pathStat.dev !== fdInfo.dev || pathStat.ino !== fdInfo.ino
+      || (located.singleLink && pathStat.nlink !== 1n)) {
+      throw fail("file changed while preparing preview; retry", "file_changed")
+    }
+    return chain.join("|")
+  }
+
+  /**
+   * Read-only external tool access on large files without copying >50 MB into temp storage.
+   * Because `mdimport`, `qlmanage`, and `sips` take paths instead of file descriptors, before/after root + ancestor +
+   * leaf inode checks catch persistent swaps and symlink replacements. A same-UID process with write access to an
+   * intermediate directory still retains a residual swap-and-restore TOCTOU window during tool execution; parent
+   * `mtime`/`ctime` are intentionally not hashed to avoid false `file_changed` under concurrent workspace writes.
+   */
+  private async withVerifiedDirectPath(
+    located: Located,
+    source: FileHandle,
+    use: (path: string) => Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    signal?.throwIfAborted()
+    await located.access?.check?.(source)
+    const before = await this.verifyDirectPathIdentity(located, source)
+    await use(located.path)
+    signal?.throwIfAborted()
+    const after = await this.verifyDirectPathIdentity(located, source)
+    if (after !== before) {
+      throw fail("file changed while preparing preview; retry", "file_changed")
+    }
+  }
+
+  private async makeThumb(located: Located, out: string, original: FileHandle, profile: ThumbProfile, allowOversizedDirect = false) {
     const mediaType = mediaTypeOf(located.name)
     const kind = kindOf(mediaType)
     const info = await original.stat()
     const head = kind === "image" && HEADER_IMAGE_TYPES.has(mediaType) ? await this.inspectImageHead(original, info.size) : null
-    await this.withSnapshot(located, async (copy) => {
+    const useDirect = allowOversizedDirect && info.size > FILE_LIMIT_BYTES
+    const runWithInput = async (inputPath: string) => {
       if (kind === "image" && mediaType === "image/jpeg" && info.size <= profile.maxBytes && head?.size
         && Math.max(head.size.width, head.size.height) <= profile.edge && head.orientation <= 1) {
-        await copyFile(copy, out)
+        await copyFile(inputPath, out)
         return
       }
-      let source = copy
+      let source = inputPath
       let scratch: string | null = null
       try {
         if (kind !== "image") {
           // qlmanage writes `<name>.png` into the folder it is given: PDF first page, video first frame, document icons.
           scratch = `${out}.ql`
           await mkdir(scratch, { recursive: true })
-          await this.tool(["qlmanage", "-t", "-s", String(profile.edge), "-o", scratch, copy])
+          await this.tool(["qlmanage", "-t", "-s", String(profile.edge), "-o", scratch, inputPath])
           const made = (await readdir(scratch)).find((name) => name.endsWith(".png"))
           if (!made) throw fail("no thumbnail for this file", "unsupported")
           source = join(scratch, made)
         }
-        if (this.useNativeImage()) {
+        // Avoid reading >50 MB raw image files into memory for the native encoder; use `sips` directly on disk.
+        if (this.useNativeImage() && (!useDirect || kind !== "image")) {
           try {
             await this.nativeEncodeLadder(source, out, profile.ladder, profile.maxBytes)
             return
@@ -828,7 +1140,12 @@ export class FileService {
       } finally {
         if (scratch) await rm(scratch, { recursive: true, force: true })
       }
-    }, original)
+    }
+    if (useDirect) {
+      await this.withVerifiedDirectPath(located, original, runWithInput)
+    } else {
+      await this.withSnapshot(located, runWithInput, original)
+    }
   }
 
   private async dimensions(path: string): Promise<{ width: number; height: number } | null> {
@@ -863,14 +1180,16 @@ export class FileService {
     return found
   }
 
-  private async withMetadataCopy(located: Located, source: FileHandle, use: (copy: string) => Promise<void>) {
+  private async withMetadataProbe(located: Located, source: FileHandle, use: (path: string) => Promise<void>, direct = false) {
     if (this.metadataCopies >= MAX_PREVIEW_BUILDS) await new Promise<void>((resolve) => this.metadataWaiters.push(resolve))
     else this.metadataCopies += 1
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       // A probe stuck on an offline share must not hold a slot or keep copying/spawning in the background.
-      const probe = this.withSnapshot(located, use, source, controller.signal)
+      const probe = direct
+        ? this.withVerifiedDirectPath(located, source, use, controller.signal)
+        : this.withSnapshot(located, use, source, controller.signal)
       probe.catch(() => {})
       await Promise.race([
         probe,
@@ -910,10 +1229,16 @@ export class FileService {
    * Previews are shared by file identity, version and variant. Keep the cache entry pinned throughout each consumer;
    * trim oldest entries in a single sweep after publication.
    */
-  private async withCached<T>(located: Located, variant: CachedVariant, build: (out: string, source: FileHandle) => Promise<void>, use: (path: string) => Promise<T>): Promise<T> {
+  private async withCached<T>(
+    located: Located,
+    variant: CachedVariant,
+    build: (out: string, source: FileHandle) => Promise<void>,
+    use: (path: string) => Promise<T>,
+    options?: { allowOversizedDirect?: boolean },
+  ): Promise<T> {
     const source = await this.openLocated(located)
     try {
-      return await this.useCached(located, variant, source, build, use)
+      return await this.useCached(located, variant, source, build, use, options)
     } finally {
       await source.close()
     }
@@ -935,9 +1260,10 @@ export class FileService {
   }
 
   private async useCached<T>(located: Located, variant: CachedVariant, source: FileHandle,
-    build: (out: string, source: FileHandle) => Promise<void>, use: (path: string) => Promise<T>): Promise<T> {
+    build: (out: string, source: FileHandle) => Promise<void>, use: (path: string) => Promise<T>,
+    options?: { allowOversizedDirect?: boolean }): Promise<T> {
     const info = await source.stat({ bigint: true })
-    if (info.size > FILE_LIMIT_BYTES) throw fail("preview source exceeds 50 MB", "too_large")
+    if (!options?.allowOversizedDirect && info.size > BigInt(FILE_LIMIT_BYTES)) throw fail("preview source exceeds 50 MB", "too_large")
     const key = previewCacheKey(located.path, info, variant)
     const file = join(this.options.cacheDir, `${key}.jpg`)
     return this.pinCacheFile(file, async () => {
@@ -1036,6 +1362,10 @@ export class FileService {
     }
     this.cacheBytes = total
   }
+}
+
+function allowsOffLanOversizedPreview(kind: FileKind): boolean {
+  return kind === "video" || kind === "pdf"
 }
 
 function previewCacheKey(path: string, info: BigIntStats, variant: CachedVariant): string {
@@ -1284,6 +1614,60 @@ export async function openSealedAsync(sealed: Uint8Array, key: Uint8Array, nonce
     return written === cipherLen ? out : out.subarray(0, written)
   } catch {
     throw fail("blob did not decrypt", "invalid")
+  }
+}
+
+export type OpenedLanFile = {
+  handle: FileHandle
+  size: number
+  mediaType: string
+  name: string
+  version: string
+  isUnchanged: () => Promise<boolean>
+}
+
+/**
+ * Opens a regular workspace file for LAN-only HTTP Range streaming (`/v1/fs/file`).
+ * Enforces the exact same confinement rules as `readWorkspaceFile`: no escapes, no hidden segments, no protected roots.
+ */
+export async function openWorkspaceLanFile(inputPath: string, root = WORKSPACE_ROOT): Promise<OpenedLanFile> {
+  if (!inputPath || inputPath.includes("\0")) throw fail("path required", "invalid")
+  const abs = await resolveSafeAsync(inputPath, root)
+  const mapFsError = (error: NodeJS.ErrnoException): never => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") {
+      throw fail(`${basename(inputPath)} not found`, "not_found")
+    }
+    throw error
+  }
+  const [real, realRoot] = await Promise.all([realpath(abs), realpath(root)]).catch(mapFsError)
+  const checked = await resolveSafeAsync(real, realRoot)
+  const info = await stat(checked).catch(mapFsError)
+  if (info.isDirectory()) throw fail("is a directory", "invalid")
+  if (!info.isFile()) throw fail("not a regular file", "forbidden")
+  const handle = await openRegular(checked, info, realRoot).catch(mapFsError)
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile() || opened.dev !== BigInt(info.dev) || opened.ino !== BigInt(info.ino)) {
+      throw fail("file changed", "file_changed")
+    }
+    if (opened.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw fail("file exceeds safe streaming size", "too_large")
+    }
+    const version = fileVersion(opened)
+    const mediaType = mediaTypeOf(checked)
+    const name = basename(checked)
+    const isUnchanged = async () => {
+      try {
+        const current = await handle.stat({ bigint: true })
+        return current.isFile() && fileVersion(current) === version
+      } catch {
+        return false
+      }
+    }
+    return { handle, size: Number(opened.size), mediaType, name, version, isUnchanged }
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    throw error
   }
 }
 

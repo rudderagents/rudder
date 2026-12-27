@@ -1709,6 +1709,148 @@ describe("native Claude catalogue probes", () => {
     expect((await adapter.listCommands!(dir))?.map(command => command.name)).toEqual(["parent-skill", "fixture:enabled", "fixture:Agent Cost Report"])
     expect(spawns).toHaveLength(1)
   })
+  test("adding a project skill invalidates both command cache and warm session stamp immediately", async () => {
+    const { adapter, spawns, dir } = harness(["turn-ok-catalogue", "catalogue-other"])
+    await run(adapter, "hi", { cwd: dir })
+    await Bun.sleep(50)
+    expect((await adapter.listCommands!(dir))?.map((command) => command.name)).toEqual(["parent-skill", "fixture:enabled", "fixture:Agent Cost Report"])
+    expect(spawns).toHaveLength(1)
+
+    mkdirSync(join(dir, ".claude", "skills", "added-skill"), { recursive: true })
+    writeFileSync(join(dir, ".claude", "skills", "added-skill", "SKILL.md"), "---\nname: added-skill\ndescription: Added\n---\n")
+    expect((await adapter.listCommands!(dir))?.map((command) => command.name)).toEqual(["other-directory"])
+    expect(spawns).toHaveLength(2)
+  })
+  test("adding a project skill replaces a pooled cold probe process instead of reusing stale startup state", async () => {
+    const { adapter, spawns, dir } = harness(["catalogue", "catalogue-other"])
+    expect((await adapter.listCommands!(dir))?.map((command) => command.name)).toEqual(["parent-skill", "fixture:enabled", "fixture:Agent Cost Report"])
+    expect(spawns).toHaveLength(1)
+    mkdirSync(join(dir, ".claude", "skills", "added-cold"), { recursive: true })
+    writeFileSync(join(dir, ".claude", "skills", "added-cold", "SKILL.md"), "---\nname: added-cold\ndescription: Added\n---\n")
+    expect((await adapter.listCommands!(dir))?.map((command) => command.name)).toEqual(["other-directory"])
+    expect(spawns).toHaveLength(2)
+  })
+  test("enriches native source and kind and strips project/user descriptionEnding", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-meta-"))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    mkdirSync(join(dir, ".claude", "skills", "proj-sk"), { recursive: true })
+    writeFileSync(join(dir, ".claude", "skills", "proj-sk", "SKILL.md"), "---\nname: proj-sk\ndescription: Local\n---\n")
+    const fakeScript = join(dir, "fake-claude.ts")
+    writeFileSync(
+      fakeScript,
+      `const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+      send({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: msg.request_id,
+          response: {
+            commands: [
+              { name: "proj-sk", description: "Project desc (project)", source: "project", descriptionEnding: " (project)" },
+              { name: "bad-sync", description: "Synced (claude.ai sync)", source: "synced", descriptionEnding: " (claude.ai sync)" },
+              { name: "fix:cmd", description: "Plugin command", builtin: false },
+            ],
+          },
+        },
+      });
+    }
+  }
+}
+`,
+    )
+    const adapter = createClaudeAdapter({ spec: SPEC, command: process.execPath, args: () => [fakeScript] })
+    cleanups.push(() => adapter.dispose?.())
+    expect(await adapter.listCommands!(dir)).toEqual([
+      { name: "proj-sk", insert: "/proj-sk", kind: "skill", source: "project", description: "Project desc" },
+      { name: "bad-sync", insert: "/bad-sync", kind: "command", source: "agent", description: "Synced (claude.ai sync)" },
+      { name: "fix:cmd", insert: "/fix:cmd", kind: "command", source: "plugin:fix", description: "Plugin command" },
+    ])
+  })
+  test("rejects malformed source or builtin fields in native commands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-claude-bad-meta-"))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const fakeScript = join(dir, "fake-claude-bad.ts")
+    writeFileSync(
+      fakeScript,
+      `let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += new TextDecoder().decode(chunk);
+  let nl: number;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "control_request" && msg.request?.subtype === "initialize") {
+      process.stdout.write(JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id, response: { commands: [{ name: "x", source: 123 }] } },
+      }) + "\\n");
+    }
+  }
+}
+`,
+    )
+    const adapter = createClaudeAdapter({ spec: SPEC, command: process.execPath, args: () => [fakeScript] })
+    cleanups.push(() => adapter.dispose?.())
+    await expect(adapter.listCommands!(dir)).rejects.toThrow("commands")
+  })
+  test("forgetDetect clears commandCache so subsequent listCommands re-probes", async () => {
+    const { adapter, spawns, dir } = harness(["catalogue", "catalogue-other"])
+    expect((await adapter.listCommands!(dir))?.map((c) => c.name)).toEqual(["parent-skill", "fixture:enabled", "fixture:Agent Cost Report"])
+    expect(spawns).toHaveLength(1)
+    adapter.forgetDetect!()
+    expect((await adapter.listCommands!(dir))?.map((c) => c.name)).toEqual(["other-directory"])
+    expect(spawns).toHaveLength(2)
+  })
+  test("commandCache evicts least recently used entry past 64 directories", async () => {
+    const root = mkdtempSync(join(tmpdir(), "rudder-claude-lru-"))
+    const countFile = join(root, "count.txt")
+    const fakeSh = join(root, "fake-claude.sh")
+    writeFileSync(countFile, "")
+    writeFileSync(
+      fakeSh,
+      `#!/bin/sh
+echo x >> ${JSON.stringify(countFile)}
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\\([^"]*\\)".*/\\1/p')
+  if [ -n "$req_id" ]; then
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"commands":[{"name":"ok","description":"OK"}]}}}\\n' "$req_id"
+  fi
+done
+`,
+      { mode: 0o755 },
+    )
+    const adapter = createClaudeAdapter({ spec: SPEC, command: fakeSh, args: () => [] })
+    cleanups.push(async () => {
+      await adapter.dispose?.()
+      rmSync(root, { recursive: true, force: true })
+    })
+    const dirs = Array.from({ length: 65 }, (_, i) => {
+      const d = join(root, `d-${i}`)
+      mkdirSync(d, { recursive: true })
+      return d
+    })
+    for (const d of dirs) await adapter.listCommands!(d)
+    const countSpawns = () => readFileSync(countFile, "utf8").trim().split("\n").filter(Boolean).length
+    expect(countSpawns()).toBe(65)
+    // Latest entry stays cached.
+    await adapter.listCommands!(dirs[64]!)
+    expect(countSpawns()).toBe(65)
+    // Oldest entry (dirs[0]) was evicted by LRU cap 64 and re-probes.
+    await adapter.listCommands!(dirs[0]!)
+    expect(countSpawns()).toBe(66)
+  })
 })
 
 

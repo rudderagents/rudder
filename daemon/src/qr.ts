@@ -103,8 +103,12 @@ export function loginBanner(link: { url: string; expiresAt: number }, locale: Te
   const until = clockTime(link.expiresAt)
   lines.push("", style.dim(locale === "zh-Hant" ? `⠹ 等待確認…（有效至 ${until}）` : zh ? `⠹ 等待确认…（有效期至 ${until}）` : `⠹ Waiting for confirmation… (valid until ${until})`))
   if (startedHere) {
-    const install = style.bold(supportsServiceCommands(platform) ? "rudder install" : "systemd")
-    lines.push(style.dim(locale === "zh-Hant" ? `關閉這個終端機後，rudder 也會停止。若要在背景執行：${install}` : zh ? `关闭此终端将同时停止 rudder。如需后台运行：${install}` : `Closing this terminal stops rudder. To keep it running: ${install}`))
+    if (supportsServiceCommands(platform)) {
+      const install = style.bold("rudder install")
+      lines.push(style.dim(locale === "zh-Hant" ? `關閉這個終端機後，rudder 也會停止。若要在背景執行：${install}` : zh ? `关闭此终端将同时停止 rudder。如需后台运行：${install}` : `Closing this terminal stops rudder. To keep it running: ${install}`))
+    } else {
+      lines.push(style.dim(locale === "zh-Hant" ? "關閉這個終端機後，rudder 也會停止。若要在背景執行，請設定 systemd 服務。" : zh ? "关闭此终端将同时停止 rudder。如需后台运行，请配置 systemd 服务。" : "Closing this terminal stops rudder. For background operation on Linux, configure a systemd service."))
+    }
   }
   return lines
 }

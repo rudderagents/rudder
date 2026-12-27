@@ -2,6 +2,7 @@ import type { NotifyPolicy } from "../notify-policy"
 import { SELF_DEVICE_KIND } from "../pair"
 import { devicePushPrefs, fitPushPayload, localizeFallbackPayload, type PushDispatch, type PushPayload, sealPushPlaintext } from "../push"
 import type { Store } from "../store"
+import type { NotificationArbiter } from "./notification-arbiter"
 
 export type PushSender = (payload: PushPayload, options?: PushDispatch) => void
 
@@ -16,14 +17,29 @@ export function sendTurnFinishedForDevice(
   push: PushSender,
   payload: PushPayload,
   deviceKey?: string,
+  options?: { arbiter?: NotificationArbiter; endpointKey?: string },
 ): void {
   if (deviceKey !== undefined && !isEligibleDoneDevice(store, deviceKey)) return
-  const planned = notifyPolicy.turnEnded(payload, { stoppedByUser: false, deviceKey })
+  const epKey = options?.endpointKey ?? (deviceKey !== undefined ? (options?.arbiter?.endpointKey(deviceKey) ?? deviceKey) : undefined)
+  const planned = notifyPolicy.turnEnded(payload, { stoppedByUser: false, deviceKey: epKey })
   if (!planned) return
   push(planned.payload, {
     collapseId: planned.collapseId,
     ...(deviceKey !== undefined ? { includeDevice: (key) => key === deviceKey } : {}),
   })
+  if (options?.arbiter) {
+    const device = deviceKey !== undefined ? store.deviceByKey(deviceKey) : null
+    options.arbiter.audit({
+      eventId: planned.payload.eventId ?? payload.eventId ?? null,
+      sessionId: payload.sessionId,
+      deviceId: device?.id ?? null,
+      endpointKey: epKey ?? "none",
+      kind: planned.payload.kind,
+      channel: "push",
+      decision: planned.sound ? "push_alert" : "push_batch_silent",
+      reason: planned.sound ? "ordinary_banner" : "done_window_batch",
+    })
+  }
 }
 
 export function coveredEndpoints(store: Store, covered?: ReadonlySet<string>): Set<string> {

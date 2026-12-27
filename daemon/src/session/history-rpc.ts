@@ -152,7 +152,10 @@ export async function snapshotRead<T>(this: SessionServiceHost,
   // The phone is opening this chat: the agent starts while the reader reads and types.
   if (options.markRead) this.scheduleWarm(session.id, context.deviceKey ?? "")
   if (reads) this.broadcast(eventFrame("session.upsert", this.publicSession(session.id)!))
-  const probed = await this.ensureSteerProbe(session.agent)
+  const [probed] = await Promise.all([
+    this.ensureSteerProbe(session.agent),
+    options.peek ? Promise.resolve() : this.warmProvisionalForOpen(session.id),
+  ])
   // Deltas flushed during that await: write them before reading the rows and the cursor, with no await in between,
   // or the snapshot would lag the cursor it claims.
   if (!options.peek) this.persistStream(session.id)
@@ -287,7 +290,6 @@ export function openSession(this: SessionServiceHost, params: Record<string, unk
       : open.minCards
     const windowMaxBytes = isViewport ? VIEWPORT_OPEN_MAX_BYTES : undefined
     const windowMaxRows = isViewport ? VIEWPORT_OPEN_SCAN_MAX_ROWS : undefined
-    const source = this.snapshotWindow(id, open.outline, windowLimit, open.liveOutline, sessionIdle, windowMinCards, windowMaxBytes, windowMaxRows)
     const result: SessionOpenResult = {
       session: read.session,
       messages: [],
@@ -298,6 +300,70 @@ export function openSession(this: SessionServiceHost, params: Record<string, unk
     }
     if (open.draft) result.draft = this.getDraft(id)
     if (open.queue) result.queue = this.queueList(id)
+    const probeLimit = isViewport ? Math.min(open.changesLimit, 40) : open.changesLimit
+    let prefetchedPage: ReturnType<SessionServiceHost["changesPage"]> | undefined
+    if (
+      open.omitWindowWhenDeltaFits &&
+      open.generation !== undefined &&
+      open.sinceRev !== undefined &&
+      open.generation === read.sync.generation &&
+      open.sinceRev <= read.sync.lastRev
+    ) {
+      if (open.sinceRev === read.sync.lastRev) {
+        try {
+          const fitted = takeResultRowsWithJson<OutlineMessage | PublicMessage>(
+            budget,
+            { ...result, windowOmitted: true, messages: [], changes: { rows: [], lastRev: read.sync.lastRev, hasMore: false } },
+            [],
+          )
+          if (!fitted.omitted) {
+            result.windowOmitted = true
+            result.changes = { rows: [], lastRev: read.sync.lastRev, hasMore: false }
+            attachPreSerializedResult(result, () => {
+              const { messages: _messages, changes: _changes, ...meta } = result
+              return `${JSON.stringify(meta).slice(0, -1)},"messages":[],"changes":{"rows":[],"lastRev":${read.sync.lastRev},"hasMore":false}}`
+            })
+            return result
+          }
+        } catch {
+          // Oversized metadata or tight frame budget: fall back to the standard window response.
+        }
+      }
+      const deltaPage = this.changesPage(id, open.sinceRev, probeLimit, open.outline, open.liveOutline, sessionIdle)
+      prefetchedPage = deltaPage
+      let fitsInlineBudget = !deltaPage.hasMore
+      if (fitsInlineBudget && isViewport) {
+        let missingBytes = 0
+        for (let i = 0; i < deltaPage.rows.length; i += 1) {
+          missingBytes += wireRowBytes(deltaPage.rows[i]!) + (i === 0 ? 0 : 1)
+          if (missingBytes > VIEWPORT_INLINE_CHANGES_MAX_BYTES) {
+            fitsInlineBudget = false
+            break
+          }
+        }
+      }
+      if (fitsInlineBudget) {
+        try {
+          const fitted = takeResultRowsWithJson<OutlineMessage | PublicMessage>(
+            budget,
+            { ...result, windowOmitted: true, messages: [], changes: { rows: [], lastRev: read.sync.lastRev, hasMore: false } },
+            deltaPage.rows,
+          )
+          if (!fitted.omitted) {
+            result.windowOmitted = true
+            result.changes = { rows: fitted.rows, lastRev: read.sync.lastRev, hasMore: false }
+            attachPreSerializedResult(result, () => {
+              const { messages: _messages, changes: _changes, ...meta } = result
+              return `${JSON.stringify(meta).slice(0, -1)},"messages":[],"changes":{"rows":[${fitted.jsons.join(",")}],"lastRev":${read.sync.lastRev},"hasMore":false}}`
+            })
+            return result
+          }
+        } catch {
+          // Oversized single row or tight frame budget: fall back to the standard window response.
+        }
+      }
+    }
+    const source = this.snapshotWindow(id, open.outline, windowLimit, open.liveOutline, sessionIdle, windowMinCards, windowMaxBytes, windowMaxRows)
     // The window comes first within the frame budget; the changes page gets what is left (D22).
     const window = takeResultRowsWithJson<OutlineMessage | PublicMessage>(budget, result, source.messages, true)
     result.messages = window.rows
@@ -307,8 +373,7 @@ export function openSession(this: SessionServiceHost, params: Record<string, unk
     let changesJsons: string[] | undefined
     if (open.generation !== undefined && open.generation !== read.sync.generation) result.reset = true
     else if (open.generation !== undefined && open.sinceRev !== undefined) {
-      const probeLimit = isViewport ? Math.min(open.changesLimit, 40) : open.changesLimit
-      const page = this.changesPage(id, open.sinceRev, probeLimit, open.outline, open.liveOutline, sessionIdle)
+      const page = prefetchedPage ?? this.changesPage(id, open.sinceRev, probeLimit, open.outline, open.liveOutline, sessionIdle)
       const shown = new Set(result.messages.map((message) => message.id))
       // Window rows count towards the limit but are not sent twice; the phone takes them from `messages` up to
       // `lastRev`, which a truncated page stops at its own last row.
@@ -383,16 +448,23 @@ export function outlineWindow(
   sessionId: string,
   options: { beforeSeq?: number; maxMessages?: number; minCards?: number; maxBytes?: number; maxRows?: number; liveOutline?: boolean; sessionIdle?: boolean } = {},
 ): WindowResult {
+  const lastPromptSeq = this.store.lastPromptSeq(sessionId)
   const sessionIdle = options.liveOutline
     ? (options.sessionIdle ?? this.store.getSession(sessionId)?.status === "idle")
     : false
+  const needNewestTool = lastPromptSeq !== null && (options.beforeSeq === undefined || options.beforeSeq > lastPromptSeq)
   const live = options.liveOutline
-    ? { liveOutline: true, newestSeq: this.store.newestMessageSeq(sessionId) ?? undefined, sessionIdle }
+    ? {
+        liveOutline: true,
+        newestSeq: this.store.newestMessageSeq(sessionId) ?? undefined,
+        newestToolSeq: needNewestTool ? (this.store.newestToolSeq(sessionId, lastPromptSeq) ?? undefined) : undefined,
+        sessionIdle,
+      }
     : {}
   if (options.minCards !== undefined) {
     const scanned = readOutlineMessagesCardAware(
       (before, limit) => this.store.listMessages(sessionId, { beforeSeq: before, limit }),
-      this.store.lastPromptSeq(sessionId),
+      lastPromptSeq,
       {
         beforeSeq: options.beforeSeq,
         minCards: options.minCards,
@@ -414,7 +486,7 @@ export function outlineWindow(
   }
   const messages = readOutlineMessages(
     (before, limit) => this.store.listMessages(sessionId, { beforeSeq: before, limit }),
-    this.store.lastPromptSeq(sessionId),
+    lastPromptSeq,
     options.liveOutline ? { ...options, ...live } : options,
   )
   const oldest = messages[0]?.seq
@@ -438,9 +510,19 @@ export function tailFrame(this: SessionServiceHost, sessionId: string, options?:
   const page = this.store.listMessages(sessionId, { limit: rowCap })
   const lastPromptSeq = this.store.lastPromptSeq(sessionId)
   const prompt = page.findIndex((row) => row.seq === lastPromptSeq)
+  const liveSlice = page.slice(Math.max(0, prompt))
   const newestSeq = page.at(-1)?.seq
+  let newestToolSeq: number | undefined
+  for (let i = liveSlice.length - 1; i >= 0; i -= 1) {
+    const row = liveSlice[i]!
+    if (lastPromptSeq !== null && row.seq <= lastPromptSeq) break
+    if (row.kind === "tool") {
+      newestToolSeq = row.seq
+      break
+    }
+  }
   const sessionIdle = session.status === "idle"
-  const rows = page.slice(Math.max(0, prompt)).map((row) => messageOutline(row, lastPromptSeq, { liveOutline: true, newestSeq, sessionIdle }))
+  const rows = liveSlice.map((row) => messageOutline(row, lastPromptSeq, { liveOutline: true, newestSeq, newestToolSeq, sessionIdle }))
   const serialized = rows.map(wireRowSerialized)
   let bytes = 2 + Math.max(0, rows.length - 1) + serialized.reduce((sum, entry) => sum + entry.bytes, 0)
   let start = 0
@@ -496,8 +578,9 @@ export function changesPage(this: SessionServiceHost, sessionId: string, sinceRe
   const { rows, hasMore } = this.store.messageChanges(sessionId, sinceRev, limit)
   const lastPromptSeq = outline ? this.store.lastPromptSeq(sessionId) : null
   const newestSeq = outline && liveOutline ? this.store.newestMessageSeq(sessionId) ?? undefined : undefined
+  const newestToolSeq = outline && liveOutline && lastPromptSeq !== null && rows.length > 0 ? this.store.newestToolSeq(sessionId, lastPromptSeq) ?? undefined : undefined
   const idle = outline && liveOutline ? (sessionIdle ?? this.store.getSession(sessionId)?.status === "idle") : false
-  return { rows: outline ? rows.map((row) => messageOutline(row, lastPromptSeq, { liveOutline, newestSeq, sessionIdle: idle })) : rows.map(messagePublic), hasMore }
+  return { rows: outline ? rows.map((row) => messageOutline(row, lastPromptSeq, { liveOutline, newestSeq, newestToolSeq, sessionIdle: idle })) : rows.map(messagePublic), hasMore }
 }
 
 export function historyPage(
@@ -709,8 +792,13 @@ export async function getAttachment(this: SessionServiceHost, params: Record<str
   return formatSliceResult(window, preferBinary)
 }
 
-/** r75 `file.*`: the session's folder bounds every path (`file-service.ts`). */
-export async function fileCall<T>(this: SessionServiceHost, params: Record<string, unknown>, run: (located: { path: string; name: string }) => Promise<T>): Promise<T> {
+/** r75 `file.*`: resolves session attachments, in-cwd files, and explicit verified external files (`file-service.ts`). */
+export async function fileCall<T>(
+  this: SessionServiceHost,
+  params: Record<string, unknown>,
+  run: (located: { path: string; name: string }) => Promise<T>,
+  options?: { unlimited?: boolean },
+): Promise<T> {
   const sessionId = typeof params.sessionId === "string" ? params.sessionId : ""
   const session = sessionId ? this.store.getSession(sessionId) : undefined
   if (!session) throw Object.assign(new Error("session not found"), { code: "not_found" })
@@ -726,7 +814,7 @@ export async function fileCall<T>(this: SessionServiceHost, params: Record<strin
         touched: () => message.turn_id ? this.store.turnTouchedPaths(sessionId, message.turn_id, message.seq) : [],
       }
     : undefined
-  if (!byId) return run(await this.files.locate(await this.fileRoot(session), sessionId, params, undefined, reply))
+  if (!byId) return run(await this.files.locate(await this.fileRoot(session), sessionId, params, undefined, reply, { unlimited: options?.unlimited }))
   const found = await this.savedAttachment(session, byId)
   if (!found) throw Object.assign(new Error("attachment not found"), { code: "not_found" })
   return run(await this.files.locate(found.cwd, sessionId, params, found.attachment))
@@ -771,11 +859,14 @@ export async function previewTurnSlice(
     throw Object.assign(new Error("sessionId, turnId, path and side required"), { code: "invalid" })
   }
   const variant = params.variant === "screen" ? "screen" : "original"
+  const isRunning = this.runningTurns.get(sessionId)?.turnId === turnId
   const cacheKey = `${sessionId}\0${turnId}\0${side}\0${path}\0${variant}`
   const now = Date.now()
-  const cached = getCachedPreview(cacheKey, now)
-  if (cached) {
-    return sliceBinaryOrBase64(cached.data, params.offset, params.length, cached.version, preferBinary)
+  if (!isRunning) {
+    const cached = getCachedPreview(cacheKey, now)
+    if (cached) {
+      return sliceBinaryOrBase64(cached.data, params.offset, params.length, cached.version, preferBinary)
+    }
   }
   const file = await this.readTurnPreview(sessionId, turnId, path, side, signal)
   if (!file) throw Object.assign(new Error("not found"), { code: "not_found" })
@@ -785,7 +876,9 @@ export async function previewTurnSlice(
   const version = isWorkerPoolEnabled() && data.byteLength >= 64 * 1024
     ? await sharedCpuPool().sha256Hex(data, { signal })
     : createHash("sha256").update(data).digest("hex")
-  setCachedPreview(cacheKey, { data, version, at: Date.now() }, Date.now())
+  if (!isRunning && this.runningTurns.get(sessionId)?.turnId !== turnId) {
+    setCachedPreview(cacheKey, { data, version, at: Date.now() }, Date.now())
+  }
   return sliceBinaryOrBase64(data, params.offset, params.length, version, preferBinary)
 }
 
@@ -805,6 +898,11 @@ export function searchSession(this: SessionServiceHost, sessionId: string, param
   })
 }
 
+/** Opens a verified original file handle for LAN HTTP Range streaming (`GET`/`HEAD /v1/sessions/:id/file`). */
+export async function openLanFile(this: SessionServiceHost, sessionId: string, params: Record<string, unknown>) {
+  return this.fileCall({ ...params, sessionId }, (located) => this.files.openStream(located), { unlimited: true })
+}
+
 /** Bytes for `GET /v1/sessions/:id/attachments/:attachmentId`. Null when the session or id is unknown. */
 export async function readAttachment(this: SessionServiceHost, sessionId: string, attachmentId: string): Promise<{ data: Uint8Array; mediaType: string } | null> {
   const session = this.store.getSession(sessionId)
@@ -819,6 +917,12 @@ export async function readAttachment(this: SessionServiceHost, sessionId: string
 /** Bytes for `GET /v1/sessions/:id/turns/:turnId/preview?path=&side=`. Null when there is no such picture. */
 export async function readTurnPreview(this: SessionServiceHost, sessionId: string, turnId: string, path: string, side: string, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string } | null> {
   if (side !== "before" && side !== "after") return null
+  const running = this.runningTurns.get(sessionId)
+  if (running?.turnId === turnId) {
+    const provisional = await this.provisionalChanges(sessionId, running).catch(() => undefined)
+    signal?.throwIfAborted()
+    if (provisional) return snapshotImage(provisional, path, side, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, signal)
+  }
   await this.turnSettled(sessionId, turnId)
   signal?.throwIfAborted()
   const changes = this.store.getTurnChanges(turnId)

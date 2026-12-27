@@ -5,7 +5,7 @@ import { AlertLadder, liveAlertKind, liveAlertText } from "./live-alerts"
 describe("lock-screen alert text", () => {
   test("a reported language maps to one the app ships; old phones' zh / en still work", () => {
     expect(["zh", "zh-Hans", "zh-Hant", "zh-TW", "en", "en-GB", "de", "de-AT", "ja", "es", "es-MX", "es-419", "pt-BR", "", undefined].map(appLocale)).toEqual([
-      "zh-Hans", "zh-Hans", "zh-Hant", "zh-Hant", "en", "en", "de", "de", "ja", "es-419", "es-419", "es-419", "en", "zh-Hans", "zh-Hans",
+      "zh-Hans", "zh-Hans", "zh-Hant", "zh-Hant", "en", "en", "de", "de", "ja", "es-419", "es-419", "es-419", "en", "en", "en",
     ])
   })
 

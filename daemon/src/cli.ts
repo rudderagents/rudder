@@ -37,7 +37,7 @@ import { attach, terminalRun } from "./handoff/attach-cli"
 import { type PairEvent, printableName } from "./pair-events"
 import { cleanDeviceName } from "./pair"
 import { clockTime, loginBanner, PairEventPrinter, pairBanner, style, supportsServiceCommands, type TerminalLocale, terminalLocale } from "./qr"
-import { Store } from "./store"
+import { Store, type DuplicateAudibleRow, type NotificationAuditRow } from "./store"
 import { SUPPORTED_LAUNCHER_ABI } from "./update/launcher-env"
 
 const serviceFallback = {
@@ -83,9 +83,9 @@ export function usageFor(platform: NodeJS.Platform = process.platform, locale: T
   const service = serviceUsage(platform, locale)
   const channel = isWindows(platform) ? "RUDDER_HOME\\rudder-local.json" : "RUDDER_HOME/rudder.sock"
   const platformOptions = platform === "darwin"
-    ? { en: `RUDDER_LAUNCHD_LABEL overrides the label ${DEFAULT_LABEL}.\nRUDDER_UPDATE_CHECK=off disables the Homebrew update check.`,
-        zh: `RUDDER_LAUNCHD_LABEL 覆盖服务标签 ${DEFAULT_LABEL}。\nRUDDER_UPDATE_CHECK=off 关闭 Homebrew 更新检查。`,
-        "zh-Hant": `RUDDER_LAUNCHD_LABEL 覆寫服務標籤 ${DEFAULT_LABEL}。\nRUDDER_UPDATE_CHECK=off 關閉 Homebrew 更新檢查。` }
+    ? { en: `RUDDER_LAUNCHD_LABEL overrides the label ${DEFAULT_LABEL}.`,
+        zh: `RUDDER_LAUNCHD_LABEL 覆盖服务标签 ${DEFAULT_LABEL}。`,
+        "zh-Hant": `RUDDER_LAUNCHD_LABEL 覆寫服務標籤 ${DEFAULT_LABEL}。` }
     : isWindows(platform)
       ? { en: "RUDDER_TASK_NAME overrides the task name Rudder.", zh: "RUDDER_TASK_NAME 覆盖默认任务名 Rudder。", "zh-Hant": "RUDDER_TASK_NAME 覆寫預設工作名稱 Rudder。" }
       : serviceFallback
@@ -96,6 +96,7 @@ export function usageFor(platform: NodeJS.Platform = process.platform, locale: T
                       --json prints one line {url, expiresAt, machine} without opening a window
   devices             list paired devices: id, name, when paired, last seen
   devices revoke X    revoke the device with name or id X; it must pair again
+  pushes [--last N]   show recent push routing decisions and duplicate-audible alerts (default 30)
   attach ID [--now]   continue the phone session ID here with claude (macOS and Linux); returns to the phone on exit
                       --now stops the current phone turn first
   relay on|off|status save or inspect the official relay mode. The default is on.
@@ -113,18 +114,20 @@ From a source checkout, run bun run src/main.ts [command] in rudderd/.
 RUDDER_PORT, RUDDER_HOST, RUDDER_HOME and RUDDER_TLS=0 configure the daemon.
 Pairing and device commands use ${channel}; run them with the same user and RUDDER_HOME.
 RUDDER_PUSH_GATEWAY=off disables lock-screen pushes.
+RUDDER_UPDATE_CHECK=off disables update checks.
 ${platformOptions.en}`,
     zh: `用法：rudder [command]
   (none)              在当前终端运行 rudder 并显示配对二维码
   pair [--json]       打开配对窗口 10 分钟并显示新二维码，附近手机可用 6 位配对码连接
                       --json 单行输出 {url, expiresAt, machine}，不打开配对窗口
-  devices             列出已配对设备的 ID、名称、配对时间和最近在线时间
+  devices             列出已配对设备的 ID、名称、配对时间和最近连接时间
   devices revoke X    移除名称或 ID 为 X 的设备，该设备需要重新配对
+  pushes [--last N]   查看最近的推送决策审计与重复响铃告警（默认 30 条）
   attach ID [--now]   用 claude 在终端继续手机会话 ID（macOS 和 Linux），退出后交回手机
                       --now 先停止手机上当前轮次
   relay on|off|status 保存或查看官方中继设置。默认开启。
                       守护进程启动时，RUDDER_RELAY 会覆盖已保存的设置。
-  approval on|off|status 开启、关闭或查看账号设备连接需已配对设备批准
+  approval on|off|status 开启、关闭或查看账号设备连接的审批要求
   diagnose [DIR]      检查原生 Agent 的 MCP 和 hook 配置，无需运行模型任务
   login [-y|--yes]    用已登录的设备将此电脑加入 Rudder 账号
                       如有需要会在当前终端启动 rudder；--yes 跳过换绑确认
@@ -137,6 +140,7 @@ ${service}  --version           显示版本
 RUDDER_PORT、RUDDER_HOST、RUDDER_HOME 和 RUDDER_TLS=0 用于配置守护进程。
 配对和设备命令使用 ${channel}，请用相同用户及相同 RUDDER_HOME 运行。
 RUDDER_PUSH_GATEWAY=off 关闭锁屏推送。
+RUDDER_UPDATE_CHECK=off 关闭更新检查。
 ${platformOptions.zh}`,
     "zh-Hant": `用法：rudder [command]
   (none)              在目前的終端機執行 rudder 並顯示配對 QR Code
@@ -144,23 +148,25 @@ ${platformOptions.zh}`,
                       --json 單行輸出 {url, expiresAt, machine}，不開啟配對視窗
   devices             列出已配對裝置的 ID、名稱、配對時間和最近連線時間
   devices revoke X    移除名稱或 ID 為 X 的裝置，該裝置需要重新配對
+  pushes [--last N]   查看最近的推播決策稽核與重複響鈴警示（預設 30 筆）
   attach ID [--now]   用 claude 在終端機繼續手機對話 ID（macOS 與 Linux），結束後交回手機
                       --now 先停止手機上的目前輪次
   relay on|off|status 儲存或查看官方中繼設定。預設開啟。
                       常駐程序啟動時，RUDDER_RELAY 會覆寫已儲存的設定。
-  approval on|off|status 開啟、關閉或查看帳號裝置連線需已配對裝置核准
-  diagnose [DIR]      檢查原生 Agent 的 MCP 和 hook 設定，無需執行模型工作
+  approval on|off|status 開啟、關閉或查看帳號裝置連線的核准要求
+  diagnose [DIR]      檢查原生 Agent 的 MCP 和 hook 設定，無需執行模型任務
   login [-y|--yes]    用已登入的裝置將這部電腦加入 Rudder 帳號
                       如有需要會在目前的終端機啟動 rudder；--yes 略過變更帳號的確認
   logout [-y|--yes] [--local]
                       將電腦移出 Rudder 帳號；掃描 QR Code 或輸入配對碼的裝置仍可連線
-                      --local 不連線帳號服務，僅清除本機帳號狀態
+                      --local 略過帳號服務，僅清除本機帳號狀態
 ${service}  --version           顯示版本
   help                顯示說明
 從原始碼執行時，在 rudderd/ 執行 bun run src/main.ts [command]。
 RUDDER_PORT、RUDDER_HOST、RUDDER_HOME 和 RUDDER_TLS=0 用於設定常駐程序。
 配對及裝置指令使用 ${channel}，請使用相同使用者及相同 RUDDER_HOME 執行。
 RUDDER_PUSH_GATEWAY=off 關閉鎖定畫面的推播。
+RUDDER_UPDATE_CHECK=off 關閉更新檢查。
 ${platformOptions["zh-Hant"]}`,
   }
   return help[locale]
@@ -177,6 +183,7 @@ export type CliCommand =
   | { kind: "pair"; json: boolean }
   | { kind: "devices" }
   | { kind: "revoke"; target: string }
+  | { kind: "pushes"; limit: number }
   | { kind: "attach"; target: string; now: boolean }
   | { kind: "relay"; mode: "on" | "off" | "status" }
   | { kind: "approval"; mode: "on" | "off" | "status" }
@@ -220,6 +227,24 @@ export function parseCli(argv: string[]): CliCommand {
       if (sub !== "revoke") throw new UsageError(`unknown devices command: ${sub}`)
       if (!target || extra.length > 0) throw new UsageError("devices revoke takes one name or id")
       return { kind: "revoke", target }
+    }
+    case "pushes": {
+      let limit = 30
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i]!
+        if (arg === "--last") {
+          const raw = rest[i + 1]
+          const parsed = Number(raw)
+          if (!raw || !Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+            throw new UsageError("pushes --last requires an integer between 1 and 200")
+          }
+          limit = parsed
+          i += 1
+          continue
+        }
+        throw new UsageError(`unknown option for pushes: ${arg}`)
+      }
+      return { kind: "pushes", limit }
     }
     case "attach": {
       const now = rest.includes("--now")
@@ -889,6 +914,75 @@ export async function listDevices(deps: DevicesDeps): Promise<number> {
   }
 }
 
+export function pushAuditLines(entries: NotificationAuditRow[]): string[] {
+  return entries.map((entry) => {
+    const at = new Date(entry.created_at).toISOString().replace("T", " ").slice(0, 19)
+    const dev = entry.device_id ? entry.device_id.slice(0, 8) : "-"
+    const sess = entry.session_id ? entry.session_id.slice(0, 8) : "-"
+    const evt = entry.event_id ? entry.event_id.slice(0, 16) : "-"
+    const gw = entry.gateway_status ? ` gw=${entry.gateway_status}` : ""
+    return `  ${at}  ${entry.kind.padEnd(10)}  ${entry.channel.padEnd(16)}  ${entry.decision.padEnd(28)}  dev=${dev} ep=${entry.endpoint_hash} s=${sess} ev=${evt} (${entry.reason})${gw}`
+  })
+}
+
+/** `rudder pushes [--last N]`: from the running daemon, or straight from the db when none runs. */
+export async function listPushes(deps: DevicesDeps, limit = 30): Promise<number> {
+  const cap = Math.max(1, Math.min(200, Math.floor(limit)))
+  try {
+    const answer = await deps.request("GET", `/local/pushes?limit=${cap}`)
+    let entries: NotificationAuditRow[]
+    let duplicates: DuplicateAudibleRow[]
+    let snapshot = ""
+    if (answer !== null) {
+      if (answer.status !== 200) throw new CliError(`the daemon answered ${answer.status}`)
+      const body = (answer.body ?? {}) as { entries?: unknown; duplicates?: unknown }
+      if (!Array.isArray(body.entries)) throw new CliError("the daemon did not return a push audit list")
+      entries = body.entries as NotificationAuditRow[]
+      duplicates = Array.isArray(body.duplicates) ? (body.duplicates as DuplicateAudibleRow[]) : []
+    } else {
+      if (await deps.portAnswers()) throw await notRunning(deps)
+      const store = deps.openStore()
+      try {
+        entries = store ? store.notificationAudit.listRecent(cap) : []
+        duplicates = store ? store.notificationAudit.listDuplicateAudibles(cap) : []
+      } finally {
+        store?.close()
+      }
+      snapshot = { en: " (offline database)", zh: "（离线记录）", "zh-Hant": "（離線記錄）" }[deps.locale]
+    }
+    if (entries.length === 0) {
+      deps.out({
+        en: `No push audit entries${snapshot}.`,
+        zh: `暂无推送审计记录${snapshot}。`,
+        "zh-Hant": `尚無推播稽核記錄${snapshot}。`,
+      }[deps.locale])
+      return 0
+    }
+    deps.out({
+      en: `Recent ${entries.length} push audit ${entries.length === 1 ? "entry" : "entries"}${snapshot}:`,
+      zh: `最近 ${entries.length} 条推送审计记录${snapshot}：`,
+      "zh-Hant": `最近 ${entries.length} 筆推播稽核記錄${snapshot}：`,
+    }[deps.locale])
+    for (const line of pushAuditLines(entries)) deps.out(line)
+    if (duplicates.length > 0) {
+      deps.out({
+        en: `Warning: ${duplicates.length} duplicate audible event(s) detected: ${duplicates.map((d) => `${d.event_id}@${d.endpoint_hash}x${d.audible_count}`).join(", ")}`,
+        zh: `警告：检测到 ${duplicates.length} 起重复响铃事件：${duplicates.map((d) => `${d.event_id}@${d.endpoint_hash}x${d.audible_count}`).join(", ")}`,
+        "zh-Hant": `警告：偵測到 ${duplicates.length} 起重複響鈴事件：${duplicates.map((d) => `${d.event_id}@${d.endpoint_hash}x${d.audible_count}`).join(", ")}`,
+      }[deps.locale])
+    } else {
+      deps.out({
+        en: "No duplicate audible events detected.",
+        zh: "未检测到重复响铃事件。",
+        "zh-Hant": "未偵測到重複響鈴事件。",
+      }[deps.locale])
+    }
+    return 0
+  } catch (error) {
+    return failed(deps, "pushes", error)
+  }
+}
+
 /** `rudder devices revoke <name|id>`: the daemon closes its sockets with 4001 and deletes its key. */
 export async function revokeDevice(deps: DevicesDeps, target: string): Promise<number> {
   try {
@@ -1021,9 +1115,9 @@ export async function runCli(argv: string[], platform: NodeJS.Platform = process
       }
       if (!running) return null
       deps.out({
-        en: "rudder is already running (installed, or in another terminal); here is a fresh pairing code.",
-        zh: "rudder 已在运行（可能已安装为后台服务或在其他终端运行），这是新的配对码。",
-        "zh-Hant": "rudder 已在執行（可能已安裝為背景服務或在其他終端機執行），這是新的配對碼。",
+        en: "Rudder is already running (as a background service or in another terminal). Showing a fresh pairing QR code.",
+        zh: "Rudder 已在运行（可能已安装为后台服务或在其他终端运行），以下为新的配对二维码。",
+        "zh-Hant": "Rudder 已在執行（可能已安裝為背景服務或在其他終端機執行），以下為新的配對 QR Code。",
       }[locale])
       return pair(deps, { json: false, style: "run" })
     }
@@ -1059,6 +1153,8 @@ export async function runCli(argv: string[], platform: NodeJS.Platform = process
       return pair(defaultDevicesDeps(platform), { json: command.json })
     case "devices":
       return listDevices(defaultDevicesDeps(platform))
+    case "pushes":
+      return listPushes(defaultDevicesDeps(platform), command.limit)
     case "revoke":
       return revokeDevice(defaultDevicesDeps(platform), command.target)
     case "relay":

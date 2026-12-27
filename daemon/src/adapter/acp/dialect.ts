@@ -71,6 +71,8 @@ export type AcpDialectInstance = {
   onPromptError?: (conn: Connection, session: LiveSession, turn: Turn, error: unknown) => Promise<void>
   afterPromptReturn?: (conn: Connection, session: LiveSession, turn: Turn, result: Json | undefined, cancelGraceMs: number) => Promise<void>
   cleanupTurn?: (turn: Turn) => void
+  listLocalCommands?: (cwd: string) => Promise<AgentCommand[] | undefined>
+  clearLocalCommandCache?: () => void
   extraPromptUsage?: (result: Json | undefined) => TurnUsage | undefined
   validateTurnResult?: (stopReason: string, turn: Turn, label: string) => void
   listExternalFallback?: (

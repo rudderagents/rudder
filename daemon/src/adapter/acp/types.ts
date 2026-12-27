@@ -144,6 +144,7 @@ export type Turn = {
   // `usage_update.cost` (USD) as last reported this turn: the session's cumulative amount.
   costTotalUsd?: number
   compactionId?: string
+  compactionTrigger?: "auto" | "manual"
   withdraw: AbortController
   background: BackgroundTracker
   paused: boolean
@@ -178,6 +179,7 @@ export type Turn = {
 export type LiveSession = {
   owner?: TurnExecutionIdentity
   id: string
+  cwd?: string
   // session/load replays history as updates; they are not new messages.
   loading: boolean
   modes: string[]
@@ -542,8 +544,21 @@ export function onPlan(turn: Turn, update: Json) {
   turn.ctx.emit({ type: "plan", id: turn.planId, entries })
 }
 
+export function closeCompaction(turn: Turn): void {
+  if (!turn.compactionId) return
+  turn.ctx.emit({
+    type: "compaction",
+    id: turn.compactionId,
+    state: "done",
+    trigger: turn.compactionTrigger ?? "auto",
+  })
+  turn.compactionId = undefined
+  turn.compactionTrigger = undefined
+}
+
 export function endTurn(turn: Turn, dialect?: AcpDialect) {
   closeThought(turn)
+  closeCompaction(turn)
   turnToolThrottles.get(turn)?.dispose()
   turnToolThrottles.delete(turn)
   for (const [callId, entry] of turn.tools) {
@@ -671,5 +686,10 @@ export function availableCommand(value: unknown): AgentCommand[] {
   const name = str(command.name)
   if (!name) return []
   const description = str(command.description)
-  return [{ name, insert: `/${name}`, kind: "command", description: description || undefined, source: "agent" }]
+  const meta = obj(command._meta)
+  const commandType = (str(meta.commandType) || str(command.kind)).toLowerCase()
+  const kind: AgentCommand["kind"] = commandType === "skill" ? "skill" : "command"
+  const rawSource = str(command.source) || str(meta.source)
+  const source = rawSource === "project" || rawSource === "user" || (rawSource.startsWith("plugin:") && rawSource.length > "plugin:".length) ? rawSource : "agent"
+  return [{ name, insert: `/${name}`, kind, description: description || undefined, source }]
 }

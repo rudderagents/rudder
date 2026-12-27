@@ -4,7 +4,9 @@ import {
   checkNotifyPolicyInvariants,
   createNotifyPolicyFsmState,
   DONE_WINDOW_MS,
+  hasRecentOtherDoneInWindow,
   previewNotifyPolicyTurnEnded,
+  recordNotifyPolicyAudibleDone,
   stepNotifyPolicyTurnEnded,
 } from "./notify-policy-fsm"
 
@@ -99,5 +101,14 @@ describe("NotifyPolicyFsm deterministic simulation", () => {
 
   test("same seed replays identically", () => {
     expect(runNotifyPolicySeed(1337, 100)).toEqual(runNotifyPolicySeed(1337, 100))
+  })
+
+  test("recordNotifyPolicyAudibleDone and hasRecentOtherDoneInWindow respect DONE_WINDOW_MS", () => {
+    const state = createNotifyPolicyFsmState()
+    recordNotifyPolicyAudibleDone(state, DONE_WINDOW_MS, { endpointKey: "ep-a", sessionId: "s-1", title: "One", nowMs: 5_000 }, () => "win-1")
+    expect(hasRecentOtherDoneInWindow(state, DONE_WINDOW_MS, "ep-a", "s-2", 5_000 + DONE_WINDOW_MS - 1)).toBe(true)
+    expect(hasRecentOtherDoneInWindow(state, DONE_WINDOW_MS, "ep-a", "s-1", 5_000 + 100)).toBe(false)
+    expect(hasRecentOtherDoneInWindow(state, DONE_WINDOW_MS, "ep-a", "s-2", 5_000 + DONE_WINDOW_MS)).toBe(false)
+    expect(checkNotifyPolicyInvariants(state)).toEqual([])
   })
 })

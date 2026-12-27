@@ -1,32 +1,47 @@
 import type { DomainEvent } from "../events/domain-bus"
 import type { NotifyPolicy } from "../notify-policy"
-import { SELF_DEVICE_KIND } from "../pair"
-import { dedupDevicesByEndpoint } from "../push"
 import type { Store } from "../store"
 import type { CoverageLedger } from "./coverage"
 import { buildTurnEndPushPayload } from "./live-card-projection"
-import { coveredEndpoints, type PushSender, pushUncovered, sendTurnFinishedForDevice } from "./push-helpers"
+import type { NotificationArbiter } from "./notification-arbiter"
+import { type PushSender, sendTurnFinishedForDevice } from "./push-helpers"
 
 export type NotifyProjectionDeps = {
   push: PushSender
   notifyPolicy: NotifyPolicy
   store: Store
   coverage: CoverageLedger
+  arbiter: NotificationArbiter
 }
 
 export function createNotifyProjection(deps: NotifyProjectionDeps): (event: DomainEvent) => void {
-  const { push, notifyPolicy, store, coverage } = deps
+  const { push, notifyPolicy, store, coverage, arbiter } = deps
 
   return (event) => {
     switch (event.type) {
-      case "permission.requested": {
-        const covered = coverage.take(event.seq)
-        pushUncovered(store, push, event.pushPayload, covered)
-        return
-      }
+      case "permission.requested":
       case "question.requested": {
         const covered = coverage.take(event.seq)
-        pushUncovered(store, push, event.pushPayload, covered)
+        const targets = arbiter.resolveWaitTargets(covered)
+        if (targets === "all") {
+          push(event.pushPayload)
+          return
+        }
+        if (targets.length === 0) return
+        const allowedKeys = new Set(targets.map((device) => device.session_key))
+        push(event.pushPayload, { includeDevice: (key) => allowedKeys.has(key) })
+        for (const device of targets) {
+          arbiter.audit({
+            eventId: event.pushPayload.eventId ?? event.requestId,
+            sessionId: event.sessionId,
+            deviceId: device.id,
+            endpointKey: device.push_endpoint ?? device.session_key,
+            kind: event.pushPayload.kind,
+            channel: "push",
+            decision: "push_alert",
+            reason: "uncovered_wait",
+          })
+        }
         return
       }
       case "turn.limit_resumed": {
@@ -49,16 +64,12 @@ export function createNotifyProjection(deps: NotifyProjectionDeps): (event: Doma
         const covered = coverage.take(event.seq)
         if (!event.push) return
         const payload = buildTurnEndPushPayload(event.sessionId, event.push)
-        const send = (deviceKey?: string) => sendTurnFinishedForDevice(store, notifyPolicy, push, payload, deviceKey)
-        const coveredEps = coveredEndpoints(store, covered)
-        const eligible = store.listDevices().filter((device) => device.push_token && device.kind !== SELF_DEVICE_KIND)
-        const phones = dedupDevicesByEndpoint(eligible)
-        // Keep emitting a logical notice when there is no phone to deliver it to.
-        if (eligible.length === 0 && !covered?.size) send()
-        for (const phone of phones) {
-          if (covered?.has(phone.session_key)) continue
-          if (phone.push_endpoint && coveredEps.has(phone.push_endpoint)) continue
-          send(phone.session_key)
+        const targets = arbiter.resolveTurnFinishedTargets(payload, covered)
+        for (const target of targets) {
+          sendTurnFinishedForDevice(store, notifyPolicy, push, payload, target.deviceKey, {
+            arbiter,
+            endpointKey: target.endpointKey,
+          })
         }
       }
     }

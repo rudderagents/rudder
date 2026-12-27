@@ -111,7 +111,7 @@ test("important and critical push titles match all 8 app locales", async () => {
     de: { important: "Wichtiges Update für „mac-studio“", critical: "„mac-studio“ benötigt ein Update" },
     fr: { important: "Mise à jour importante pour « mac-studio »", critical: "« mac-studio » doit être mis à jour" },
     ja: { important: "「mac-studio」の重要なアップデート", critical: "「mac-studio」の更新が必要です" },
-    ko: { important: "“mac-studio” 중요 업데이트", critical: "“mac-studio” 업데이트가 필요합니다" },
+    ko: { important: "“mac-studio” 중요 업데이트", critical: "“mac-studio” 업데이트가 필요해요" },
     "es-419": { important: "Actualización importante para «mac-studio»", critical: "«mac-studio» necesita una actualización" },
   }
   const r = rig(APP_LOCALES.map((locale) => ({ id: locale, locale })))

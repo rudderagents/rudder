@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { Database } from "bun:sqlite"
 import { createFakeAdapter } from "./adapter/fake"
 import { RESUME_PROMPT, SessionService } from "./session-service"
-import { messagePublic, NOTICE_PAYLOAD, previewText, sessionPublic, Store, type MessageRow } from "./store"
+import { messagePublic, NOTICE_PAYLOAD, previewText, SchemaTooNewError, sessionPublic, Store, type MessageRow } from "./store"
 
 function message(sessionId: string, overrides: Partial<MessageRow> = {}) {
   return {
@@ -1007,17 +1007,15 @@ describe("push_scope and push_endpoint deduplication", () => {
   })
 })
 
-test("store writes meta.schema_epoch = 0 once and keeps an existing value", () => {
+test("store writes meta.schema_epoch = 0 once and refuses newer schema epochs", () => {
   const root = mkdtempSync(join(tmpdir(), "rudder-schema-epoch-"))
   const path = join(root, "store.sqlite")
   try {
-    let store = new Store(path)
+    const store = new Store(path)
     expect(store.schemaEpoch()).toBe(0)
     store.setMeta("schema_epoch", "3")
     store.db.close()
-    store = new Store(path)
-    expect(store.schemaEpoch()).toBe(3)
-    store.db.close()
+    expect(() => new Store(path)).toThrow(SchemaTooNewError)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1071,5 +1069,87 @@ test("migrateSync rebuilds drifted sync triggers at user_version >= 1", () => {
     store.db.close()
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("notification_audit records duplicates, enforces retention and 2000-row cap", () => {
+  const store = new Store(":memory:")
+  try {
+    const base = 1_700_000_000_000
+    const first = store.notificationAudit.record({
+      createdAt: base,
+      eventId: "ev-1",
+      sessionId: "s-1",
+      deviceId: "d-1",
+      endpointKey: "ep-1",
+      kind: "done",
+      channel: "liveactivity",
+      decision: "live_alert",
+      reason: "200:liveactivity",
+    })
+    expect(first.duplicateAudible).toBe(false)
+    const second = store.notificationAudit.record({
+      createdAt: base + 10,
+      eventId: "ev-1",
+      sessionId: "s-1",
+      deviceId: "d-1",
+      endpointKey: "ep-1",
+      kind: "done",
+      channel: "push",
+      decision: "push_alert",
+      reason: "ordinary_banner",
+    })
+    expect(second.duplicateAudible).toBe(true)
+    store.notificationAudit.updateGatewayStatus(first.id, "200:ok")
+    expect(store.notificationAudit.listRecent(10).find((r) => r.id === first.id)?.gateway_status).toBe("200:ok")
+    expect(store.notificationAudit.listDuplicateAudibles(10)).toHaveLength(1)
+
+    for (let i = 0; i < 2050; i += 1) {
+      store.notificationAudit.record({
+        createdAt: base + 1000 + i,
+        endpointKey: "ep-cap",
+        kind: "done",
+        channel: "liveactivity",
+        decision: "absorbed_card_done",
+        reason: "cap",
+      })
+    }
+    store.notificationAudit.prune(base + 5000)
+    const count = (store.db.query("SELECT COUNT(*) AS n FROM notification_audit").get() as { n: number }).n
+    expect(count).toBe(2000)
+
+    store.notificationAudit.prune(base + 8 * 24 * 60 * 60_000)
+    const afterAge = (store.db.query("SELECT COUNT(*) AS n FROM notification_audit").get() as { n: number }).n
+    expect(afterAge).toBe(0)
+  } finally {
+    store.close()
+  }
+})
+
+test("claimDeviceIdentity clears conflicting phone rows across envs while preserving watches", () => {
+  const store = new Store(":memory:")
+  try {
+    store.putDevice({ id: "old-phone", session_key: "k1", name: "Old", created_at: 1, push_token: "t1", kind: "phone", device_identity: "id-shared" })
+    store.setDevicePushEndpoint("old-phone", "t1", "ep-sandbox", "claim")
+    store.setDeviceLiveStart("k1", { token: "aa".repeat(32), accountId: "a", locale: "zh-Hans", keepSeconds: 900 })
+    store.putDevice({ id: "new-phone", session_key: "k2", name: "New", created_at: 2, push_token: "t2", kind: "phone", device_identity: null })
+    store.putDevice({ id: "watch", session_key: "k3", name: "Watch", created_at: 3, push_token: "tw", kind: "watch", device_identity: "id-shared" })
+
+    const conflicts = store.claimDeviceIdentity("new-phone", "id-shared")
+    expect(conflicts.map((d) => d.id)).toEqual(["old-phone"])
+    expect(store.deviceById("old-phone")?.push_token).toBeNull()
+    expect(store.deviceById("old-phone")?.live_start).toBeNull()
+    expect(store.deviceById("old-phone")?.push_endpoint).toBeNull()
+    expect(store.deviceById("new-phone")?.device_identity).toBe("id-shared")
+    expect(store.deviceById("watch")?.push_token).toBe("tw")
+
+    // Watch invited by old-phone is reparented to new-phone so Watch `done` suppression keeps working.
+    store.putDevice({ id: "watch-inv", session_key: "k4", name: "WatchInv", created_at: 4, push_token: "tw2", kind: "watch", invited_by: "old-phone" })
+    store.db.query("UPDATE devices SET push_token = 't1b' WHERE id = 'old-phone'").run()
+    store.invalidateDevicesCache()
+    store.claimDeviceIdentity("new-phone", "id-shared")
+    expect(store.deviceById("watch-inv")?.invited_by).toBe("new-phone")
+  } finally {
+    store.close()
   }
 })

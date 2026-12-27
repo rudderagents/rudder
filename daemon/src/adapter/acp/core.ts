@@ -1,8 +1,10 @@
 import type { TurnExecutionIdentity } from "../../turn-termination"
-import { stat } from "node:fs/promises"
+import { realpath, stat } from "node:fs/promises"
 import { homedir } from "node:os"
+import { resolve } from "node:path"
 import { normalizePlanEntries, normalizeToolEvent } from "../../cards/process-normalizer"
 import { withCarryOver } from "../../carry-over"
+import { mergeAgentCommands } from "../../commands"
 import { copyError, copyOf, phoneCopy } from "../../phone-copy"
 import { existsWithin } from "../../workspace"
 import { AgentError, classifyAgentFailure, loginCommand } from "../agent-error"
@@ -167,6 +169,9 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
   const processes = new Set<Rpc>()
   const sessionOf = new Map<string, string>()
   const commandsByConnection = new WeakMap<Map<string, LiveSession>, Map<string, AgentCommand[]>>()
+  const COMMANDS_BY_CWD_MAX = 64
+  const commandsByCwd = new Map<string, AgentCommand[]>()
+  let commandsSink: ((commands: AgentCommand[], cwd?: string) => void) | undefined
   type ReplayCapture = { frames: ReplayFrame[]; bytes: number }
   const REPLAY_CAPTURE_MAX_FRAMES = 5_000
   const REPLAY_CAPTURE_MAX_BYTES = 16 * 1024 * 1024
@@ -876,6 +881,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (ctx.nativeId) await conn.closingSessions.get(ctx.nativeId)
     const live = ctx.nativeId ? conn.sessions.get(ctx.nativeId) : undefined
     if (live) {
+      if (!live.cwd) live.cwd = ctx.cwd
       if (ctx.executionIdentity && !live.turn) live.owner = { ...ctx.executionIdentity, nativeSessionId: live.id }
       return live
     }
@@ -896,10 +902,13 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       const mcpServers = attachment?.acpMcpServer ? [attachment.acpMcpServer] : []
       if (ctx.nativeId && method) {
         const session = blankSession(ctx.nativeId, true)
+        session.cwd = ctx.cwd
         session.reopened = true
         session.owner = ctx.executionIdentity ? { ...ctx.executionIdentity, nativeSessionId: session.id } : undefined
-        conn.sessions.set(session.id, session)
-        try {
+          conn.sessions.set(session.id, session)
+          const early = commandsByConnection.get(conn.sessions)?.get(session.id)
+          if (early) noteCommands(early, ctx.cwd)
+          try {
           const params = { sessionId: session.id, cwd: ctx.cwd, mcpServers }
           let result: Json
           try {
@@ -941,11 +950,14 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
           const id = str(forked.sessionId)
           if (id) {
             const session = blankSession(id, false)
+            session.cwd = ctx.cwd
             session.forked = true
             absorbSession(session, forked)
             if (attachment) session.upstreamAttachment = attachment
             committed = true
             conn.sessions.set(id, session)
+            const early = commandsByConnection.get(conn.sessions)?.get(id)
+            if (early) noteCommands(early, ctx.cwd)
             return session
           }
         } catch (error) {
@@ -956,11 +968,14 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       const id = str(result.sessionId)
       if (!id) throw new Error(`${label} session/new returned no sessionId`)
       const session = blankSession(id, false)
+      session.cwd = ctx.cwd
       absorbSession(session, result)
       recordDefaultModel(Array.isArray(result.configOptions) ? result.configOptions : undefined, obj(result.models))
       if (attachment) session.upstreamAttachment = attachment
       committed = true
       conn.sessions.set(id, session)
+      const early = commandsByConnection.get(conn.sessions)?.get(id)
+      if (early) noteCommands(early, ctx.cwd)
       return session
     } finally {
       if (!committed) await disposeUpstreamAttachment(attachment)
@@ -1251,6 +1266,19 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     }
   }
 
+  function noteCommands(list: AgentCommand[], cwd: string | undefined) {
+    if (cwd) {
+      const cwdKey = resolve(cwd)
+      commandsByCwd.delete(cwdKey)
+      commandsByCwd.set(cwdKey, list)
+      if (commandsByCwd.size > COMMANDS_BY_CWD_MAX) {
+        const oldest = commandsByCwd.keys().next().value
+        if (oldest !== undefined) commandsByCwd.delete(oldest)
+      }
+    }
+    commandsSink?.(list, cwd)
+  }
+
   function onUpdate(sessions: Map<string, LiveSession>, params: Json, meta: Json = {}) {
     meta = { ...obj(params._meta), ...meta }
     const update = obj(params.update)
@@ -1266,7 +1294,13 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
           const oldest = commands.keys().next().value
           if (oldest !== undefined) commands.delete(oldest)
         }
-        commands.set(id, update.availableCommands.flatMap(parseCommand))
+        const deduped = new Map<string, AgentCommand>()
+        for (const cmd of update.availableCommands.flatMap(parseCommand)) {
+          if (!deduped.has(cmd.name)) deduped.set(cmd.name, cmd)
+        }
+        const list = [...deduped.values()]
+        commands.set(id, list)
+        noteCommands(list, sessions.get(id)?.cwd)
       }
       return
     }
@@ -1349,7 +1383,9 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     if (instance?.absorbSubagentUpdate?.(turn, update)) return
     switch (kind) {
       case "auto_compact_started": {
+        if (turn.compactionId) return
         turn.compactionId = crypto.randomUUID()
+        turn.compactionTrigger = "auto"
         const startedAt = typeof meta.agentTimestampMs === "number" ? meta.agentTimestampMs : Date.now()
         const used = typeof update.tokens_used === "number" ? update.tokens_used : undefined
         const size = typeof update.context_window === "number" ? update.context_window : undefined
@@ -1383,6 +1419,7 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
           ...(turn.context ? { contextSize: turn.context.size } : {}),
         })
         turn.compactionId = undefined
+        turn.compactionTrigger = undefined
         return
       }
       case "model_changed":
@@ -2269,11 +2306,59 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     catalogDefaultSource: "agent",
     tracksGenerationSubmission: true,
     forks: true,
+    setCommandsSink(sink) {
+      commandsSink = sink
+    },
     async listCommands(cwd, nativeId, ctx) {
-      if (!nativeId) return undefined
-      const name = poolName(ctx?.permissionMode, cwd, ctx?.sessionId)
-      const sessions = pools.get(name)?.connection?.sessions
-      return sessions?.has(nativeId) ? commandsByConnection.get(sessions)?.get(nativeId) : undefined
+      const lexCwd = resolve(cwd)
+      const realCwd = await realpath(cwd).catch(() => lexCwd)
+      const local = await instance?.listLocalCommands?.(realCwd)
+      if (nativeId) {
+        const name = poolName(ctx?.permissionMode, cwd, ctx?.sessionId)
+        const sessions = pools.get(name)?.connection?.sessions
+        const live = sessions?.has(nativeId) ? commandsByConnection.get(sessions)?.get(nativeId) : undefined
+        if (live) {
+          if (!local?.length) return live
+          const localByName = new Map(local.map((cmd) => [cmd.name, cmd]))
+          return live.map((cmd) => {
+            const meta = localByName.get(cmd.name)
+            if (!meta) return cmd
+            return {
+              ...cmd,
+              kind: meta.kind,
+              source: cmd.source !== "agent" ? cmd.source : meta.source,
+              ...(cmd.description || !meta.description ? {} : { description: meta.description }),
+            }
+          })
+        }
+        const cached = commandsByCwd.get(realCwd) ?? commandsByCwd.get(lexCwd)
+        if (local?.length) return cached?.length ? mergeAgentCommands(local, cached, { dropSecondaryProject: false }) : local
+        return cached
+      }
+      let fromLive: AgentCommand[] | undefined
+      for (const pool of pools.values()) {
+        const conn = pool.connection
+        if (!conn || conn.rpc.closed) continue
+        const map = commandsByConnection.get(conn.sessions)
+        if (!map) continue
+        for (const live of conn.sessions.values()) {
+          if (!live.cwd) continue
+          const liveLex = resolve(live.cwd)
+          if (live.cwd === cwd || liveLex === lexCwd || liveLex === realCwd) {
+            const found = map.get(live.id)
+            if (found) {
+              fromLive = found
+              break
+            }
+          }
+        }
+        if (fromLive) break
+      }
+      const fromLiveOrCwd = fromLive ?? commandsByCwd.get(realCwd) ?? commandsByCwd.get(lexCwd)
+      if (local?.length) {
+        return fromLiveOrCwd?.length ? mergeAgentCommands(local, fromLiveOrCwd, { dropSecondaryProject: false }) : local
+      }
+      return fromLiveOrCwd
     },
     async detect() {
       const found = executable ? await resolveExecutableAsync([executable]) : undefined
@@ -2335,6 +2420,8 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
       authFailure = undefined
       clearCatalogState()
       catalogStamp = ""
+      commandsByCwd.clear()
+      instance?.clearLocalCommandCache?.()
     },
     ...(instance?.limits ? { limits: instance.limits } : {}),
     credentialsChangedAt,
@@ -2698,6 +2785,8 @@ export function createAcpCoreAdapter(options: AcpAdapterOptions): AgentAdapter {
     async dispose() {
       disposing = true
       disposalEpoch++
+      commandsByCwd.clear()
+      instance?.clearLocalCommandCache?.()
       clearTimeout(idleCapTimer)
       for (const timer of idleTimers.values()) clearTimeout(timer)
       idleTimers.clear()

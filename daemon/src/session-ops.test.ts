@@ -823,6 +823,109 @@ describe("adapter forget", () => {
   })
 })
 
+describe("session.deleteMany", () => {
+  test("deletes 60 archived sessions in one SQLite transaction with monotonic versions", async () => {
+    const h = harness(createFakeAdapter())
+    const ids: string[] = []
+    for (let i = 0; i < 60; i++) {
+      const s = h.store.createSession({ agent: "fake", title: `Archived ${i}` })
+      h.store.patchSession(s.id, { archived: true })
+      h.store.insertMessage({ id: crypto.randomUUID(), session_id: s.id, kind: "text", role: "user", text: `msg ${i}`, created_at: i })
+      ids.push(s.id)
+    }
+    const kept = h.store.createSession({ agent: "fake", title: "Keep" })
+
+    const txOrig = h.store.transaction.bind(h.store)
+    let depth = 0
+    let outerSeq = 0
+    let currentOuter = 0
+    const deleteOuterTxs = new Set<number>()
+    h.store.transaction = (<T>(fn: () => T): T => {
+      const isOuter = depth === 0
+      if (isOuter) {
+        outerSeq += 1
+        currentOuter = outerSeq
+      }
+      depth += 1
+      try {
+        return txOrig(fn)
+      } finally {
+        depth -= 1
+        if (isOuter) currentOuter = 0
+      }
+    }) as typeof h.store.transaction
+    const delOrig = h.store.deleteSession.bind(h.store)
+    h.store.deleteSession = ((id: string) => {
+      expect(currentOuter).toBeGreaterThan(0)
+      deleteOuterTxs.add(currentOuter)
+      return delOrig(id)
+    }) as typeof h.store.deleteSession
+
+    const frame = await h.service.invoke("session.deleteMany", { ids: [...ids, ids[0]] }, "dm-60")
+    expect(frame.type).toBe("result")
+    expect(frame.result).toEqual({ ok: true, deleted: ids })
+    expect(deleteOuterTxs.size).toBe(1)
+
+    const removedEvents = h.events.filter((e) => e.name === "session.removed")
+    expect(removedEvents).toHaveLength(60)
+    const versions = removedEvents.map((e) => (e.payload as { version: number }).version)
+    for (let i = 1; i < versions.length; i++) {
+      expect(versions[i]!).toBeGreaterThan(versions[i - 1]!)
+    }
+    for (const id of ids) {
+      expect(h.store.getSession(id)).toBeNull()
+      expect(h.store.sessionWasDeleted(id)).toBe(true)
+      expect(h.store.listMessages(id).length).toBe(0)
+    }
+    expect(h.store.getSession(kept.id)).not.toBeNull()
+  })
+
+  test("handles mix of existing, already-deleted tombstone, unknown, and duplicate IDs", async () => {
+    const h = harness(createFakeAdapter())
+    const live = h.store.createSession({ agent: "fake", title: "Live" })
+    const alreadyGone = h.store.createSession({ agent: "fake", title: "Gone" })
+    await h.service.invoke("session.delete", { id: alreadyGone.id }, "d-one")
+    const beforeRemoved = h.events.filter((e) => e.name === "session.removed").length
+
+    const frame = await h.service.invoke(
+      "session.deleteMany",
+      { ids: [alreadyGone.id, "never-existed", live.id, live.id] },
+      "dm-mix",
+    )
+    expect(frame.type).toBe("result")
+    expect(frame.result).toEqual({ ok: true, deleted: [alreadyGone.id, live.id] })
+    const afterRemoved = h.events.filter((e) => e.name === "session.removed")
+    expect(afterRemoved.length).toBe(beforeRemoved + 1)
+    expect(h.store.getSession(live.id)).toBeNull()
+  })
+
+  test("rejects whole batch with busy and leaks no mutation lock when one session is mutating", async () => {
+    const h = harness(createFakeAdapter())
+    const a = h.store.createSession({ agent: "fake", title: "A" })
+    const b = h.store.createSession({ agent: "fake", title: "B" })
+    const mutations = (h.service as unknown as { ctx: { sessionMutations: Map<string, symbol> } }).ctx.sessionMutations
+    mutations.set(b.id, Symbol("busy"))
+
+    const frame = await h.service.invoke("session.deleteMany", { ids: [b.id, a.id] }, "dm-busy")
+    expect(frame.type).toBe("error")
+    expect(frame.error?.code).toBe("busy")
+    expect(mutations.has(a.id)).toBe(false)
+    expect(h.store.getSession(a.id)).not.toBeNull()
+    expect(h.store.getSession(b.id)).not.toBeNull()
+    mutations.delete(b.id)
+  })
+
+  test("rejects non-array or non-string ids with invalid error code", async () => {
+    const h = harness(createFakeAdapter())
+    const f1 = await h.service.invoke("session.deleteMany", { ids: "not-an-array" }, "dm-bad-1")
+    expect(f1.type).toBe("error")
+    expect(f1.error?.code).toBe("invalid")
+    const f2 = await h.service.invoke("session.deleteMany", { ids: [123, "ok"] }, "dm-bad-2")
+    expect(f2.type).toBe("error")
+    expect(f2.error?.code).toBe("invalid")
+  })
+})
+
 describe("export and fork read the transcript in pages", () => {
   const fill = (store: Store, id: string, count: number, text = (i: number) => `line ${i}`) => {
     for (let i = 0; i < count; i++) {

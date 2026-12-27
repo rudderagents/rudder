@@ -199,12 +199,14 @@ describe("device prefs (v67 A5)", () => {
 })
 
 describe("what rudderd does not push (v67 A3)", () => {
-  test("background tasks finishing one by one, steps and a stopped turn push nothing; the turn's end pushes once", async () => {
+  test("background tasks finishing one by one, steps, a stopped turn, and a successful done turn push nothing; a failed turn pushes once", async () => {
     const pushed: PushPayload[] = []
     let hold = false
+    let fail = false
     const adapter: AgentAdapter = {
       spec: { ...FAKE_SPEC, id: "s", label: "s" },
       async reply(_text, ctx) {
+        if (fail) throw new Error("boom")
         if (hold) {
           await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve, { once: true }))
           return
@@ -221,15 +223,21 @@ describe("what rudderd does not push (v67 A3)", () => {
     const created = await svc.invoke("session.create", { title: "t", agent: "s" }, "c")
     const sessionId = (created.result as { session: { id: string } }).session.id
     await svc.invoke("message.send", { sessionId, text: "go" }, "m")
-    await waitFor(() => pushed.length === 1)
-    await Bun.sleep(30)
-    expect(pushed.map((payload) => payload.kind)).toEqual(["done"])
+    await svc.turnSettled(sessionId)
+    await Bun.sleep(40)
+    expect(pushed).toHaveLength(0)
 
     hold = true
     await svc.invoke("message.send", { sessionId, text: "long" }, "m2")
     await svc.invoke("message.steer", { sessionId, action: "cancel" }, "s")
     await Bun.sleep(50)
-    expect(pushed).toHaveLength(1)
+    expect(pushed).toHaveLength(0)
+
+    hold = false
+    fail = true
+    await svc.invoke("message.send", { sessionId, text: "fail" }, "m3")
+    await waitFor(() => pushed.length === 1)
+    expect(pushed.map((payload) => [payload.kind, payload.outcome])).toEqual([["done", "failed"]])
   })
 })
 
@@ -288,5 +296,25 @@ describe("NotifyPolicy.previewTurnEnded", () => {
     const batch = np.turnEnded({ ...done("s2", "Two"), eventId: "t:2" }, { stoppedByUser: false, deviceKey: "d1" })
     expect(batch?.collapseId).toBe("done-w-w1")
     expect(batch?.payload.kind).toBe("doneBatch")
+  })
+
+  test("shares the 2-minute audible done window across Live Card and ordinary banners", () => {
+    let now = 100_000
+    const np = new NotifyPolicy({ now: () => now, newId: () => "w1" })
+    expect(np.hasRecentOtherDone("ep-1", "s2")).toBe(false)
+    np.recordAudibleDone("ep-1", "s1", "First")
+    expect(np.hasRecentOtherDone("ep-1", "s2")).toBe(true)
+    expect(np.hasRecentOtherDone("ep-1", "s1")).toBe(false)
+    expect(np.hasRecentOtherDone("ep-2", "s2")).toBe(false)
+
+    // Ordinary banner for s2 inside the window folds silently into w1.
+    now += 15_000
+    const batched = np.turnEnded({ ...done("s2", "Second"), eventId: "t:2" }, { stoppedByUser: false, deviceKey: "ep-1" })
+    expect(batched?.payload.kind).toBe("doneBatch")
+    expect(batched?.sound).toBe(false)
+
+    // After DONE_WINDOW_MS the cooldown expires.
+    now = 100_000 + DONE_WINDOW_MS
+    expect(np.hasRecentOtherDone("ep-1", "s3")).toBe(false)
   })
 })

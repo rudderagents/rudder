@@ -871,17 +871,26 @@ async function gitStatusOnce(cwd: string, root = WORKSPACE_ROOT) {
   const abs = await resolveSafeAsync(cwd, root)
   const view = await repoView(abs, root)
   const scope = view.scope ? ["--", view.scope] : []
-  const [v2, base, defaultBranch] = await Promise.all([
+  const [v2, base, defaultBranch, remotesRaw] = await Promise.all([
     git(["-C", view.top, "status", "--porcelain=v2", "--branch", "-z", ...scope]),
     diffBase(abs),
     detectDefaultBranch(view.top),
+    git(["-C", view.top, "remote"], [0, 1]),
   ])
   const parsed = parseStatusV2(v2)
+  const hasRemote = remotesRaw.split("\n").some((line) => line.trim().length > 0)
+  const isDefaultBranch = parsed.branch !== null && (parsed.branch === defaultBranch || parsed.branch === "main" || parsed.branch === "master")
   const text = formatPorcelainV1(parsed)
   const expanded = await expandUntrackedDirs(view.top, parsed.files, GIT_FILE_LIMIT)
   const all = rebaseFiles(expanded.files, view.scope)
   // `--relative` from `root`: paths relative to it, nothing outside it.
-  const counts = parseNumstat(await git(["-C", view.root, "diff", "--numstat", "-z", "--no-renames", "--relative", base]))
+  const [counts, aheadOfDefaultRaw] = await Promise.all([
+    git(["-C", view.root, "diff", "--numstat", "-z", "--no-renames", "--relative", base]).then(parseNumstat),
+    !isDefaultBranch && defaultBranch && parsed.oid
+      ? git(["-C", view.top, "rev-list", "--count", `${defaultBranch}..HEAD`], [0, 1, 128])
+      : Promise.resolve(""),
+  ])
+  const aheadOfDefault = /^\d+$/.test(aheadOfDefaultRaw.trim()) ? Number(aheadOfDefaultRaw.trim()) : 0
   const files = all.slice(0, GIT_FILE_LIMIT).map((file) => ({
     ...file,
     staged: file.index !== "." && file.index !== "?" && file.index !== "!",
@@ -900,7 +909,6 @@ async function gitStatusOnce(cwd: string, root = WORKSPACE_ROOT) {
       if (file.worktree !== ".") unstagedCount += 1
     }
   }
-  const isDefaultBranch = parsed.branch !== null && (parsed.branch === defaultBranch || parsed.branch === "main" || parsed.branch === "master")
   return {
     cwd: abs,
     text,
@@ -914,6 +922,8 @@ async function gitStatusOnce(cwd: string, root = WORKSPACE_ROOT) {
     conflictedCount,
     defaultBranch,
     isDefaultBranch,
+    hasRemote,
+    aheadOfDefault,
   }
 }
 export const gitStatus = asGitOperation(gitStatusOnce)

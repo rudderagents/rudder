@@ -284,6 +284,8 @@ export type DeviceRow = {
   push_prefs?: string | null
   /** r70 1.2a: JSON `LiveStart` from `device.registerPush`; null when this phone does not let rudderd start its card. */
   live_start?: string | null
+  /** Device UI language reported independently of Live Activities (`device.registerPush` `locale` or `liveStart.locale`). */
+  locale?: string | null
   /** What the phone registered its ticket as (`PUSH_PLATFORMS`); null from an app that does not say, which is an iPhone. */
   push_platform?: string | null
   /** The account device this pairing stands for (set only when it came from an introduction); null for QR / code pairings. */
@@ -406,7 +408,7 @@ export const DEMO_SESSION_ID = "11111111-1111-4111-8111-111111111111"
 
 export type SteerPublic = { state: "sent" | "read"; readAt?: number; waiting?: true }
 
-export type LiveOutlineOptions = { liveOutline?: boolean; newestSeq?: number; sessionIdle?: boolean }
+export type LiveOutlineOptions = { liveOutline?: boolean; newestSeq?: number; newestToolSeq?: number; sessionIdle?: boolean }
 
 export type ImagePayload = {
   id: string

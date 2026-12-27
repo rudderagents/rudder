@@ -44,7 +44,24 @@ def build(target: str, out: Path, *, xwin: bool = False, check_size: bool = Fals
     cargo_bin = Path.home() / ".cargo" / "bin"
     path_parts = [part for part in env.get("PATH", "").split(os.pathsep) if part]
     if cargo_bin.is_dir() and str(cargo_bin) not in path_parts:
-        env["PATH"] = os.pathsep.join([str(cargo_bin), *path_parts])
+        path_parts = [str(cargo_bin), *path_parts]
+    if xwin and sys.platform == "darwin":
+        for candidate in (
+            Path("/opt/homebrew/opt/llvm/bin"),
+            Path("/opt/homebrew/opt/lld/bin"),
+            Path("/usr/local/opt/llvm/bin"),
+            Path("/usr/local/opt/lld/bin"),
+        ):
+            if candidate.is_dir() and str(candidate) not in path_parts:
+                path_parts.append(str(candidate))
+    env["PATH"] = os.pathsep.join(path_parts)
+    uname = os.uname()
+    host_sys = getattr(uname, "sysname", "").lower()
+    host_arch = uname.machine.lower()
+    if target == "aarch64-unknown-linux-gnu" and (host_sys != "linux" or host_arch not in ("aarch64", "arm64")):
+        env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "aarch64-linux-gnu-gcc")
+    elif target == "x86_64-unknown-linux-gnu" and (host_sys != "linux" or host_arch not in ("x86_64", "amd64")):
+        env.setdefault("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "x86_64-linux-gnu-gcc")
     env["CARGO_PROFILE_RELEASE_STRIP"] = "symbols"
     argv = ["cargo", "xwin", "build"] if xwin else ["cargo", "build"]
     argv += ["--release", "-p", "rudder-launcher", "--target", target]

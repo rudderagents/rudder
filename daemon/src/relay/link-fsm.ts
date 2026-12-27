@@ -1,5 +1,7 @@
 /** Minimum age (ms) of an in-flight CONNECTING dial before a network change cancels and redials it. */
 export const STALE_CONNECT_MS = 1_000
+/** Minimum time (ms) a relay link must stay open before resetting reconnect backoff. */
+export const MIN_STABLE_OPEN_MS = 30_000
 
 export type RelayLinkState = "connecting" | "connected" | "waiting" | "stopped"
 
@@ -19,6 +21,8 @@ export type RelayLinkFsmConfig = {
   idleSilenceMs?: number
   /** Optional coarse cadence (ms) to align idle pings across multiple RelayLink instances. */
   idleAlignWindowMs?: number
+  /** How long a link must stay open before backoff resets to `minBackoffMs` (defaults to `MIN_STABLE_OPEN_MS`). */
+  minStableOpenMs?: number
 }
 
 export type RelayLinkFsmState = {
@@ -26,6 +30,7 @@ export type RelayLinkFsmState = {
   generation: number
   backoffMs: number
   connectStartedAtMs: number | null
+  connectedAtMs: number | null
   lastHeardMs: number
   heardOnSocket: boolean
   lastPingMs: number
@@ -49,7 +54,7 @@ export type RelayLinkEvent =
   | { type: "socketPong"; nowMs: number; gen: number }
   | { type: "socketActivity"; nowMs: number; gen: number }
   | { type: "connectionsChanged"; count: number; nowMs: number }
-  | { type: "socketClosed"; nowMs: number; gen: number; code: number; reason: string }
+  | { type: "socketClosed"; nowMs: number; gen: number; code: number; reason: string; retryAfterMs?: number; stopReconnect?: boolean }
   | { type: "connectTimeout"; nowMs: number; gen: number }
   | { type: "tick"; nowMs: number; gen: number; socketOpen: boolean }
   | { type: "pingFailed"; nowMs: number; gen: number }
@@ -116,6 +121,7 @@ export function createRelayLinkFsmState(config: RelayLinkFsmConfig): RelayLinkFs
     generation: 0,
     backoffMs: config.minBackoffMs,
     connectStartedAtMs: null,
+    connectedAtMs: null,
     lastHeardMs: 0,
     heardOnSocket: false,
     lastPingMs: 0,
@@ -160,16 +166,24 @@ function clearTransportTimers(fsm: RelayLinkFsmState, effects: RelayLinkEffect[]
   }
 }
 
-function scheduleRetry(fsm: RelayLinkFsmState, config: RelayLinkFsmConfig, randomUnit: number, effects: RelayLinkEffect[]): void {
+function scheduleRetry(
+  fsm: RelayLinkFsmState,
+  config: RelayLinkFsmConfig,
+  randomUnit: number,
+  effects: RelayLinkEffect[],
+  overrideDelayMs?: number,
+): void {
   if (fsm.state === "stopped") return
   fsm.connectStartedAtMs = null
+  fsm.connectedAtMs = null
   if (fsm.retryTimerArmed) {
     fsm.retryTimerArmed = false
     effects.push({ type: "clearRetryTimer" })
   }
   transitionState(fsm, "waiting", effects)
   const boundedJitter = Number.isFinite(randomUnit) ? Math.min(1, Math.max(0, randomUnit)) : 0
-  const delayMs = Math.min(2_147_000_000, Math.max(1, fsm.backoffMs * (1 + boundedJitter * 0.3)))
+  const baseDelay = overrideDelayMs !== undefined ? Math.max(config.minBackoffMs, overrideDelayMs) : fsm.backoffMs
+  const delayMs = Math.min(2_147_000_000, Math.max(1, baseDelay * (1 + boundedJitter * 0.3)))
   fsm.backoffMs = Math.min(config.maxBackoffMs, Math.max(config.minBackoffMs, fsm.backoffMs * 2))
   fsm.retryTimerArmed = true
   effects.push({ type: "scheduleRetry", gen: fsm.generation, delayMs })
@@ -192,7 +206,10 @@ function markHeard(fsm: RelayLinkFsmState, config: RelayLinkFsmConfig, nowMs: nu
   }
   fsm.heardOnSocket = true
   fsm.lastHeardMs = nowMs
-  fsm.backoffMs = config.minBackoffMs
+  const minStable = config.minStableOpenMs ?? MIN_STABLE_OPEN_MS
+  if (fsm.connectedAtMs !== null && nowMs - fsm.connectedAtMs >= minStable) {
+    fsm.backoffMs = config.minBackoffMs
+  }
   if (fsm.state === "connected" && fsm.pingerArmed) {
     armPingerToNextDeadline(fsm, config, nowMs, effects, false)
   }
@@ -237,6 +254,7 @@ export function stepRelayLinkFsm(
       const activeGen = fsm.generation
       fsm.generation += 1
       fsm.connectStartedAtMs = null
+      fsm.connectedAtMs = null
       transitionState(fsm, "stopped", effects)
       if (fsm.retryTimerArmed) {
         fsm.retryTimerArmed = false
@@ -264,6 +282,7 @@ export function stepRelayLinkFsm(
         effects.push({ type: "clearConnectTimer" })
       }
       fsm.connectStartedAtMs = null
+      fsm.connectedAtMs = event.nowMs
       fsm.lastPingMs = event.nowMs
       fsm.pingSentAtMs = event.nowMs
       fsm.lastHeardMs = event.nowMs
@@ -315,7 +334,19 @@ export function stepRelayLinkFsm(
         type: "log",
         message: `closed (${event.code}${event.reason ? ` ${event.reason}` : ""})`,
       })
-      scheduleRetry(fsm, config, randomUnit, effects)
+      if (event.stopReconnect || event.code === 4026) {
+        fsm.connectStartedAtMs = null
+        fsm.connectedAtMs = null
+        transitionState(fsm, "stopped", effects)
+        return effects
+      }
+      const codeDelayMs =
+        event.retryAfterMs !== undefined
+          ? event.retryAfterMs
+          : event.code === 4001 || event.code === 4003
+            ? 300_000
+            : undefined
+      scheduleRetry(fsm, config, randomUnit, effects, codeDelayMs)
       return effects
     }
 

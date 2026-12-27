@@ -159,6 +159,7 @@ export type CardFsmEffect<TPayload = Record<string, unknown>> =
   | { type: "DropCard" }
   | { type: "RotateCard" }
   | { type: "FallbackNotice"; noticeKey: string }
+  | { type: "ResolveDelegatedFallback"; noticeKey: string; deliveryId: string; kind: AlertKind }
   | { type: "CheckReassert"; focus: string; requestId: string; sent: number; gen: number }
   | { type: "InflightSettled" }
 
@@ -549,7 +550,14 @@ export function stepCardFsm<TPayload = Record<string, unknown>>(
           state.retryDelivery.noticeKey !== nextFrame.noticeKey &&
           state.retryDelivery.noticeKey !== state.inflight?.frame.noticeKey
         ) {
-          effects.push({ type: "FallbackNotice", noticeKey: state.retryDelivery.noticeKey })
+          if (state.retryDelivery.kind !== "done") {
+            effects.push({
+              type: "ResolveDelegatedFallback",
+              noticeKey: state.retryDelivery.noticeKey,
+              deliveryId: state.retryDelivery.deliveryId,
+              kind: state.retryDelivery.kind,
+            })
+          }
         }
         const keepDelegated = state.retryDelivery?.noticeKey === nextFrame.noticeKey && state.retryDelivery.delegated
         state.retryDelivery = {
@@ -642,23 +650,27 @@ export function stepCardFsm<TPayload = Record<string, unknown>>(
       if (event.phase !== undefined) state.lastPhase = event.phase
       state.sent += 1
       state.asked = finishedFrame.requestId
+      let resolvedLiveGoneKey: string | undefined
       if (state.retryDelivery) {
         if (state.retryDelivery.noticeKey === finishedFrame.noticeKey) {
           state.retryDelivery = undefined
-        } else if (state.pending?.noticeKey !== state.retryDelivery.noticeKey) {
+        } else if (event.liveGone || state.pending?.noticeKey !== state.retryDelivery.noticeKey) {
           const superseded = state.retryDelivery
           state.retryDelivery = undefined
-          if (superseded.delegated) {
-            effects.push({ type: "FallbackNotice", noticeKey: superseded.noticeKey })
+          if (superseded.delegated && superseded.kind !== "done") {
+            resolvedLiveGoneKey = superseded.noticeKey
+            effects.push({
+              type: "ResolveDelegatedFallback",
+              noticeKey: superseded.noticeKey,
+              deliveryId: superseded.deliveryId,
+              kind: superseded.kind,
+            })
           }
         }
       }
 
       if (event.liveGone) {
-        if (state.retryDelivery && state.retryDelivery.noticeKey === state.pending?.noticeKey) {
-          state.retryDelivery = undefined
-        }
-        if (canFallbackPending(state.pending?.noticeKey)) {
+        if (canFallbackPending(state.pending?.noticeKey) && state.pending!.noticeKey !== resolvedLiveGoneKey) {
           effects.push({ type: "FallbackNotice", noticeKey: state.pending!.noticeKey! })
         }
         state.pending = null
@@ -779,14 +791,21 @@ export function stepCardFsm<TPayload = Record<string, unknown>>(
       }
 
       if (event.dropCard) {
+        let resolvedKey: string | undefined
         if (state.retryDelivery) {
           const abandoned = state.retryDelivery
           state.retryDelivery = undefined
-          if (abandoned.delegated && abandoned.noticeKey !== noticeKey && abandoned.noticeKey !== state.pending?.noticeKey) {
-            effects.push({ type: "FallbackNotice", noticeKey: abandoned.noticeKey })
+          if (abandoned.delegated && abandoned.kind !== "done" && abandoned.noticeKey !== noticeKey) {
+            resolvedKey = abandoned.noticeKey
+            effects.push({
+              type: "ResolveDelegatedFallback",
+              noticeKey: abandoned.noticeKey,
+              deliveryId: abandoned.deliveryId,
+              kind: abandoned.kind,
+            })
           }
         }
-        if (canFallbackPending(state.pending?.noticeKey)) {
+        if (canFallbackPending(state.pending?.noticeKey) && state.pending!.noticeKey !== resolvedKey) {
           effects.push({ type: "FallbackNotice", noticeKey: state.pending!.noticeKey! })
         }
         state.pending = null
@@ -825,14 +844,21 @@ export function stepCardFsm<TPayload = Record<string, unknown>>(
 
       // Non-retryable failure (e.g. bad_ticket or fatal 400).
       if (event.stopPending) {
+        let resolvedKey: string | undefined
         if (state.retryDelivery) {
           const abandoned = state.retryDelivery
           state.retryDelivery = undefined
-          if (abandoned.delegated && abandoned.noticeKey !== noticeKey && abandoned.noticeKey !== state.pending?.noticeKey) {
-            effects.push({ type: "FallbackNotice", noticeKey: abandoned.noticeKey })
+          if (abandoned.delegated && abandoned.kind !== "done" && abandoned.noticeKey !== noticeKey) {
+            resolvedKey = abandoned.noticeKey
+            effects.push({
+              type: "ResolveDelegatedFallback",
+              noticeKey: abandoned.noticeKey,
+              deliveryId: abandoned.deliveryId,
+              kind: abandoned.kind,
+            })
           }
         }
-        if (canFallbackPending(state.pending?.noticeKey)) {
+        if (canFallbackPending(state.pending?.noticeKey) && state.pending!.noticeKey !== resolvedKey) {
           effects.push({ type: "FallbackNotice", noticeKey: state.pending!.noticeKey! })
         }
         clearTimer("heartbeat")
@@ -911,7 +937,21 @@ export function stepCardFsm<TPayload = Record<string, unknown>>(
       if (state.phase === "ending") break
       const hadInflight = state.inflight !== null
       const hadPrevAlert = state.previousAlertKey !== null
-      if (canFallbackPending(state.pending?.noticeKey, state.inflight?.frame.noticeKey)) {
+      let resolvedKey: string | undefined
+      if (state.retryDelivery?.delegated && state.retryDelivery.noticeKey !== state.inflight?.frame.noticeKey) {
+        const abandoned = state.retryDelivery
+        state.retryDelivery = undefined
+        if (abandoned.kind !== "done") {
+          resolvedKey = abandoned.noticeKey
+          effects.push({
+            type: "ResolveDelegatedFallback",
+            noticeKey: abandoned.noticeKey,
+            deliveryId: abandoned.deliveryId,
+            kind: abandoned.kind,
+          })
+        }
+      }
+      if (canFallbackPending(state.pending?.noticeKey, state.inflight?.frame.noticeKey) && state.pending!.noticeKey !== resolvedKey) {
         effects.push({ type: "FallbackNotice", noticeKey: state.pending!.noticeKey! })
       }
       state.gen += 1

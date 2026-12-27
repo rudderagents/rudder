@@ -1,6 +1,9 @@
 import { basename } from "node:path"
 import { pathToFileURL } from "node:url"
 import { readPlainFile, withAttachmentPaths } from "../attachments"
+import { imageMagic } from "../image-bytes"
+import { isRustImageAvailable, rustImageEncodeJpeg } from "../native/rust-bridge"
+import { isWorkerPoolEnabled, sharedCpuPool } from "../worker-pool"
 import type { Json } from "./json"
 import type { AdapterImage } from "./types"
 
@@ -10,6 +13,11 @@ import type { AdapterImage } from "./types"
  */
 export const INLINE_IMAGE_LIMIT_BYTES = 8 * 1024 * 1024
 export const INLINE_TOTAL_LIMIT_BYTES = 8 * 1024 * 1024
+export const INLINE_COMPRESS_THRESHOLD_BYTES = 300 * 1024
+export const INLINE_MAX_EDGE = 1920
+export const INLINE_JPEG_QUALITY = 85
+export const INLINE_COMPRESS_MIN_RATIO = 0.85
+const INLINE_ENCODE_TIMEOUT_MS = 5_000
 
 const IMAGE_MEDIA: Record<string, string> = {
   png: "image/png",
@@ -93,6 +101,38 @@ export async function piPrompt(text: string, images: AdapterImage[] = []): Promi
   return { text: withAttachmentPaths(text, skipped), images: blocks }
 }
 
+function isAnimatedWebp(data: Uint8Array): boolean {
+  return (
+    data.byteLength >= 21 &&
+    data[12] === 0x56 &&
+    data[13] === 0x50 &&
+    data[14] === 0x38 &&
+    data[15] === 0x58 &&
+    (data[20]! & 0x02) !== 0
+  )
+}
+
+async function maybeCompressInlineImage(data: Buffer, mediaType: string): Promise<{ data: Buffer; mediaType: string }> {
+  if (data.byteLength <= INLINE_COMPRESS_THRESHOLD_BYTES || mediaType === "image/gif" || !isRustImageAvailable()) {
+    return { data, mediaType }
+  }
+  const detected = imageMagic(data)
+  if (!detected || detected === "image/gif" || (detected === "image/webp" && isAnimatedWebp(data))) {
+    return { data, mediaType }
+  }
+  try {
+    const encoded = isWorkerPoolEnabled()
+      ? await sharedCpuPool().encodeImageJpegBytes(data, INLINE_MAX_EDGE, INLINE_JPEG_QUALITY, { timeoutMs: INLINE_ENCODE_TIMEOUT_MS })
+      : rustImageEncodeJpeg(data, INLINE_MAX_EDGE, INLINE_JPEG_QUALITY)
+    if (encoded && encoded.byteLength > 0 && encoded.byteLength < data.byteLength * INLINE_COMPRESS_MIN_RATIO) {
+      return { data: encoded, mediaType: "image/jpeg" }
+    }
+  } catch {
+    // Fail open to original bytes if native image encoding fails or times out.
+  }
+  return { data, mediaType }
+}
+
 async function inlineBlocks(
   images: AdapterImage[],
   block: (image: AdapterImage, data: string) => Json,
@@ -101,19 +141,31 @@ async function inlineBlocks(
   const skipped: string[] = []
   let usedBytes = 0
   for (const image of images) {
-    const cap = Math.min(INLINE_IMAGE_LIMIT_BYTES, INLINE_TOTAL_LIMIT_BYTES - usedBytes)
-    if (image.bytes > cap) {
+    if (image.bytes > INLINE_IMAGE_LIMIT_BYTES) {
       skipped.push(image.path)
       continue
     }
     // A symlink, a vanished file, or one that grew past the cap falls back to the path in the text.
-    const data = await readPlainFile(image.path, cap).catch(() => null)
+    const data = await readPlainFile(image.path, INLINE_IMAGE_LIMIT_BYTES).catch(() => null)
     if (!data) {
       skipped.push(image.path)
       continue
     }
-    usedBytes += data.byteLength
-    blocks.push(block(image, Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64")))
+    const prepared = await maybeCompressInlineImage(
+      Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+      image.mediaType,
+    )
+    if (prepared.data.byteLength > INLINE_TOTAL_LIMIT_BYTES - usedBytes) {
+      skipped.push(image.path)
+      continue
+    }
+    usedBytes += prepared.data.byteLength
+    blocks.push(
+      block(
+        { ...image, mediaType: prepared.mediaType, bytes: prepared.data.byteLength },
+        prepared.data.toString("base64"),
+      ),
+    )
   }
   return { blocks, skipped }
 }

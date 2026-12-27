@@ -501,6 +501,20 @@ export class MessageRepository {
     return row.seq
   }
 
+  /** Seq of the newest visible tool message (optionally after `afterSeq`), or null when none exists. */
+  newestToolSeq(sessionId: string, afterSeq: number | null): number | null {
+    const row = (
+      afterSeq !== null
+        ? this.ctx.db
+            .query(`SELECT seq FROM messages WHERE session_id = ? AND seq > ? AND kind = 'tool' AND ${VISIBLE_MESSAGE} ORDER BY seq DESC LIMIT 1`)
+            .get(sessionId, afterSeq)
+        : this.ctx.db
+            .query(`SELECT seq FROM messages WHERE session_id = ? AND kind = 'tool' AND ${VISIBLE_MESSAGE} ORDER BY seq DESC LIMIT 1`)
+            .get(sessionId)
+    ) as { seq: number } | null
+    return row?.seq ?? null
+  }
+
   /** Newest user row still waiting to be marked read. One indexed row, not the transcript. */
   latestSentSteer(sessionId: string): string | null {
     const row = this.ctx.db

@@ -28,6 +28,177 @@ export function imageMagic(bytes: Uint8Array): ImageMediaType | null {
   return null
 }
 
+const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"])
+const VIDEO_ISOBMFF_BRANDS = new Set([
+  "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
+  "mp41", "mp42", "avc1", "av01", "hvc1", "hev1",
+  "M4V ", "M4VH", "M4VP", "qt  ",
+  "3gp4", "3gp5", "3gp6", "3g2a",
+  "dash", "msdh", "msix", "f4v ", "mmp4",
+])
+const AUDIO_ISOBMFF_BRANDS = new Set(["M4A ", "M4B ", "M4P ", "mp42", "isom", "iso2", "qt  "])
+
+function hasIsoBmffBrand(bytes: Uint8Array, brands: Set<string>): boolean {
+  if (bytes.length < 16 || ascii(bytes, 4, 4) !== "ftyp") return false
+  const boxSize = readU32BE(bytes, 0)
+  if (boxSize < 16 || boxSize > 1024 || boxSize % 4 !== 0) return false
+  const limit = Math.min(bytes.length, boxSize)
+  if (brands.has(ascii(bytes, 8, 4))) return true
+  for (let offset = 16; offset + 4 <= limit; offset += 4) {
+    if (brands.has(ascii(bytes, offset, 4))) return true
+  }
+  return false
+}
+
+/** ISO BMFF `ftyp` check for HEIC/HEIF containers. */
+export function heicMagic(bytes: Uint8Array): boolean {
+  return hasIsoBmffBrand(bytes, HEIC_BRANDS)
+}
+
+/** Magic-byte verification for MP4/MOV/M4V (ISO BMFF/QuickTime), WebM/MKV (EBML), and AVI (RIFF). */
+export function videoMagic(bytes: Uint8Array, extLower?: string): boolean {
+  if (extLower === ".mp4" || extLower === ".mov" || extLower === ".m4v") {
+    return hasIsoBmffBrand(bytes, VIDEO_ISOBMFF_BRANDS)
+  }
+  if (extLower === ".webm" || extLower === ".mkv") {
+    if (bytes.length < 16 || bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) {
+      return false
+    }
+    const header = ascii(bytes, 0, Math.min(bytes.length, 64)).toLowerCase()
+    return extLower === ".webm" ? header.includes("webm") : (header.includes("matroska") || header.includes("webm"))
+  }
+  if (extLower === ".avi") {
+    return bytes.length >= 12 && ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "AVI "
+  }
+  if (hasIsoBmffBrand(bytes, VIDEO_ISOBMFF_BRANDS)) return true
+  if (bytes.length >= 12 && ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "AVI ") return true
+  if (bytes.length >= 16 && bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    const header = ascii(bytes, 0, Math.min(bytes.length, 64)).toLowerCase()
+    return header.includes("webm") || header.includes("matroska")
+  }
+  return false
+}
+
+export function pdfMagic(bytes: Uint8Array): boolean {
+  return bytes.length >= 8
+    && ascii(bytes, 0, 5) === "%PDF-"
+    && (bytes[5] === 0x31 || bytes[5] === 0x32)
+    && bytes[6] === 0x2e
+    && bytes[7]! >= 0x30
+    && bytes[7]! <= 0x39
+}
+
+const MPEG1_L1_KBPS = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0]
+const MPEG1_L2_KBPS = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]
+const MPEG1_L3_KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+const MPEG2_L1_KBPS = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0]
+const MPEG2_L23_KBPS = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+const MPEG_SAMPLE_RATES: Record<number, number[]> = {
+  3: [44100, 48000, 32000, 0],
+  2: [22050, 24000, 16000, 0],
+  0: [11025, 12000, 8000, 0],
+}
+
+function isValidMp3Magic(bytes: Uint8Array): boolean {
+  if (bytes.length >= 10
+    && ascii(bytes, 0, 3) === "ID3"
+    && bytes[3]! <= 4
+    && bytes[4] === 0
+    && (bytes[5]! & 0x0f) === 0
+    && (bytes[6]! & 0x80) === 0
+    && (bytes[7]! & 0x80) === 0
+    && (bytes[8]! & 0x80) === 0
+    && (bytes[9]! & 0x80) === 0) {
+    return true
+  }
+  if (bytes.length < 4 || bytes[0] !== 0xff || (bytes[1]! & 0xe0) !== 0xe0) return false
+  const version = (bytes[1]! >> 3) & 0x03
+  const layer = (bytes[1]! >> 1) & 0x03
+  const bitrateIdx = (bytes[2]! >> 4) & 0x0f
+  const sampleRateIdx = (bytes[2]! >> 2) & 0x03
+  const padding = (bytes[2]! >> 1) & 0x01
+  if (version === 0x01 || layer === 0x00 || bitrateIdx === 0x00 || bitrateIdx === 0x0f || sampleRateIdx === 0x03) {
+    return false
+  }
+  const sampleRate = MPEG_SAMPLE_RATES[version]?.[sampleRateIdx] ?? 0
+  if (sampleRate === 0) return false
+  const table = version === 3
+    ? (layer === 3 ? MPEG1_L1_KBPS : layer === 2 ? MPEG1_L2_KBPS : MPEG1_L3_KBPS)
+    : (layer === 3 ? MPEG2_L1_KBPS : MPEG2_L23_KBPS)
+  const bitrate = table[bitrateIdx]! * 1000
+  if (bitrate === 0) return false
+  const frameLen = layer === 3
+    ? (Math.floor((12 * bitrate) / sampleRate) + padding) * 4
+    : Math.floor(((version === 3 || layer === 2 ? 144 : 72) * bitrate) / sampleRate) + padding
+  if (frameLen < 4) return false
+  if (bytes.length >= frameLen + 2) {
+    return bytes[frameLen] === 0xff && (bytes[frameLen + 1]! & 0xe0) === 0xe0
+  }
+  return true
+}
+
+function isValidAdtsMagic(bytes: Uint8Array): boolean {
+  if (bytes.length < 7 || bytes[0] !== 0xff || (bytes[1]! & 0xf6) !== 0xf0) return false
+  const profile = (bytes[2]! >> 6) & 0x03
+  const sampleRateIdx = (bytes[2]! >> 2) & 0x0f
+  const frameLen = ((bytes[3]! & 0x03) << 11) | (bytes[4]! << 3) | ((bytes[5]! >> 5) & 0x07)
+  if (profile === 3 || sampleRateIdx >= 13 || frameLen < 7) return false
+  if (bytes.length >= frameLen + 2) {
+    return bytes[frameLen] === 0xff && (bytes[frameLen + 1]! & 0xf6) === 0xf0
+  }
+  return true
+}
+
+/** Magic-byte verification for MP3, WAV, M4A, AAC ADTS, FLAC, OGG/Opus, AIFF, and CAF. */
+export function audioMagic(bytes: Uint8Array, extLower?: string): boolean {
+  switch (extLower) {
+    case ".mp3":
+      return isValidMp3Magic(bytes)
+    case ".wav":
+      return bytes.length >= 12 && ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WAVE"
+    case ".m4a":
+      return hasIsoBmffBrand(bytes, AUDIO_ISOBMFF_BRANDS)
+    case ".aac":
+      return isValidAdtsMagic(bytes)
+    case ".flac":
+      return bytes.length >= 4 && ascii(bytes, 0, 4) === "fLaC"
+    case ".ogg":
+      return bytes.length >= 28 && ascii(bytes, 0, 4) === "OggS" && bytes[4] === 0
+    case ".opus":
+      return bytes.length >= 36 && ascii(bytes, 0, 4) === "OggS" && bytes[4] === 0 && ascii(bytes, 28, 8) === "OpusHead"
+    case ".aiff":
+      return bytes.length >= 12 && ascii(bytes, 0, 4) === "FORM" && (ascii(bytes, 8, 4) === "AIFF" || ascii(bytes, 8, 4) === "AIFC")
+    case ".caf":
+      return bytes.length >= 8 && ascii(bytes, 0, 4) === "caff" && bytes[4] === 0 && bytes[5] === 1
+    case undefined:
+      return isValidMp3Magic(bytes)
+        || isValidAdtsMagic(bytes)
+        || (bytes.length >= 4 && ascii(bytes, 0, 4) === "fLaC")
+        || (bytes.length >= 28 && ascii(bytes, 0, 4) === "OggS" && bytes[4] === 0)
+        || (bytes.length >= 8 && ascii(bytes, 0, 4) === "caff" && bytes[4] === 0 && bytes[5] === 1)
+        || (bytes.length >= 12 && ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 4) === "WAVE")
+        || (bytes.length >= 12 && ascii(bytes, 0, 4) === "FORM" && (ascii(bytes, 8, 4) === "AIFF" || ascii(bytes, 8, 4) === "AIFC"))
+        || hasIsoBmffBrand(bytes, AUDIO_ISOBMFF_BRANDS)
+    default:
+      return false
+  }
+}
+
+const IMAGE_HEADER_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"])
+const HEIC_EXTS = new Set([".heic", ".heif"])
+const VIDEO_EXTS = new Set([".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"])
+const AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aiff", ".caf"])
+
+/** Verifies that `bytes` match the real binary header expected for `extLower` (including leading dot). */
+export function verifiedMediaMagic(bytes: Uint8Array, extLower: string): boolean {
+  if (IMAGE_HEADER_EXTS.has(extLower)) return sniffImage(bytes) !== null
+  if (HEIC_EXTS.has(extLower)) return heicMagic(bytes)
+  if (VIDEO_EXTS.has(extLower)) return videoMagic(bytes, extLower)
+  if (extLower === ".pdf") return pdfMagic(bytes)
+  if (AUDIO_EXTS.has(extLower)) return audioMagic(bytes, extLower)
+  return false
+}
+
 /** `result` on a completed imageGeneration item: a base64 string or a base64 data URL. Anything else is not pixels. */
 function validateBase64Payload(payload: string): string | null {
   let hasWhitespace = false

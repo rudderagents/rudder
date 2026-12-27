@@ -247,12 +247,167 @@ describe("ACP adapter · streaming", () => {
     ])
   })
 
+  test("availableCommand enriches kind and source from _meta and rejects unknown source values", async () => {
+    const { availableCommand } = await import("./acp/types")
+    expect(availableCommand({ name: "sk", description: "S", _meta: { commandType: "Skill", source: "project" } })).toEqual([
+      { name: "sk", insert: "/sk", kind: "skill", description: "S", source: "project" },
+    ])
+    expect(availableCommand({ name: "p:cmd", kind: "skill", source: "plugin:p" })).toEqual([
+      { name: "p:cmd", insert: "/p:cmd", kind: "skill", description: undefined, source: "plugin:p" },
+    ])
+    expect(availableCommand({ name: "u", _meta: { source: "user" } })).toEqual([
+      { name: "u", insert: "/u", kind: "command", description: undefined, source: "user" },
+    ])
+    expect(availableCommand({ name: "x", _meta: { source: "unexpected" } })).toEqual([
+      { name: "x", insert: "/x", kind: "command", description: undefined, source: "agent" },
+    ])
+    expect(availableCommand({ name: "empty-plugin", _meta: { source: "plugin:" } })).toEqual([
+      { name: "empty-plugin", insert: "/empty-plugin", kind: "command", description: undefined, source: "agent" },
+    ])
+  })
+
   test("cold model and command reads never create a session", async () => {
     const { adapter, calls } = agent("antigravity", { sessionModelCatalog: true })
     expect(await adapter.listModels!()).toEqual([])
     expect(await adapter.listCommands!("/tmp/ws")).toBeUndefined()
     expect(calls("session/new")).toHaveLength(0)
     expect(calls("session/prompt")).toHaveLength(0)
+  })
+
+  test("persisted command_catalog answers draft commands.list across restarts and strips foreign project entries", async () => {
+    const store = new Store(":memory:")
+    const repoA = mkdtempSync(join(tmpdir(), "rudder-cmd-a-"))
+    const repoB = mkdtempSync(join(tmpdir(), "rudder-cmd-b-"))
+    try {
+      const first = agent("grok")
+      const service1 = new SessionService(store, first.adapter, () => {}, { workspaceRoot: tmpdir() })
+      await first.adapter.reply("think", context({ cwd: repoA }).ctx)
+      const persisted = store.getMeta("command_catalog:grok")
+      expect(persisted).not.toBeNull()
+      // Add a project command under repoA to verify cross-cwd filtering strips it.
+      store.setMeta(
+        "command_catalog:grok",
+        JSON.stringify({
+          cwd: repoA,
+          commands: [
+            { name: "compact", insert: "/compact", kind: "command", description: "Summarize the conversation", source: "agent" },
+            { name: "repo-only", insert: "/repo-only", kind: "skill", description: "Only in A", source: "project" },
+            { name: "my-user", insert: "/my-user", kind: "skill", description: "User skill", source: "user" },
+          ],
+        }),
+      )
+      void service1
+      await first.adapter.dispose?.()
+
+      const second = agent("grok")
+      const service2 = new SessionService(store, second.adapter, () => {}, { workspaceRoot: tmpdir() })
+      const sameDir = await service2.invoke("commands.list", { agent: "grok", cwd: repoA }, "same")
+      expect(sameDir.error).toBeUndefined()
+      expect((sameDir.result as { commands: Array<{ name: string }>; ready?: boolean }).ready).toBeUndefined()
+      expect((sameDir.result as { commands: Array<{ name: string }> }).commands.map((c) => c.name)).toEqual([
+        "compact",
+        "repo-only",
+        "my-user",
+      ])
+      const otherDir = await service2.invoke("commands.list", { agent: "grok", cwd: repoB }, "other")
+      expect(otherDir.error).toBeUndefined()
+      expect((otherDir.result as { commands: Array<{ name: string }> }).commands.map((c) => c.name)).toEqual([
+        "compact",
+        "my-user",
+      ])
+      expect(second.calls("session/new")).toHaveLength(0)
+      await second.adapter.dispose?.()
+    } finally {
+      rmSync(repoA, { recursive: true, force: true })
+      rmSync(repoB, { recursive: true, force: true })
+    }
+  })
+
+  test("antigravity local discovery merges with saved commands in draft mode, enriches live commands, and bounds LRU at 64", async () => {
+    const { mkdirSync } = await import("node:fs")
+    const { antigravityDialect, createAntigravityLocalCommandReader } = await import("./acp/dialects/antigravity")
+    const root = mkdtempSync(join(tmpdir(), "rudder-agy-local-"))
+    const home = join(root, "home")
+    const agyHome = join(home, ".gemini", "antigravity-cli")
+    const configDir = join(home, ".gemini", "config")
+    const repo = join(root, "repo")
+    const otherRepo = join(root, "other")
+    try {
+      mkdirSync(join(repo, ".git"), { recursive: true })
+      mkdirSync(join(repo, ".agents", "skills", "repo-skill"), { recursive: true })
+      writeFileSync(
+        join(repo, ".agents", "skills", "repo-skill", "SKILL.md"),
+        "---\nname: repo-skill\ndescription: Repo helper\n---\n",
+      )
+      mkdirSync(join(repo, ".agents", "skills", "compact"), { recursive: true })
+      writeFileSync(
+        join(repo, ".agents", "skills", "compact", "SKILL.md"),
+        "---\nname: compact\ndescription: Local compact metadata\n---\n",
+      )
+      mkdirSync(join(otherRepo, ".git"), { recursive: true })
+      mkdirSync(join(agyHome, "skills", "user-skill"), { recursive: true })
+      writeFileSync(
+        join(agyHome, "skills", "user-skill", "SKILL.md"),
+        "---\nname: user-skill\ndescription: User helper\n---\n",
+      )
+      mkdirSync(join(agyHome, "builtin", "skills", "builtin-skill"), { recursive: true })
+      writeFileSync(
+        join(agyHome, "builtin", "skills", "builtin-skill", "SKILL.md"),
+        "---\nname: builtin-skill\ndescription: Built-in helper\n---\n",
+      )
+
+      const paths = { home, agyHome, configDir }
+      const reader = createAntigravityLocalCommandReader(paths)
+      const agySpec = BUILTIN_AGENTS.find((entry) => entry.spec.id === "antigravity")!.spec
+      const testDialect: AcpDialect = {
+        ...antigravityDialect,
+        createInstance: () => reader,
+      }
+      const { adapter, calls } = agent("grok", { spec: agySpec, dialect: testDialect })
+      const store = new Store(":memory:")
+      const service = new SessionService(store, adapter, () => {}, { workspaceRoot: root })
+      store.setMeta(
+        "command_catalog:antigravity",
+        JSON.stringify({
+          cwd: otherRepo,
+          commands: [
+            { name: "goal", insert: "/goal", kind: "command", description: "Run until done", source: "agent" },
+            { name: "stale-proj", insert: "/stale-proj", kind: "skill", description: "Old repo", source: "project" },
+          ],
+        }),
+      )
+
+      // Cold draft read returns project + user + built-in merged with saved built-ins and zero session/new.
+      const drafted = await service.invoke("commands.list", { agent: "antigravity", cwd: repo }, "draft")
+      expect(
+        (drafted.result as { commands: Array<{ name: string; insert: string; kind: string; description: string; source: string }> }).commands,
+      ).toEqual([
+        { name: "builtin-skill", insert: "/builtin-skill", kind: "skill", description: "Built-in helper", source: "agent" },
+        { name: "compact", insert: "/compact", kind: "skill", description: "Local compact metadata", source: "project" },
+        { name: "goal", insert: "/goal", kind: "command", description: "Run until done", source: "agent" },
+        { name: "repo-skill", insert: "/repo-skill", kind: "skill", description: "Repo helper", source: "project" },
+        { name: "user-skill", insert: "/user-skill", kind: "skill", description: "User helper", source: "user" },
+      ])
+      expect(calls("session/new")).toHaveLength(0)
+
+      // Live session enriches available_commands_update with local kind/source metadata.
+      await adapter.reply("think", context({ cwd: repo }).ctx)
+      const enriched = await adapter.listCommands?.(repo, "sess-1")
+      expect(enriched).toEqual([
+        { name: "compact", insert: "/compact", kind: "skill", description: "Summarize the conversation", source: "project" },
+      ])
+
+      // Bounded LRU handles 70 distinct folders without unbounded growth or errors.
+      for (let i = 0; i < 70; i++) {
+        const dir = join(root, `dir-${i}`)
+        mkdirSync(dir, { recursive: true })
+        await reader.listLocalCommands(dir)
+      }
+      reader.clearLocalCommandCache()
+      await adapter.dispose?.()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test("model selection, create retry and first send reuse one native session", async () => {

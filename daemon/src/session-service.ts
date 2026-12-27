@@ -12,6 +12,8 @@ import {
   forgetAvailability as _forgetAvailability,
   availability as _availability,
   listCommands as _listCommands,
+  saveCommandCatalog as _saveCommandCatalog,
+  savedCommandCatalog as _savedCommandCatalog,
   agentModels as _agentModels,
   saveModelCatalog as _saveModelCatalog,
   savedModelCatalog as _savedModelCatalog,
@@ -64,6 +66,7 @@ import {
   planRestartResumes as _planRestartResumes,
   createSession as _createSession,
   deleteSession as _deleteSession,
+  deleteManySessions as _deleteManySessions,
   cleanupAttachmentJobs as _cleanupAttachmentJobs,
   clearSession as _clearSession,
   patchAutoResume as _patchAutoResume,
@@ -108,6 +111,7 @@ import {
   fetchAttachment as _fetchAttachment,
   previewTurnSlice as _previewTurnSlice,
   searchSession as _searchSession,
+  openLanFile as _openLanFile,
   readAttachment as _readAttachment,
   readTurnPreview as _readTurnPreview,
   resetTurnPreviewCacheForTests as _resetTurnPreviewCache,
@@ -217,6 +221,8 @@ import {
   finishTurnChanges as _finishTurnChanges,
   countTurnChanges as _countTurnChanges,
   provisionalChanges as _provisionalChanges,
+  warmProvisionalForOpen as _warmProvisionalForOpen,
+  clearRunningTurn as _clearRunningTurn,
   turnSettled as _turnSettled,
   queueSnapshot as _queueSnapshot,
   turnChanges as _turnChanges,
@@ -280,7 +286,7 @@ import { dirname } from "node:path"
 import { singleAdapterRegistry, type AdapterRegistry } from "./adapter"
 import { copyOf } from "./phone-copy"
 import { enqueueItem, type DaemonQueueItem, type SteerControl } from "./v32"
-import { BLOB_API, defaultAllowedBlobBases, THUMBS_DIR } from "./config"
+import { BLOB_API, blobBaseFromRelay, defaultAllowedBlobBases, THUMBS_DIR } from "./config"
 import { DictationPolishService } from "./dictation-polish"
 import { FileService } from "./file-service"
 import type { Actor } from "./watch/api"
@@ -452,6 +458,7 @@ export class SessionService {
       runningTurns: new Map<string, RunningTurn>(),
       lastLiveTailAt: new Map<string, number>(),
       toolClaims: [],
+      writeClaims: [],
       steps: new Map<string, { id: string; step: SessionStep }>(),
       replyDispositions: new Map<string, Extract<AgentEvent, { type: "replyDisposition" }>>(),
       lateWrites: new Set<Promise<void>>(),
@@ -464,6 +471,7 @@ export class SessionService {
       agentRefresh: undefined,
       pendingSteer: new Map<string, string | null>(),
       openAsks: new Set<string>(),
+      skippedQuestionTurns: new Map<string, string>(),
       replyDeliveries: new Map<string, { sourceTurnId: string; messageId: string; question?: QuestionPayload; replyCard?: ReplyCard }>(),
       volatileAtVersion: new Map<string, number>(),
       volatilePrunedVersion: -1,
@@ -479,6 +487,8 @@ export class SessionService {
       forgetAvailability: _forgetAvailability,
       availability: _availability,
       listCommands: _listCommands,
+      saveCommandCatalog: _saveCommandCatalog,
+      savedCommandCatalog: _savedCommandCatalog,
       agentModels: _agentModels,
       saveModelCatalog: _saveModelCatalog,
       savedModelCatalog: _savedModelCatalog,
@@ -527,6 +537,7 @@ export class SessionService {
       planRestartResumes: _planRestartResumes,
       createSession: _createSession,
       deleteSession: _deleteSession,
+      deleteManySessions: _deleteManySessions,
       cleanupAttachmentJobs: (sessionId) => this.cleanupAttachmentJobs(sessionId),
       clearSession: _clearSession,
       patchAutoResume: _patchAutoResume,
@@ -569,6 +580,7 @@ export class SessionService {
       fetchAttachment: _fetchAttachment,
       previewTurnSlice: _previewTurnSlice,
       searchSession: _searchSession,
+      openLanFile: _openLanFile,
       readAttachment: _readAttachment,
       readTurnPreview: _readTurnPreview,
       startScheduler: _startScheduler,
@@ -671,6 +683,8 @@ export class SessionService {
       finishTurnChanges: _finishTurnChanges,
       countTurnChanges: _countTurnChanges,
       provisionalChanges: _provisionalChanges,
+      warmProvisionalForOpen: _warmProvisionalForOpen,
+      clearRunningTurn: _clearRunningTurn,
       turnSettled: (sessionId, turnId) => this.turnSettled(sessionId, turnId),
       queueSnapshot: (cwd) => this.queueSnapshot(cwd),
       turnChanges: _turnChanges,
@@ -758,13 +772,18 @@ export class SessionService {
       this.ctx.broadcast(eventFrame("message.append", messagePublic(row)))
       this.ctx.notifySession(row.session_id)
     })
-    for (const adapter of this.ctx.adapters.list()) adapter.setLateEventSink?.(event => {
-      if (this.ctx.shuttingDown) return Promise.resolve()
-      const write = this.ctx.lateEvents.accept(event).then(() => {})
-      this.ctx.lateWrites.add(write)
-      void write.finally(() => this.ctx.lateWrites.delete(write)).catch(() => {})
-      return write
-    })
+    for (const adapter of this.ctx.adapters.list()) {
+      adapter.setCommandsSink?.((commands, cwd) => {
+        if (!this.ctx.shuttingDown) this.ctx.saveCommandCatalog(adapter.spec.id, commands, cwd)
+      })
+      adapter.setLateEventSink?.(event => {
+        if (this.ctx.shuttingDown) return Promise.resolve()
+        const write = this.ctx.lateEvents.accept(event).then(() => {})
+        this.ctx.lateWrites.add(write)
+        void write.finally(() => this.ctx.lateWrites.delete(write)).catch(() => {})
+        return write
+      })
+    }
     try { this.ctx.lateEvents.prune() } catch (error) { console.warn("Late reply pruning failed", error) }
     void this.ctx.lateEvents.recover().catch(error => console.warn("Late reply recovery failed", error))
     for (const adapter of this.ctx.adapters.list()) {
@@ -916,7 +935,7 @@ export class SessionService {
     method: string,
     params: Record<string, unknown> | undefined,
     id: string,
-    context: { deviceKey?: string; actor?: Actor; fileAccess?: FileAccess; frameBytes?: number; binaryPayload?: Uint8Array; preferBinary?: boolean } = {},
+    context: { deviceKey?: string; actor?: Actor; fileAccess?: FileAccess; frameBytes?: number; binaryPayload?: Uint8Array; preferBinary?: boolean; lan?: boolean } = {},
   ): Promise<Frame> {
     const started = Date.now()
     try {
@@ -1031,6 +1050,12 @@ export class SessionService {
     this.ctx.warmTimers.clear()
     for (const timer of this.ctx.quotaWarmupTimers.values()) clearTimeout(timer)
     this.ctx.quotaWarmupTimers.clear()
+    for (const running of this.ctx.runningTurns.values()) {
+      if (running.summaryTimer) {
+        clearTimeout(running.summaryTimer)
+        running.summaryTimer = undefined
+      }
+    }
     this.ctx.stopScheduler()
     for (const [sessionId, abort] of this.ctx.aborts) {
       this.ctx.recordStop(sessionId, "daemon_shutdown")
@@ -1070,11 +1095,16 @@ export class SessionService {
   pruneAgentImages(now?: number): Promise<{ removed: number; freedBytes: number; keptBytes: number } | null> { return this.ctx.pruneAgentImages(now) }
   private publicSession(id: string) { return _publicSession.call(this.ctx, id) }
   private queueSnapshot(cwd: string) { return _queueSnapshot.call(this.ctx, cwd) }
+  openLanFile(sessionId: string, params: Record<string, unknown>) { return this.ctx.openLanFile(sessionId, params) }
   readAttachment(sessionId: string, attachmentId: string): Promise<{ data: Uint8Array; mediaType: string } | null> { return this.ctx.readAttachment(sessionId, attachmentId) }
   readTurnPreview(sessionId: string, turnId: string, path: string, side: string, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string } | null> { return this.ctx.readTurnPreview(sessionId, turnId, path, side, signal) }
   refreshAgents(): Promise<void> { return this.ctx.refreshAgents() }
   private retitleFromAgent(sessionId: string, title: string) { _retitleFromAgent.call(this.ctx, sessionId, title) }
   revokeFileTransfers(deviceKey: string): void { this.ctx.revokeFileTransfers(deviceKey) }
+  setAllowedBlobBases(bases: readonly string[]): void {
+    const mapped = bases.map((b) => blobBaseFromRelay(b)).filter((b): b is string => Boolean(b))
+    this.ctx.files.setAllowedBlobBases(mapped)
+  }
   revokePreviewOwner(deviceKey: string): void { this.ctx.preview.dropOwner(deviceKey) }
   startScheduler(): void { this.ctx.startScheduler() }
   stopScheduler(): void { this.ctx.stopScheduler() }

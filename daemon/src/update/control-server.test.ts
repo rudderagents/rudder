@@ -92,7 +92,7 @@ test("accepts update.status with v=2 before hello on /v1/ws", async () => {
       c.send({ v, id: `s${v}`, type: "invoke", method: "update.status" })
       const reply = await c.next((m) => m.id === `s${v}`)
       expect(reply.type).toBe("result")
-      expect(reply.v).toBe(1)
+      expect(reply.v).toBe(v)
       expect((reply.result as UpdateStatus).phase).toBe("available")
     }
   } finally {
@@ -100,14 +100,16 @@ test("accepts update.status with v=2 before hello on /v1/ws", async () => {
   }
 })
 
-test("other methods with v=2 still answer bad_frame", async () => {
+test("other methods with v=2 answer unsupported_protocol preserving id", async () => {
   const c = await open(phoneKey)
   try {
     c.send({ v: 2, id: "x", type: "invoke", method: "session.list" })
     const reply = await c.next((m) => m.type === "error")
-    expect((reply.error as { code: string }).code).toBe("bad_frame")
+    expect(reply.id).toBe("x")
+    expect(reply.error).toMatchObject({ code: "unsupported_protocol", version: 2, protocol: 1, protocolMin: 1 })
     c.send({ v: 2, id: "y", type: "invoke", method: "update.install" })
-    await c.next((m) => m.type === "error" && m.id === "parse")
+    const reply2 = await c.next((m) => m.type === "error" && m.id === "y")
+    expect(reply2.error).toMatchObject({ code: "unsupported_protocol", version: 2, protocol: 1, protocolMin: 1 })
   } finally {
     c.ws.close()
   }

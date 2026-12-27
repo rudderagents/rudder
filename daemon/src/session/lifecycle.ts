@@ -306,6 +306,7 @@ export async function createSession(this: SessionServiceHost, params: Record<str
 function evictSessionRuntimeState(host: SessionServiceHost, id: string): void {
   clearTimeout(host.resumeTimers.get(id))
   host.resumeTimers.delete(id)
+  host.clearRunningTurn(id)
   host.volatileAtVersion.delete(id)
   host.latestTurns.delete(id)
   host.leftRunning.delete(id)
@@ -317,6 +318,7 @@ function evictSessionRuntimeState(host: SessionServiceHost, id: string): void {
   host.turnSteps.delete(id)
   host.replyDispositions.delete(id)
   host.backgroundPaused.delete(id)
+  host.skippedQuestionTurns.delete(id)
   host.agentSpoke.delete(id)
   host.followUpDue.delete(id)
   host.stuckTurns.delete(id)
@@ -364,6 +366,106 @@ export async function deleteSession(this: SessionServiceHost, id: string) {
     removeSnapshotArchives(this.store.path, id).catch((error) => console.warn("rudderd: could not remove turn archives:", error)),
   ])
   return { ok: true }
+}
+
+export async function deleteManySessions(this: SessionServiceHost, ids: string[]) {
+  const uniqueIds = [...new Set(ids.filter((id): id is string => typeof id === "string" && id.length > 0))]
+  if (uniqueIds.length === 0) return { ok: true, deleted: [] as string[] }
+
+  // Acquire mutation locks in deterministic order so concurrent batch deletes cannot deadlock or half-lock.
+  const lockOrder = [...uniqueIds].sort()
+  for (const id of lockOrder) {
+    this.requireMutationFree(id)
+    if (this.startingQueued.has(id)) throw Object.assign(new Error("session is busy"), { code: "busy" })
+  }
+  const owner = Symbol()
+  for (const id of lockOrder) this.sessionMutations.set(id, owner)
+
+  const deletedSet = new Set<string>()
+  try {
+    for (const id of uniqueIds) {
+      if (this.generating.has(id)) await this.stopTurn(id, STOP_GRACE_MS, "session_removed")
+    }
+    for (const id of uniqueIds) {
+      await this.turnSettled(id)
+      this.requireIdle(id)
+    }
+
+    type StoredSession = NonNullable<ReturnType<SessionServiceHost["store"]["getSession"]>>
+    const existingSessions: StoredSession[] = []
+    const alreadyDeletedIds: string[] = []
+    const alreadyDeletedSet = new Set<string>()
+    for (const id of uniqueIds) {
+      const session = this.store.getSession(id)
+      if (!session) {
+        if (this.store.sessionWasDeleted(id)) {
+          alreadyDeletedIds.push(id)
+          alreadyDeletedSet.add(id)
+          deletedSet.add(id)
+        }
+        continue
+      }
+      existingSessions.push(session)
+    }
+
+    const removed: Array<{ id: string; version: number; session: StoredSession }> = []
+    if (existingSessions.length > 0) {
+      this.store.transaction(() => {
+        for (const session of existingSessions) {
+          for (const cwd of this.attachmentRoots(session)) this.store.stageAttachmentCleanup(session.id, cwd)
+          this.store.deleteSession(session.id)
+          removed.push({ id: session.id, version: this.store.sessionVersion(), session })
+        }
+      })
+    }
+
+    for (const entry of removed) {
+      this.cancelQueued(entry.id)
+      this.writeBatcher.discardSession(entry.id)
+      deletedSet.add(entry.id)
+      this.publishDomainEvent({ type: "session.deleted", sessionId: entry.id })
+      this.broadcast(eventFrame("session.removed", { id: entry.id, version: entry.version }))
+      evictSessionRuntimeState(this, entry.id)
+      this.handoff?.forget(entry.id)
+      this.preview.forgetSession(entry.id)
+      this.files.forgetSession(entry.id)
+      forgetTurnPreviewCacheForSession(entry.id)
+      this.forgetAgentSession(entry.session)
+    }
+    if (removed.length > 0) {
+      for (let index = this.rules.length - 1; index >= 0; index -= 1) {
+        if (deletedSet.has(this.rules[index]!.sessionId)) this.rules.splice(index, 1)
+      }
+    }
+
+    const purgeIds = [...alreadyDeletedIds, ...removed.map((entry) => entry.id)]
+    if (purgeIds.length > 0) {
+      const limit = 4
+      let next = 0
+      const workers = Array.from({ length: Math.min(limit, purgeIds.length) }, async () => {
+        while (next < purgeIds.length) {
+          const id = purgeIds[next++]!
+          if (alreadyDeletedSet.has(id)) {
+            await this.cleanupAttachmentJobs(id)
+          } else {
+            await Promise.all([
+              this.store.purgeMessages(id).catch((error) => console.warn("rudderd: could not purge deleted session messages:", error)),
+              this.cleanupAttachmentJobs(id),
+              removeSnapshotArchives(this.store.path, id).catch((error) => console.warn("rudderd: could not remove turn archives:", error)),
+            ])
+          }
+        }
+      })
+      await Promise.all(workers)
+    }
+
+    return { ok: true, deleted: uniqueIds.filter((id) => deletedSet.has(id)) }
+  } finally {
+    for (const id of lockOrder) {
+      if (this.sessionMutations.get(id) === owner) this.sessionMutations.delete(id)
+      if (!deletedSet.has(id)) this.flushOutbound(id)
+    }
+  }
 }
 
 export async function cleanupAttachmentJobs(this: SessionServiceHost, sessionId?: string) {
@@ -685,12 +787,15 @@ export async function rewindSession(this: SessionServiceHost, id: string, seq: u
   this.cancelLimitResume(id, false)
   this.pendingSteer.delete(id)
   const generation = updated?.generation ?? 0
-  this.broadcast(eventFrame("message.invalidate", { sessionId: id, reason: "rewind", generation }))
-  this.pushTail(id)
-  const native = nativeId && nativeCut && await this.rewindNative(session, nativeCut)
-  const resumeAt = this.agentFlags(session.agent)?.rewindTracksResumeAt ? nativeCut?.kept.lastMessageId : undefined
-  if (!native || !nativeId || !this.store.bindRewoundNative(id, generation, nativeId, resumeAt)) {
-    this.forgetAgentSession(session)
+  try {
+    const native = nativeId && nativeCut && await this.rewindNative(session, nativeCut)
+    const resumeAt = this.agentFlags(session.agent)?.rewindTracksResumeAt ? nativeCut?.kept.lastMessageId : undefined
+    if (!native || !nativeId || !this.store.bindRewoundNative(id, generation, nativeId, resumeAt)) {
+      this.forgetAgentSession(session)
+    }
+  } finally {
+    this.broadcast(eventFrame("message.invalidate", { sessionId: id, reason: "rewind", generation }))
+    this.pushTail(id)
   }
   const pub = this.publicSession(id)!
   this.broadcast(eventFrame("session.upsert", pub))

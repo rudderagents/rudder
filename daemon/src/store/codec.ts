@@ -507,9 +507,11 @@ function approxFullBytes(row: Pick<MessageRow, "id" | "session_id" | "kind" | "r
 const LIVE_OUTLINE_STATUS = new Set(["completed", "done", "failed", "cancelled", "declined"])
 const LIVE_IDLE_NEWEST_OUTLINE_STATUS = new Set(["completed", "done"])
 
-function shouldOutlineLiveTool(tool: ToolPayload, isNewest: boolean, sessionIdle: boolean): boolean {
-  if (!isNewest) return LIVE_OUTLINE_STATUS.has(tool.status)
-  return sessionIdle && LIVE_IDLE_NEWEST_OUTLINE_STATUS.has(tool.status)
+function shouldOutlineLiveTool(tool: ToolPayload, isNewest: boolean, isNewestTool: boolean, sessionIdle: boolean): boolean {
+  if (isNewest) return sessionIdle && LIVE_IDLE_NEWEST_OUTLINE_STATUS.has(tool.status)
+  // Clients pull the turn's trailing failed/cancelled tool out of the process fold expanded under the reply.
+  if (isNewestTool && (tool.status === "failed" || tool.status === "cancelled")) return false
+  return LIVE_OUTLINE_STATUS.has(tool.status)
 }
 
 export function messageOutline(row: MessageRow, lastPromptSeq: number | null, options: LiveOutlineOptions = {}): OutlineMessage {
@@ -518,8 +520,9 @@ export function messageOutline(row: MessageRow, lastPromptSeq: number | null, op
     // Earlier settled tools in a live turn fold into the process pill and expand on demand via `message.bodies`.
     // The newest row stays full while active; once idle, a finished tool outlines while a trailing failure stays full.
     const isNewest = row.seq === options.newestSeq
+    const isNewestTool = options.newestToolSeq !== undefined && row.seq === options.newestToolSeq
     const settled = options.sessionIdle === true || !isNewest
-    if (options.liveOutline && row.kind === "tool" && full.tool && shouldOutlineLiveTool(full.tool, isNewest, options.sessionIdle === true)) {
+    if (options.liveOutline && row.kind === "tool" && full.tool && shouldOutlineLiveTool(full.tool, isNewest, isNewestTool, options.sessionIdle === true)) {
       return outlineTool(row, full)
     }
     if (options.liveOutline && settled && row.kind === "reasoning") return outlineReasoning(row, full)
@@ -578,8 +581,19 @@ export function outlineTranscript(
   const capped = rows.length > maxMessages ? rows.slice(rows.length - maxMessages) : rows
   if (capped.length === 0) return []
   const newestSeq = options.newestSeq ?? rows.at(-1)?.seq
+  let newestToolSeq = options.newestToolSeq
+  if (options.liveOutline && lastPromptSeq !== null && newestToolSeq === undefined) {
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i]!
+      if (lastPromptSeq !== null && row.seq <= lastPromptSeq) break
+      if (row.kind === "tool") {
+        newestToolSeq = row.seq
+        break
+      }
+    }
+  }
   const messages = capped.map((row) =>
-    messageOutline(row, lastPromptSeq, { liveOutline: options.liveOutline, newestSeq, sessionIdle: options.sessionIdle }),
+    messageOutline(row, lastPromptSeq, { liveOutline: options.liveOutline, newestSeq, newestToolSeq, sessionIdle: options.sessionIdle }),
   )
   let boundTotal = 1 + messages.length
   for (let i = 0; i < messages.length; i++) boundTotal += outlineSizeBound(messages[i])
@@ -672,6 +686,7 @@ export function readOutlineMessages(
       const outlined = messageOutline(row, lastPromptSeq, {
         liveOutline: options.liveOutline,
         newestSeq: options.newestSeq,
+        newestToolSeq: options.newestToolSeq,
         sessionIdle: options.sessionIdle,
       })
       const separator = kept.length === 0 ? 0 : 1
@@ -856,6 +871,7 @@ export function readOutlineMessagesCardAware(
       const outlined = messageOutline(row, lastPromptSeq, {
         liveOutline: options.liveOutline,
         newestSeq: options.newestSeq,
+        newestToolSeq: options.newestToolSeq,
         sessionIdle: options.sessionIdle,
       })
       const delta = tracker.peekDelta(row, outlined)

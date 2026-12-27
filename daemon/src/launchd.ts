@@ -358,7 +358,7 @@ function check(ctx: ServiceContext, argv: string[]): RunResult {
   return result
 }
 
-const APP_MANAGED = 'Rudder.app manages the service on this Mac. Use the app\'s settings, or "Hand Back to Homebrew" there first.'
+const APP_MANAGED = 'Rudder.app manages the service on this Mac. Use Rudder Settings › Computer, or choose "Manage with Homebrew" there first.'
 
 /** install and uninstall leave a service Rudder.app registered alone: two owners would fight over one data dir. */
 function refuseAppManaged(ctx: ServiceContext) {

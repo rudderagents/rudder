@@ -4,7 +4,7 @@ import type { DeviceRow } from "../store"
 import type { AccountDevice } from "./device-list"
 import { deviceAddedPayload, deviceAddedText, deviceAppLocale, platformLabel, recoveryAlertPayload, recoveryAlertText } from "./device-notice"
 
-const row = (live_start: string | null | undefined) => ({ id: "d", live_start }) as unknown as DeviceRow
+const row = (live_start: string | null | undefined, locale?: string | null) => ({ id: "d", live_start, locale }) as unknown as DeviceRow
 
 describe("new device notice", () => {
   test("deviceAddedTextFollowsTheAppLanguage", () => {
@@ -64,7 +64,7 @@ describe("new device notice", () => {
     expect(deviceAddedPayload(device, "de")).toMatchObject({
       memberId: "m1",
       deviceName: "Android",
-      body: "Gerade angemeldet: Android. Waren Sie das nicht? Tippen Sie hier, um das Gerät zu entfernen.",
+      body: "Android hat sich gerade angemeldet. Falls Sie das nicht waren, entfernen Sie dieses Gerät.",
     })
     expect(deviceAddedPayload({ ...device, platform: null }, "zh-Hant")).toMatchObject({
       deviceName: "裝置",
@@ -73,11 +73,13 @@ describe("new device notice", () => {
     expect(deviceAddedText("ja", { name: "", platform: "unknown" }).body).toContain("デバイス")
   })
 
-  test("deviceLocaleComesFromLiveStart", () => {
+  test("deviceLocalePrefersTopLevelThenLiveStartAndDefaultsToEnglish", () => {
     expect(deviceAppLocale(row('{"locale":"en","token":"t"}'))).toBe("en")
-    expect(deviceAppLocale(row(null))).toBe("zh-Hans")
-    expect(deviceAppLocale(row(undefined))).toBe("zh-Hans")
-    expect(deviceAppLocale(row("{not json"))).toBe("zh-Hans")
+    expect(deviceAppLocale(row('{"locale":"en","token":"t"}', "de"))).toBe("de")
+    expect(deviceAppLocale(row(null, "ja"))).toBe("ja")
+    expect(deviceAppLocale(row(null))).toBe("en")
+    expect(deviceAppLocale(row(undefined))).toBe("en")
+    expect(deviceAppLocale(row("{not json"))).toBe("en")
   })
 })
 

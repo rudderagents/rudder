@@ -378,4 +378,89 @@ describe("CardFsm unit transitions and invariants", () => {
     expect(hasEffect(res.effects, "ScheduleDispatch")).toHaveLength(1)
     expect(hasEffect(res.effects, "FlushNeeded")).toEqual([{ type: "FlushNeeded", reassert: true }])
   })
+
+  test("emits ResolveDelegatedFallback at all 5 abandonment sites for waits/failures and never for done", () => {
+    const makeDelegated = (kind: "waiting" | "question" | "failed" | "done") => {
+      let s = createCardFsmState(1000)
+      s = step(s, { type: "EnqueueFrame", frame: makeFrame({ kind, deliveryId: `del-${kind}`, noticeKey: `n-${kind}` }) }, 1000).state
+      s = step(s, { type: "DispatchReady", gen: s.gen }, 1000).state
+      s = step(
+        s,
+        { type: "PostFailed", gen: s.gen, event: "update", error: "timeout", retryable: true, skipFallback: true, delegated: true, noticeKey: `n-${kind}` },
+        1100,
+      ).state
+      return s
+    }
+
+    for (const kind of ["waiting", "question", "failed"] as const) {
+      // 1. EnqueueFrame
+      const s1 = makeDelegated(kind)
+      const r1 = step(s1, { type: "EnqueueFrame", frame: makeFrame({ kind: "waiting", deliveryId: "del-next", noticeKey: "n-next" }) }, 1200)
+      expect(hasEffect(r1.effects, "ResolveDelegatedFallback")).toEqual([
+        { type: "ResolveDelegatedFallback", noticeKey: `n-${kind}`, deliveryId: `del-${kind}`, kind },
+      ])
+      expect(hasEffect(r1.effects, "FallbackNotice")).toEqual([])
+
+      // 2. PostSucceeded (for a different frame)
+      let s2 = makeDelegated(kind)
+      s2 = step(s2, { type: "EnqueueFrame", frame: makeFrame({ kind: undefined, deliveryId: undefined, noticeKey: undefined, breakRetry: true }) }, 1200).state
+      s2 = step(s2, { type: "DispatchReady", gen: s2.gen }, 1200).state
+      const r2 = step(s2, { type: "PostSucceeded", gen: s2.gen, event: "update", priority: 5 }, 1300)
+      expect(hasEffect(r2.effects, "ResolveDelegatedFallback")).toEqual([
+        { type: "ResolveDelegatedFallback", noticeKey: `n-${kind}`, deliveryId: `del-${kind}`, kind },
+      ])
+
+      // 3. PostFailed dropCard (ResolveDelegatedFallback must precede DropCard)
+      let s3 = makeDelegated(kind)
+      s3 = step(s3, { type: "EnqueueFrame", frame: makeFrame({ kind: undefined, deliveryId: undefined, noticeKey: undefined, breakRetry: true }) }, 1200).state
+      s3 = step(s3, { type: "DispatchReady", gen: s3.gen }, 1200).state
+      const r3 = step(s3, { type: "PostFailed", gen: s3.gen, event: "update", error: "410", retryable: false, dropCard: true }, 1300)
+      const resolveIdx = r3.effects.findIndex((e) => e.type === "ResolveDelegatedFallback")
+      const dropIdx = r3.effects.findIndex((e) => e.type === "DropCard")
+      expect(resolveIdx).toBeGreaterThanOrEqual(0)
+      expect(resolveIdx).toBeLessThan(dropIdx)
+
+      // 4. PostFailed stopPending
+      let s4 = makeDelegated(kind)
+      s4 = step(s4, { type: "EnqueueFrame", frame: makeFrame({ kind: undefined, deliveryId: undefined, noticeKey: undefined, breakRetry: true }) }, 1200).state
+      s4 = step(s4, { type: "DispatchReady", gen: s4.gen }, 1200).state
+      const r4 = step(s4, { type: "PostFailed", gen: s4.gen, event: "update", error: "bad_ticket", retryable: false, stopPending: true }, 1300)
+      expect(hasEffect(r4.effects, "ResolveDelegatedFallback")).toEqual([
+        { type: "ResolveDelegatedFallback", noticeKey: `n-${kind}`, deliveryId: `del-${kind}`, kind },
+      ])
+
+      // 5. BeginEnd
+      const s5 = makeDelegated(kind)
+      const r5 = step(s5, { type: "BeginEnd" }, 1200)
+      expect(hasEffect(r5.effects, "ResolveDelegatedFallback")).toEqual([
+        { type: "ResolveDelegatedFallback", noticeKey: `n-${kind}`, deliveryId: `del-${kind}`, kind },
+      ])
+    }
+
+    // Done emits neither ResolveDelegatedFallback nor out-of-band FallbackNotice across all 5 sites.
+    const sd = makeDelegated("done")
+    expect(hasEffect(step(sd, { type: "EnqueueFrame", frame: makeFrame({ kind: "waiting", deliveryId: "d2", noticeKey: "n2" }) }, 1200).effects, "ResolveDelegatedFallback")).toEqual([])
+    expect(hasEffect(step(sd, { type: "BeginEnd" }, 1200).effects, "ResolveDelegatedFallback")).toEqual([])
+
+    // Same noticeKey sitting in pending while a different frame is in flight never suppresses ResolveDelegatedFallback or adds redundant FallbackNotice.
+    for (const site of ["liveGone", "dropCard", "stopPending", "beginEnd"] as const) {
+      let s = makeDelegated("question")
+      s = step(s, { type: "EnqueueFrame", frame: makeFrame({ kind: undefined, deliveryId: undefined, noticeKey: undefined, breakRetry: true }) }, 1200).state
+      s = step(s, { type: "DispatchReady", gen: s.gen }, 1200).state
+      // Re-rendered frame for the same noticeKey sits in pending while the unrelated frame is in flight.
+      s = step(s, { type: "EnqueueFrame", frame: makeFrame({ kind: undefined, deliveryId: undefined, noticeKey: "n-question" }) }, 1250).state
+      const res =
+        site === "liveGone"
+          ? step(s, { type: "PostSucceeded", gen: s.gen, event: "update", priority: 10, liveGone: true }, 1300)
+          : site === "dropCard"
+            ? step(s, { type: "PostFailed", gen: s.gen, event: "update", error: "410", retryable: false, dropCard: true }, 1300)
+            : site === "stopPending"
+              ? step(s, { type: "PostFailed", gen: s.gen, event: "update", error: "bad", retryable: false, stopPending: true }, 1300)
+              : step(s, { type: "BeginEnd" }, 1300)
+      expect(hasEffect(res.effects, "ResolveDelegatedFallback")).toEqual([
+        { type: "ResolveDelegatedFallback", noticeKey: "n-question", deliveryId: "del-question", kind: "question" },
+      ])
+      expect(hasEffect(res.effects, "FallbackNotice")).toEqual([])
+    }
+  })
 })

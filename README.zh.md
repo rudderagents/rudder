@@ -80,8 +80,9 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
       <b>Android</b><br>
       <sub>即将上线</sub>
       <br><br>
-      <b>Linux · Windows · 仅命令行 Mac</b><br>
-      <code>brew install rudderagents/tap/rudder</code>
+      <b>仅命令行 Mac（Homebrew）</b><br>
+      <code>brew install rudderagents/tap/rudder</code><br>
+      <sub>仅适用 macOS · Linux / Windows 见下文</sub>
       <br><br>
       <sub><a href="#命令行安装与使用">查看命令行安装与使用 →</a></sub>
     </td>
@@ -90,7 +91,7 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
 
 > **仓库范围。** 本仓库仅以 [Apache License 2.0](#许可证) 开源电脑端守护进程（`daemon/`）、启动器（`crates/rudder-launcher/`）和协议定义（`daemon/src/protocol.ts`、`protocol/swift/`，即 Swift 包 `RudderProtocol`）。**Mac 版 Rudder**（免费闭源客户端，经 Apple Developer ID 签名与公证，为方便下载附挂于 Release [`mac-v1.0.0`](https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0)）、**iPhone / Apple Watch** App、**Android** App、中继服务和推送网关单独分发。守护进程发起的全部外连见 [NETWORK.md](NETWORK.md)。
 >
-> **免费与 Pro。** 同一局域网或 Tailscale 直连免费，最多连接 3 台电脑。**Rudder Pro** 支持端到端加密出门中继，最多连接 10 台电脑。
+> **免费与 Pro。** 局域网和 Tailscale 直连免费，支持最多 3 台电脑、同时运行 3 个会话。**Rudder Pro** 提供端到端加密出门中继，离开电脑也能查看进度、回复 Agent、批准操作，省去自行配置远程网络的步骤，并支持最多 10 台电脑、更多同时运行的会话及更多主题与图标。
 
 ## 核心功能
 
@@ -151,7 +152,7 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
   <img alt="出门在外，中继只转发端到端加密的密文" src="docs/assets/feature-relay-zh.webp" width="100%">
 </p>
 
-在同一 Wi‑Fi 或 Tailscale tailnet 里，手机会自动发现电脑（`_rudder._tcp`）并直连（`https`/`wss`，端口 `7749`，App 按指纹钉住自签证书）。支持 6 位码配对（120 秒内有效）或扫一次性二维码。账号是可选的：运行 `rudder login` 只是把这台电脑加入账号，便于在其他已登录设备上找到。
+在局域网或 Tailscale tailnet 里，手机会自动发现电脑（`_rudder._tcp`）并直连（`https`/`wss`，端口 `7749`，App 按指纹钉住自签证书）。支持 6 位码配对（120 秒内有效）或扫一次性二维码。账号是可选的：运行 `rudder login` 只是把这台电脑加入账号，便于在其他已登录设备上找到。
 
 无法直连时，**Rudder Pro** 通过官方中继查看和回复会话，数据另有一层端到端加密（Noise，密钥来自你的配对），中继只转发它解不开的密文。详见 [NETWORK.md](NETWORK.md)。
 
@@ -178,7 +179,7 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
   rudder
   ```
   适用于 macOS 13（Ventura）或更高版本。Homebrew 会为 Apple 芯片或 Intel 处理器选择对应的已签名、公证的安装包。
-- **Linux**：公开的 Homebrew formula 支持 Linux x64 与 arm64；请在[发布文件列表](https://github.com/rudderagents/homebrew-tap/releases)中查看已发布的安装包。从源码或二进制启动时，保持运行终端或用自行配置的服务管理器托管。
+- **Linux**：目前公开的 Homebrew 安装包仅适用于 macOS；请在[发布文件列表](https://github.com/rudderagents/homebrew-tap/releases)中查看是否有 Linux x64 / arm64 安装包，或从本仓库构建。从源码或二进制启动时，保持运行终端或用自行配置的服务管理器托管。
 - **Windows**：Windows x64 和 arm64 安装包（启动器 `rudder.exe` 与种子运行时 `runtime\rudder.exe`）直接在本公开仓库的 GitHub Actions（`.github/workflows/windows.yml`）中构建。正式签名的 Windows 发布包将在 SignPath Foundation 审核通过后上线（详见[代码签名政策](#代码签名政策)）。安装后，可使用 `rudder install`、`rudder status` 和 `rudder uninstall` 管理登录时启动的计划任务。
 
 ### 常用命令
@@ -186,8 +187,8 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
 ```sh
 rudder                       # 在当前终端运行，打开配对窗口并显示二维码
 rudder login                 # 把这台电脑加入你的 Rudder 账号（打印一个链接，在已登录的设备上确认）
-rudder logout                # 从账号里移除这台电脑；已配对的手机照常使用
-rudder pair                  # 打开 10 分钟配对窗口并显示新的配对码（仅本机）
+rudder logout                # 从账号里移除这台电脑；已配对的手机仍可正常使用
+rudder pair                  # 打开 10 分钟配对窗口并显示新的配对二维码（仅本机）
 rudder devices               # 列出已配对的手机
 rudder devices revoke NAME   # 断开某台手机；它需要重新配对
 rudder relay on|off          # 是否使用官方中继（默认：开）
@@ -195,7 +196,7 @@ rudder attach ID [--now]     # 在本终端接续一个手机会话
 rudder --version
 ```
 
-如果已经有守护进程在跑，`rudder` 会显示它的新配对码，而不会再起一份。配对窗口开 10 分钟，或直到有手机配对成功；6 位码 120 秒内有效（输错 3 次作废），二维码一次性有效。
+如果守护进程已在运行，`rudder` 会直接显示新的配对二维码，不会重复启动。配对窗口开 10 分钟，或直到有手机配对成功；6 位码 120 秒内有效（输错 3 次作废），二维码一次性有效。
 
 <details>
 <summary><b>macOS 后台模式（LaunchAgent）、文件位置与升级</b></summary>
@@ -213,7 +214,7 @@ rudder uninstall [--purge]   # 移除 LaunchAgent（--purge 同时删除数据�
 | 日志 | `~/Library/Logs/Rudder/com.zysuccess.rudderd.out.log`、`….err.log` |
 | 数据 | `~/Library/Application Support/Rudder`（可用 `RUDDER_HOME` 覆盖） |
 
-`rudder install` 会把登录 shell 的 `PATH` 写进 plist，确保 LaunchAgent 找到你的命令行工具。用 Homebrew 安装时，plist 跑的是稳定链接（Apple 芯片上是 `/opt/homebrew/bin/rudder`，Intel 上是 `/usr/local/bin/rudder`），升级后仍然有效。再跑一次 `rudder install` 会在新二进制上重新加载服务。
+`rudder install` 会把登录 shell 的 `PATH` 写进 plist，确保 LaunchAgent 找到你的命令行工具。用 Homebrew 安装时，plist 运行的是稳定链接（Apple 芯片上是 `/opt/homebrew/bin/rudder`，Intel 上是 `/usr/local/bin/rudder`），升级后仍然有效。再次运行 `rudder install` 即可加载新版本。
 
 ```sh
 brew upgrade rudder && rudder install                  # 升级（让后台模式切到新二进制）
@@ -241,13 +242,13 @@ Mac 版 Rudder 和脚本依赖以下名称，在 1.x 内保持稳定。
 </details>
 
 <details>
-<summary><b>关掉网络功能</b></summary>
+<summary><b>关闭网络功能</b></summary>
 
 | 变量 | 效果 |
 |---|---|
 | `RUDDER_RELAY=off`（或 `rudder relay off`） | 不创建中继密钥，也不向外连接中继 |
 | `RUDDER_PUSH_GATEWAY=off` | 不发送锁屏通知 |
-| `RUDDER_UPDATE_CHECK=off` | 不每日检查是否有新的 Homebrew 版本 |
+| `RUDDER_UPDATE_CHECK=off` | 关闭更新检查 |
 
 已加入 Rudder 账号的电脑仍会连接账号服务。运行 `rudder logout` 可将电脑移出账号。
 
@@ -314,9 +315,7 @@ swift test --package-path protocol/swift
 
 ## 代码签名政策
 
-免费代码签名由 [SignPath.io](https://signpath.io/) 提供，签名证书由 [SignPath Foundation](https://signpath.org/) 签发。
-
-macOS 发布包使用 Apple Developer ID（`Team ID: RU6YBAV7ZA`）签名并通过 Apple 公证。Windows 二进制在 GitHub Actions（`.github/workflows/windows.yml`）中构建，正在申请接入 SignPath Foundation；未签名的 CI 产物不会作为签名版本分发。签名范围、团队角色与校验方式见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)，隐私条款见[隐私政策](https://rudderagents.com/zh/privacy/)，守护进程的全部外连见 [NETWORK.md](NETWORK.md)。
+macOS 发布包使用 Apple Developer ID（`Team ID: RU6YBAV7ZA`）签名并通过 Apple 公证。Windows 二进制在 GitHub Actions（`.github/workflows/windows.yml`）中构建；正在申请接入 SignPath Foundation，未签名的 CI 产物不会作为签名版本分发。签名范围、团队角色与校验方式见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)，隐私条款见[隐私政策](https://rudderagents.com/zh/privacy/)，守护进程的全部外连见 [NETWORK.md](NETWORK.md)。
 
 ## 安全
 

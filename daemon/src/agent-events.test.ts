@@ -298,7 +298,7 @@ describe("questions that take options only", () => {
     expect(question.answerSpec?.items.map((item) => item.otherFieldId)).toEqual(["field-1", undefined, "field-3", undefined])
     expect(watchQuestion(question).phoneOnly).toBe(true)
 
-    const queued = await h.service.invoke("message.send", { sessionId: id, text: "按推荐", clientMessageId: crypto.randomUUID() }, "queue")
+    const queued = await h.service.invoke("queue.insert", { sessionId: id, index: 0, text: "按推荐", clientMessageId: crypto.randomUUID() }, "queue")
     expect(queued.result).toHaveProperty("queued")
     const open = async () => {
       const result = await h.service.invoke("session.open", { id, markRead: false, queue: true }, crypto.randomUUID())
@@ -916,9 +916,14 @@ describe("usage and native session", () => {
     await cutting.promise
     expect(h.store.getSession(id)).toMatchObject({ generation: 1, native_id: null, carry_seq: prompts[2]! - 1 })
     expect(h.rows(id).filter((row) => row.role === "user").map((row) => row.text)).toEqual(["one", "two"])
+    expect(h.events.filter((e) => e.name === "message.invalidate")).toHaveLength(0)
     confirm.resolve(true)
     expect((await rewinding).type).toBe("result")
     expect(h.store.getSession(id)).toMatchObject({ generation: 1, native_id: "N1", carry_seq: 0 })
+    const invalidateIndex = h.events.findIndex((e) => e.name === "message.invalidate")
+    const upsertIndex = h.events.findLastIndex((e) => e.name === "session.upsert")
+    expect(invalidateIndex).toBeGreaterThanOrEqual(0)
+    expect(upsertIndex).toBeGreaterThan(invalidateIndex)
   })
 
   test("a rewind inside a turn, or one the agent refuses, carries the transcript over instead", async () => {

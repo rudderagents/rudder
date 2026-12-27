@@ -354,17 +354,30 @@ function inferCommitScope(files: GitFile[]): string {
   return /^[a-zA-Z0-9_-]{1,20}$/.test(top) ? top.toLowerCase() : ""
 }
 
+const ADDED_SYMBOL_RE = /\b(?:async\s+def|def|fn|function|class|struct|enum|interface|protocol|trait|func|fun)\s+([A-Za-z_][A-Za-z0-9_]{2,40})/
+
+function fileBaseName(file: GitFile): string {
+  return file.path.split("/").pop() ?? file.path
+}
+
 function summarizeFileNames(files: GitFile[]): string {
-  const names = files.map((f) => f.path.split("/").pop() ?? f.path).slice(0, 3)
+  const names = files.map(fileBaseName).slice(0, 3)
   if (names.length === 0) return "update workspace files"
   if (names.length === 1) return `update ${names[0]}`
   return `update ${names[0]} and ${files.length - 1} other file${files.length - 1 === 1 ? "" : "s"}`
 }
 
+function alternativeFileSummary(files: GitFile[]): string {
+  if (files.length === 0) return "refine workspace files"
+  if (files.length === 1) return `refine ${fileBaseName(files[0]!)}`
+  if (files.length === 2) return `update ${fileBaseName(files[0]!)} and ${fileBaseName(files[1]!)}`
+  return `update ${files.slice(0, 2).map(fileBaseName).join(", ")} (+${files.length - 2})`
+}
+
 function extractAddedSymbol(patch: string): string | null {
   for (const line of patch.split("\n")) {
     if (!line.startsWith("+") || line.startsWith("+++")) continue
-    const match = /\b(?:function|class|struct|enum|interface|func|fun)\s+([A-Za-z_][A-Za-z0-9_]{2,32})/.exec(line)
+    const match = ADDED_SYMBOL_RE.exec(line)
     if (match?.[1]) return match[1]
   }
   return null
@@ -393,9 +406,12 @@ export async function gitSuggestCommit(
     const prefix = scope ? `${type}(${scope}): ` : `${type}: `
     const addedSym = extractAddedSymbol(patch)
     const seed = Math.abs((input.styleSeed ?? 0) + (input.regenerate ? 1 : 0)) % 3
+    const primary = addedSym ? `add ${addedSym} handling` : summarizeFileNames(targetFiles)
+    let secondary = addedSym ? summarizeFileNames(targetFiles) : alternativeFileSummary(targetFiles)
+    if (secondary === primary) secondary = `refine ${primary}`
     const candidates = [
-      addedSym ? `add ${addedSym} handling` : summarizeFileNames(targetFiles),
-      summarizeFileNames(targetFiles),
+      primary,
+      secondary,
       `${targetFiles.length} file change${targetFiles.length === 1 ? "" : "s"} in ${scope || "repository"}`,
     ]
     const rawDesc = candidates[seed] ?? candidates[1]!

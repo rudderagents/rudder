@@ -16,7 +16,7 @@ import { Reassembler } from "./relay/frame"
 import { identityFrom } from "./relay/identity"
 import { eventFrame, invokeFrame, type Frame } from "./protocol"
 import { PushNotifier } from "./push"
-import { startServer } from "./server"
+import { isLanRemoteAddress, startServer } from "./server"
 import * as wsSend from "./ws-send"
 import { Store } from "./store"
 import { ensureTlsMaterial } from "./tls"
@@ -2166,6 +2166,84 @@ describe("task D4: pairing window & introduction token lifecycle", () => {
       started.server.stop(true)
       await started.service.shutdown()
       store.db.close()
+    }
+  })
+
+  test("device.registerPush with deviceIdentity clears duplicate phone row and drops its live card", async () => {
+    const store = new Store(":memory:")
+    const adapter = createFakeAdapter()
+    const started = startServer({
+      store,
+      adapter,
+      port: 0,
+      host: "127.0.0.1",
+      push: {
+        gateway: "https://gw.test",
+        fetch: (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as unknown as typeof fetch,
+      } as never,
+    })
+    try {
+      const oldPhone = pairDevice(store, "OldSandbox")
+      const newPhone = pairDevice(store, "NewProd")
+      const sharedId = "L7TYzFiE-HuNpb4sBLQl4xF-c2bbv7l7gNTL0hOYIg8"
+      const oldTicket = "ticket-old-sandbox-1111111"
+      const newTicket = "ticket-new-prod-2222222222"
+      const oldCardToken = "aa".repeat(32)
+      store.db.query("UPDATE devices SET device_identity = ? WHERE id = ?").run(sharedId, oldPhone.deviceId)
+      await started.service.invoke("device.registerPush", { ticket: oldTicket }, "r1", { deviceKey: oldPhone.sessionKey })
+      await started.service.invoke(
+        "liveActivity.register",
+        { scope: "computer", activityId: "act-old", pushToken: oldCardToken, keepSeconds: 300, locale: "zh-Hans" },
+        "c1",
+        { deviceKey: oldPhone.sessionKey },
+      )
+      expect(store.liveCard(oldPhone.sessionKey)?.push_token).toBe(oldCardToken)
+
+      // Claiming the same identity from the new phone clears oldPhone push state and drops its live card.
+      const res = await started.service.invoke(
+        "device.registerPush",
+        { ticket: newTicket, deviceIdentity: sharedId },
+        "r2",
+        { deviceKey: newPhone.sessionKey },
+      )
+      expect(res.type).toBe("result")
+      expect(store.deviceById(oldPhone.deviceId)?.push_token).toBeNull()
+      expect(store.deviceById(newPhone.deviceId)?.device_identity).toBe(sharedId)
+      await Bun.sleep(30)
+      expect(store.liveCard(oldPhone.sessionKey)).toBeNull()
+    } finally {
+      started.server.stop(true)
+      await started.service.shutdown()
+      store.db.close()
+    }
+  })
+
+  test("isLanRemoteAddress recognizes loopback, RFC 1918, link-local, and non-Tailscale ULA while rejecting Tailscale and public IPs", () => {
+    for (const addr of [
+      "127.0.0.1",
+      "192.168.1.5",
+      "10.0.0.2",
+      "172.20.0.5",
+      "::ffff:192.168.1.5",
+      "::1",
+      "fe80::1%en0",
+      "fd12:3456::1",
+    ]) {
+      expect(isLanRemoteAddress(addr)).toBe(true)
+    }
+    for (const addr of [
+      "100.64.0.1",
+      "100.100.100.100",
+      "::ffff:100.64.0.1",
+      "fd7a:115c:a1e0::1",
+      "FD7A:115C:A1E0:0000::1",
+      "8.8.8.8",
+      "2001:db8::1",
+      null,
+      undefined,
+      "",
+    ]) {
+      expect(isLanRemoteAddress(addr)).toBe(false)
     }
   })
 })

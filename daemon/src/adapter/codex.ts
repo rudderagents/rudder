@@ -2804,7 +2804,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
           response = await conn.request("skills/list", { cwds: [cwd], forceReload: true })
         } catch (error) {
           if (error instanceof RpcError && (error.code === -32601 || /unknown variant|method not found/i.test(error.message))) {
-            return codexCommands()
+            return codexCommands(undefined, cwd, conn.configRoot)
           }
           throw error
         }
@@ -2910,7 +2910,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
         }
         if (!setup || setup.discarded || ctx.signal.aborted) {
           if (setup && !setup.discarded) restThread(setup.conn, setup.threadId)
-          ctx.emit({ type: "text", id: `codex:${crypto.randomUUID()}:cancelled`, text: "Cancelled." })
+          ctx.emit({ type: "text", id: `codex:${crypto.randomUUID()}:cancelled`, text: "Cancelled.", notice: true })
         } else {
           const { conn, threadId, forked } = setup
           const priorOverridden = overridden.get(threadId)
@@ -2920,7 +2920,7 @@ export function createCodexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (priorOverridden) overridden.set(threadId, priorOverridden)
             else overridden.delete(threadId)
             restThread(conn, threadId)
-            ctx.emit({ type: "text", id: `codex:${crypto.randomUUID()}:cancelled`, text: "Cancelled." })
+            ctx.emit({ type: "text", id: `codex:${crypto.randomUUID()}:cancelled`, text: "Cancelled.", notice: true })
           } else {
             reportEffective(threadId, runCtx)
             clearTimeout(idleTimers.get(threadId))

@@ -2,7 +2,23 @@ import { beginActivity, isMidSentenceTail } from "../turn-activity"
 import { logActivity, progressed, progressStage, retrying } from "./activity"
 import { markHandled } from "./background-handled"
 import {
-  CLOSED_TOOL, FAILED_TERMINAL_GRACE_MS, PLAN_MARKS, PROVISIONAL_MIN_INTERVAL_MS, PROVISIONAL_REUSE_MS, type QueuePause, type RunningTurn, type SessionServiceHost, type ToolOwnership, type TurnToolTrack, firstLine,
+  CLOSED_TOOL,
+  FAILED_TERMINAL_GRACE_MS,
+  OPEN_PROVISIONAL_BUDGET_MS,
+  PLAN_MARKS,
+  PROVISIONAL_BACKGROUND_DEBOUNCE_MS,
+  PROVISIONAL_MIN_INTERVAL_MS,
+  PROVISIONAL_REUSE_MS,
+  RUNNING_SUMMARY_NAMES_LIMIT,
+  type QueuePause,
+  type RunningTurn,
+  type RunningTurnChangesSummary,
+  type SessionServiceHost,
+  type ToolOwnership,
+  type TurnToolTrack,
+  type WriteWindowClaim,
+  MAX_WRITE_CLAIMS,
+  firstLine,
 } from "./service-types"
 import { recordEffective } from "./effective-settings"
 import {
@@ -13,7 +29,7 @@ import {
 } from "../cards/process-normalizer"
 import { takeResultRows, type ResultBudget } from "../rpc-response"
 import type { TurnExecutionIdentity, TurnTermination } from "../turn-termination"
-import { isAbsolute, relative, sep } from "node:path"
+import { isAbsolute, relative, resolve, sep } from "node:path"
 import { BUILTIN_AGENT_META } from "../adapter/core/builtin-metadata"
 import type { AgentBehaviorFlags } from "../adapter/core/manifest"
 import {
@@ -69,18 +85,22 @@ import {
   changesNames,
   changesTotals,
   archiveTurnSnapshot,
+  classifyShellCommand,
   countTreeEdits,
   currentStates,
   diffSnapshots,
+  headTransitionExcludedPaths,
   IncompleteSnapshotDiff,
   discardSnapshotArchive,
   ownFiles,
+  previewSides,
   snapshotAvailable,
   snapshotPatch,
   skippedChanged,
   SNAPSHOT_TIMEOUT_MS,
   snapshotTree,
   summarizeToolDiffs,
+  type ToolWindow,
   type TurnChanges,
   TURN_FILE_LIMIT,
   type TurnSnapshot,
@@ -227,6 +247,7 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     // arrives may have caught that tool's writes, so the turn then counts its tools' diffs (finishTurnChanges).
     const done = (taken: TurnSnapshot | null) => {
       snapshotDone = true
+      if (taken && track) track.repoTop = taken.top
       return taken
     }
     snapshot = this.queueSnapshot(cwd).then(done, () => done(null))
@@ -517,6 +538,7 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
     if (this.aborts.get(sessionId) === abort) {
       this.aborts.delete(sessionId)
       this.openAsks.delete(sessionId)
+      this.skippedQuestionTurns.delete(sessionId)
     }
     this.generating.delete(sessionId)
     this.replyDeliveries.delete(sessionId)
@@ -571,6 +593,9 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
       ...(outcome.phase === "failed" && failureCopy ? { copy: failureCopy } : {}),
     }
     this.steps.delete(sessionId)
+    // Clear the running turn before broadcasting idle so the closing upsert never carries stale runningChanges.
+    // Nothing awaits before `turnEnds` is populated below, so change reads wait for the settled record.
+    if (turnRow) this.clearRunningTurn(sessionId, turnRow.id)
     // The lock screen waits for the changes: the card and the notice both show them.
     this.emitStatus(sessionId, "idle", { holdLive: true })
     // The turn's rows are flushed; clear live-tail throttle so the final turn-end tail fires immediately.
@@ -627,8 +652,6 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
       const pending = this.turnEnds.get(sessionId) ?? new Map<string, Promise<void>>()
       this.turnEnds.set(sessionId, pending)
       pending.set(turnId, ended)
-      // From here a read waits for the record (`turnSettled`) instead of answering a provisional one.
-      if (this.runningTurns.get(sessionId)?.turnId === turnId) this.runningTurns.delete(sessionId)
       const clear = () => {
         pending.delete(turnId)
         if (pending.size === 0) this.turnEnds.delete(sessionId)
@@ -638,7 +661,6 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
         console.warn(`rudderd: finalizing turn ${turnId} failed:`, error)
       })
     } else {
-      if (turnRow && this.runningTurns.get(sessionId)?.turnId === turnRow.id) this.runningTurns.delete(sessionId)
       const emitLiveIdle = !this.generating.has(sessionId)
       const push = !signal.aborted || silent
         ? this.buildTurnEndPushData(sessionId, noticePrompt, failure, failureInfo, silent, failureCopy, recorded, reply, turnRow?.id)
@@ -657,6 +679,41 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
   }
 }
 
+function pathsOverlap(a: string, b: string): boolean {
+  const normA = resolve(a)
+  const normB = resolve(b)
+  return normA === normB || normA.startsWith(`${normB}${sep}`) || normB.startsWith(`${normA}${sep}`)
+}
+
+function writeStatsOf(track: TurnToolTrack, repoTop?: string): {
+  windows: ToolWindow[]
+  shell: boolean
+  ranGitCommit: boolean
+  ranGitMerge: boolean
+} {
+  const windows: ToolWindow[] = []
+  let shell = false
+  let ranGitCommit = false
+  let ranGitMerge = false
+  for (const [toolId, entry] of track.tools.entries()) {
+    if (entry.status === "declined") continue
+    const window = track.windows.get(toolId)
+    if (entry.kind === "edit") {
+      if ((track.named.get(toolId)?.length ?? 0) === 0 && window) windows.push(window)
+    } else if (entry.kind === "execute") {
+      const command = entry.detail || entry.title
+      const classified = classifyShellCommand(command, repoTop)
+      if (classified.gitCommit) ranGitCommit = true
+      if (classified.gitMerge) ranGitMerge = true
+      if (classified.canMutate) {
+        shell = true
+        if (window) windows.push(window)
+      }
+    }
+  }
+  return { windows, shell, ranGitCommit, ranGitMerge }
+}
+
 export function trackTool(this: SessionServiceHost, sessionId: string, event: Extract<AgentEvent, { type: "tool" }>, diffs: ToolDiff[] | undefined) {
   const track = this.turnTools.get(sessionId)
   if (!track) return
@@ -665,9 +722,12 @@ export function trackTool(this: SessionServiceHost, sessionId: string, event: Ex
   const known = track.tools.get(event.id)
   // A new id goes to the end, so the last entry is the tool started last; an update keeps its place.
   const exitCode = event.exitCode ?? known?.exitCode
-  track.tools.set(event.id, { title: event.title, status: event.status, ...(exitCode !== undefined ? { exitCode } : {}) })
-  if (event.kind === "edit" && diffs?.length) track.diffs.set(event.id, diffs)
-  if (event.kind === "edit") track.images.notePaths((event.diffs ?? []).map((diff) => diff.path))
+  const kind = event.kind !== "other" ? event.kind : (known?.kind ?? event.kind)
+  const detail = event.detail || known?.detail || ""
+  const title = event.title || known?.title || ""
+  track.tools.set(event.id, { title, status: event.status, kind, detail, ...(exitCode !== undefined ? { exitCode } : {}) })
+  if (diffs?.length) track.diffs.set(event.id, diffs)
+  if (kind === "edit" || diffs?.length) track.images.notePaths((event.diffs ?? []).map((diff) => diff.path))
   // A tool waiting for approval is not running yet; its window opens with the first event past pending.
   const now = Date.now()
   const window = track.windows.get(event.id) ?? (event.status === "pending" ? undefined : { start: now })
@@ -675,10 +735,18 @@ export function trackTool(this: SessionServiceHost, sessionId: string, event: Ex
     if (window.end === undefined && CLOSED_TOOL.has(event.status)) window.end = now
     track.windows.set(event.id, window)
   }
-  if (event.kind === "execute") track.shell = true
+  const canMutateShell = kind === "execute" && classifyShellCommand(detail || title, track.repoTop ?? track.cwd).canMutate
+  if (canMutateShell) track.shell = true
   const paths = (event.diffs ?? []).map((diff) => diff.path)
-  if (event.kind === "edit" && event.detail && !event.detail.includes("\n")) paths.push(event.detail)
+  if (kind === "edit" && detail && !detail.includes("\n")) paths.push(detail)
   if (paths.length > 0) track.named.set(event.id, [...new Set([...(track.named.get(event.id) ?? []), ...paths])])
+  if (
+    running?.track === track &&
+    ((Boolean(diffs?.length) && event.status !== "pending" && event.status !== "declined") ||
+      (CLOSED_TOOL.has(event.status) && event.status !== "declined" && (kind === "edit" || canMutateShell)))
+  ) {
+    scheduleProvisionalSummary(this, sessionId, running)
+  }
 }
 
 /** The paths a turn's tools named, with the window of the tool that named it. Declined tools wrote nothing. */
@@ -698,6 +766,23 @@ export async function toolOwnership(this: SessionServiceHost, sessionId: string,
   const parallel = [...this.toolClaims, ...live]
     .filter((claim) => claim.sessionId !== sessionId && claim.start <= endedAt && claim.end >= track.startedAt)
   const before = await snapshot
+  const ownWrite = writeStatsOf(track, before?.top)
+  const otherWindows: ToolWindow[] = []
+  for (const claim of this.writeClaims) {
+    if (claim.sessionId === sessionId || claim.start > endedAt || claim.end < track.startedAt) continue
+    if (before && !pathsOverlap(claim.cwd, before.top)) continue
+    otherWindows.push({ start: claim.start, end: claim.end })
+  }
+  for (const [otherId, other] of this.turnTools) {
+    if (otherId === sessionId || other.startedAt > endedAt) continue
+    if (before && !pathsOverlap(other.cwd ?? WORKSPACE_ROOT, before.top)) continue
+    for (const window of writeStatsOf(other, before?.top).windows) {
+      // Only closed windows contribute tight slack suppression so an unrelated long-running shell command
+      // cannot swallow a concurrent fast writer's file when event delivery lags past 50 ms.
+      if (window.end === undefined) continue
+      otherWindows.push({ start: window.start, end: window.end })
+    }
+  }
   const otherPaths = new Set(parallel.map((claim) => claim.path).filter((path) => {
     if (!before) return false
     const within = relative(before.top, path)
@@ -726,15 +811,32 @@ export async function toolOwnership(this: SessionServiceHost, sessionId: string,
   clearTimeout(timer)
   timedOut = true
   const resolved = (entries: ReadonlySet<string>) => new Set([...entries].map((path) => canonical.get(path) ?? path))
-  return { windows: [...track.windows.values()], named: resolved(ownPaths), others: resolved(otherPaths), shell: track.shell }
+  return {
+    windows: ownWrite.windows,
+    otherWindows,
+    named: resolved(ownPaths),
+    others: resolved(otherPaths),
+    shell: ownWrite.shell,
+    ranGitCommit: ownWrite.ranGitCommit,
+    ranGitMerge: ownWrite.ranGitMerge,
+  }
 }
 
-/** Keeps this turn's named paths for the turns still running; drops claims no running turn overlaps. */
+/** Keeps this turn's named paths and write windows for the turns still running; drops claims no running turn overlaps. */
 export function keepToolClaims(this: SessionServiceHost, sessionId: string, track: TurnToolTrack, endedAt: number) {
   const own = this.claimsOf(sessionId, track, endedAt)
   const running = [...this.turnTools].filter(([id]) => id !== sessionId).map(([, other]) => other.startedAt)
   const floor = running.length > 0 ? Math.min(...running) : Number.POSITIVE_INFINITY
   this.toolClaims = [...this.toolClaims, ...own].filter((claim) => claim.end >= floor)
+  const addedWrites: WriteWindowClaim[] = writeStatsOf(track, track.repoTop ?? track.cwd).windows.map((window) => ({
+    sessionId,
+    cwd: track.repoTop ?? track.cwd ?? WORKSPACE_ROOT,
+    start: window.start,
+    end: window.end ?? endedAt,
+  }))
+  this.writeClaims = [...this.writeClaims, ...addedWrites]
+    .filter((claim) => claim.end >= floor)
+    .slice(-MAX_WRITE_CLAIMS)
 }
 
 /** the turn's picture files as `kind:"image"` rows after its reply. Row ids are per turn, so a replay adds none. */
@@ -943,7 +1045,15 @@ export async function countTurnChanges(this: SessionServiceHost, input: {
     throw error
   }) : undefined
   if (before && after && changed) {
-    const files = input.ownership && changed.length > 0 ? await ownFiles(changed, after, { ...input.ownership, endedAt }) : changed
+    const headExcluded = input.ownership && changed.length > 0
+      ? await headTransitionExcludedPaths(before, after, changed, {
+          ranGitCommit: input.ownership.ranGitCommit,
+          ranGitMerge: input.ownership.ranGitMerge,
+        })
+      : undefined
+    const files = input.ownership && changed.length > 0
+      ? await ownFiles(changed, after, { ...input.ownership, headExcluded, endedAt })
+      : changed
     if (files.length > 0) {
       // Counted over the kept files only when some were left out (a long path list for a big turn is avoided).
       const paths = files.length < changed.length ? files.map((file) => (before.scope ? `${before.scope}/${file.path}` : file.path)) : undefined
@@ -974,31 +1084,120 @@ export async function countTurnChanges(this: SessionServiceHost, input: {
   return changes
 }
 
+function runningSummaryFromChanges(turnId: string, changes: TurnChanges | undefined): RunningTurnChangesSummary | undefined {
+  if (!changes || changes.approx || changes.files.length === 0) return undefined
+  const totals = changesTotals(changes.files)
+  return {
+    turnId,
+    files: totals.files,
+    added: totals.added,
+    removed: totals.removed,
+    names: changesNames(changes.files, RUNNING_SUMMARY_NAMES_LIMIT),
+    source: changes.source,
+  }
+}
+
+function sameRunningSummary(a: RunningTurnChangesSummary | undefined, b: RunningTurnChangesSummary | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.turnId !== b.turnId || a.files !== b.files || a.added !== b.added || a.removed !== b.removed || a.source !== b.source) return false
+  const namesA = a.names ?? []
+  const namesB = b.names ?? []
+  if (namesA.length !== namesB.length) return false
+  for (let i = 0; i < namesA.length; i += 1) {
+    if (namesA[i] !== namesB[i]) return false
+  }
+  return true
+}
+
+function applyRunningSummary(
+  host: SessionServiceHost,
+  sessionId: string,
+  running: RunningTurn,
+  changes: TurnChanges | undefined,
+  epoch: number,
+  broadcastOnChange: boolean,
+): void {
+  if (host.runningTurns.get(sessionId) !== running) return
+  const next = runningSummaryFromChanges(running.turnId, changes)
+  running.summaryEpoch = epoch
+  if (sameRunningSummary(running.summary, next)) return
+  running.summary = next
+  if (broadcastOnChange && !host.shuttingDown) {
+    host.notifySession(sessionId)
+  }
+}
+
+function scheduleProvisionalSummary(host: SessionServiceHost, sessionId: string, running: RunningTurn): void {
+  if (host.shuttingDown || host.runningTurns.get(sessionId) !== running) return
+  if (!running.cwd && running.track.diffs.size === 0) return
+  if (running.summaryTimer) clearTimeout(running.summaryTimer)
+  running.summaryTimer = setTimeout(() => {
+    running.summaryTimer = undefined
+    if (host.shuttingDown || host.runningTurns.get(sessionId) !== running) return
+    void host.provisionalChanges(sessionId, running).catch(() => undefined)
+  }, PROVISIONAL_BACKGROUND_DEBOUNCE_MS)
+  running.summaryTimer.unref?.()
+}
+
+export function clearRunningTurn(this: SessionServiceHost, sessionId: string, turnId?: string): void {
+  const running = this.runningTurns.get(sessionId)
+  if (!running) return
+  if (turnId !== undefined && running.turnId !== turnId) return
+  if (running.summaryTimer) {
+    clearTimeout(running.summaryTimer)
+    running.summaryTimer = undefined
+  }
+  this.runningTurns.delete(sessionId)
+}
+
 /**
  * The running turn's changes so far: its start snapshot against one taken now, through the same counting as its end
  * (`countTurnChanges`, without the edit count). Reused while no tool event came (up to `PROVISIONAL_REUSE_MS`);
  * concurrent reads share one; a new one waits until `PROVISIONAL_MIN_INTERVAL_MS` after the last. Taken beside the
  * folder's snapshot queue, not in it, so it never delays the turn's end snapshot or a next turn's start.
  */
-export function provisionalChanges(this: SessionServiceHost, sessionId: string, running: RunningTurn): Promise<TurnChanges | undefined> {
+export function provisionalChanges(
+  this: SessionServiceHost,
+  sessionId: string,
+  running: RunningTurn,
+  options?: { broadcastOnChange?: boolean },
+): Promise<TurnChanges | undefined> {
+  const wantsBroadcast = options?.broadcastOnChange ?? true
   const last = running.read
   const now = Date.now()
-  if (last && (last.pending || (last.epoch === running.epoch && now - last.at < PROVISIONAL_REUSE_MS))) return last.value
+  if (last && (last.pending || (last.epoch === running.epoch && now - last.at < PROVISIONAL_REUSE_MS))) {
+    if (last.pending && wantsBroadcast) last.broadcast = true
+    return last.value
+  }
   const wait = last ? Math.max(0, last.at + PROVISIONAL_MIN_INTERVAL_MS - now) : 0
-  const read: NonNullable<RunningTurn["read"]> = { epoch: running.epoch, at: now, pending: true, value: Promise.resolve(undefined) }
+  const read: NonNullable<RunningTurn["read"]> = {
+    epoch: running.epoch,
+    at: now,
+    pending: true,
+    broadcast: wantsBroadcast,
+    value: Promise.resolve(undefined),
+  }
   read.value = (async () => {
     try {
+      const isStale = () => this.shuttingDown || this.runningTurns.get(sessionId) !== running
       if (wait > 0) await Bun.sleep(wait)
+      if (isStale()) return undefined
       read.epoch = running.epoch
       const before = running.snapshot && !running.late() ? await running.snapshot : null
+      if (isStale()) return undefined
       const take = this.hooks.snapshotTree ?? snapshotTree
       const after = before && running.cwd ? await take(running.cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) }) : null
+      if (isStale()) return undefined
       const endedAt = Date.now()
       const ownership = before && after ? await this.toolOwnership(sessionId, running.track, endedAt, Promise.resolve(before)) : undefined
-      return await this.countTurnChanges({
+      if (isStale()) return undefined
+      const result = await this.countTurnChanges({
         sessionId, turnId: running.turnId, startedAt: running.startedAt, endedAt, cwd: running.cwd,
         before, after, track: running.track, ownership, edits: false,
       })
+      applyRunningSummary(this, sessionId, running, result, read.epoch, read.broadcast)
+      return result
     } finally {
       read.pending = false
       read.at = Date.now()
@@ -1006,6 +1205,61 @@ export function provisionalChanges(this: SessionServiceHost, sessionId: string, 
   })()
   running.read = read
   return read.value
+}
+
+/**
+ * Ensures `session.open` carries a fresh `runningChanges` summary when fast, while capping the wait at
+ * `OPEN_PROVISIONAL_BUDGET_MS` so slow/giant repos never stall chat open. If the budget expires while the
+ * snapshot is still running, the pending read switches to broadcasting a `session.upsert` when it lands.
+ */
+export async function warmProvisionalForOpen(this: SessionServiceHost, sessionId: string): Promise<void> {
+  const running = this.runningTurns.get(sessionId)
+  if (!running || this.shuttingDown) return
+  if (
+    running.summaryEpoch === running.epoch &&
+    (running.summary !== undefined ||
+      (running.read !== undefined && !running.read.pending && Date.now() - running.read.at < PROVISIONAL_REUSE_MS))
+  ) {
+    return
+  }
+  const hadTimer = Boolean(running.summaryTimer)
+  if (running.summaryTimer) {
+    clearTimeout(running.summaryTimer)
+    running.summaryTimer = undefined
+  }
+  const task = this.provisionalChanges(sessionId, running, { broadcastOnChange: false }).catch(() => undefined)
+  const read = running.read
+  const rearmIfStale = () => {
+    if (
+      hadTimer &&
+      !this.shuttingDown &&
+      this.runningTurns.get(sessionId) === running &&
+      !running.summaryTimer &&
+      running.summaryEpoch !== running.epoch
+    ) {
+      scheduleProvisionalSummary(this, sessionId, running)
+    }
+  }
+  let settled = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      task.then(() => {
+        settled = true
+      }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, OPEN_PROVISIONAL_BUDGET_MS)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  if (settled) {
+    rearmIfStale()
+  } else {
+    if (read?.pending) read.broadcast = true
+    void task.then(rearmIfStale)
+  }
 }
 
 /** A change read waits for its turn. A session mutation waits for all accepted finalizers. */
@@ -1069,7 +1323,12 @@ export async function turnChanges(this: SessionServiceHost, sessionId: string, t
       startedAt: running.startedAt, endedAt: changes?.endedAt ?? Date.now(), approx: changes?.approx ?? false, edits: 0,
       totals: changesTotals(all),
     }
-    const rows = all.slice(start, start + TURN_FILE_LIMIT).map(({ before: _before, after: _after, ...file }) => file)
+    const rows = all.slice(start, start + TURN_FILE_LIMIT).map(({ before, after, ...file }) => {
+      const preview = !summaryOnly && changes?.source === "git" && !changes.snapshotUnavailable
+        ? previewSides({ ...file, before, after })
+        : undefined
+      return { ...file, ...(preview ? { preview } : {}) }
+    })
     const page = takeResultRows(budget, { ...metadata, files: [], filesTruncated: false, nextOffset: all.length }, rows)
     const nextOffset = start + page.rows.length
     const filesTruncated = nextOffset < all.length
@@ -1090,7 +1349,20 @@ export async function turnChanges(this: SessionServiceHost, sessionId: string, t
   return { ...metadata, files: page.rows, filesTruncated, ...(filesTruncated ? { nextOffset } : {}) }
 }
 
-export async function turnDiff(this: SessionServiceHost, sessionId: string, turnId: string, path: string, live = false) {
+export async function turnDiff(this: SessionServiceHost, sessionId: string, turnId: string, path: string, live = false, provisional = false) {
+  const running = this.runningTurns.get(sessionId)
+  if (provisional && running?.turnId === turnId) {
+    const changes = await this.provisionalChanges(sessionId, running).catch((error: unknown) => {
+      console.warn(`rudderd: provisional diff of turn ${turnId} failed:`, error)
+      return undefined
+    })
+    if (changes) {
+      return { ...(await snapshotPatch(changes, path, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, live)), running: true as const }
+    }
+    if (this.runningTurns.get(sessionId)?.turnId === turnId) {
+      throw Object.assign(new Error("turn has no changes"), { code: "not_found" })
+    }
+  }
   await this.turnSettled(sessionId, turnId)
   const changes = this.store.getTurnChanges(turnId)
   if (!changes || changes.sessionId !== sessionId) throw Object.assign(new Error("turn has no changes"), { code: "not_found" })
@@ -1209,7 +1481,7 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
       this.noteBackground(sessionId, event)
       return
     case "retry":
-      if (health) retrying(this, sessionId, health, event.attempt, event.delayMs ?? 0)
+      if (health) retrying(this, sessionId, health, event.attempt, event.delayMs ?? 0, event.preserveQuietSince)
       return
     case "progress":
       return

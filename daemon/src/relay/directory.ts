@@ -1,6 +1,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { DEFAULT_RELAY, DEFAULT_RELAY_LIST } from "../config"
+import { APP_VERSION } from "../config"
 
 /**
  * The relay list (the relay design notes): `GET <list>` answers `{relays: [{base, region?}], ttl}` for every
@@ -117,16 +118,29 @@ export class RelayDirectory {
     this.refreshing = true
     try {
       const response = await this.fetcher(url, {
-        headers: { accept: "application/json" },
+        headers: { accept: "application/json", "x-rudder-client": `rudderd/${APP_VERSION}/0` },
         signal: AbortSignal.timeout(this.options.timeoutMs ?? 10_000),
       })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (!response.ok) {
+        const retryRaw = response.headers.get("retry-after")
+        const retrySec = retryRaw ? Number.parseInt(retryRaw, 10) : Number.NaN
+        const retryHintMs =
+          (response.status === 429 || response.status === 503) && Number.isFinite(retrySec) && retrySec > 0
+            ? Math.min(3600, retrySec) * 1000
+            : undefined
+        throw Object.assign(new Error(`HTTP ${response.status}`), retryHintMs !== undefined ? { retryHintMs } : {})
+      }
       list = parseRelayList(await response.json())
       if (!list) throw new Error("no valid wss:// relay in the answer")
     } catch (error) {
       this.options.log?.(`relay list ${url}: ${error instanceof Error ? error.message : String(error)}; keeping ${this.current.join(", ")}`)
       const maxRetryMs = this.options.retryMs ?? 60 * 60 * 1000
-      const delay = this.options.retryMs ?? Math.min(maxRetryMs, (this.options.initialRetryMs ?? 5_000) * 2 ** this.retryAttempt)
+      const retryHintMs = (error as { retryHintMs?: number } | null)?.retryHintMs
+      const baseDelay =
+        retryHintMs !== undefined
+          ? retryHintMs
+          : (this.options.retryMs ?? Math.min(maxRetryMs, (this.options.initialRetryMs ?? 5_000) * 2 ** this.retryAttempt))
+      const delay = Math.round(baseDelay * (1 + Math.random() * 0.25))
       this.retryAttempt += 1
       this.schedule(delay)
       return false

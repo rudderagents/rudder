@@ -1,7 +1,8 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { basename, isAbsolute, join } from "node:path"
+import { basename, isAbsolute, join, resolve } from "node:path"
 import { withAttachmentPaths } from "../attachments"
+import { ancestorDirs, COMMAND_LIMITS, commandNamesIn, directoryStamp, projectDirs } from "../commands"
 import { AgentError, classifyAgentFailure } from "./agent-error"
 import { INLINE_IMAGE_LIMIT_BYTES } from "./images"
 import { PLAN_OPTIONS, ZCODE_MODES } from "./modes"
@@ -16,6 +17,7 @@ import {
   unlessAborted,
   type AdapterContext,
   type AgentAdapter,
+  type AgentCommand,
   type AgentModel,
   type AgentSpec,
   type HistoryEntry,
@@ -26,7 +28,39 @@ import {
   type ToolKind,
   type ToolStatus,
 } from "./types"
-import { binaryFingerprint, resolvedBinary } from "./version"
+import { binaryFingerprint, binaryStampCached, resolvedBinary } from "./version"
+
+const COMMANDS_CACHE_MS = 5 * 60_000
+const COMMANDS_CACHE_MAX = 64
+
+/** Formats `/skill <name> [task]` into ZCode CLI's manual skill invocation prompt. */
+export function expandZCodeSkillPrompt(userText: string): string {
+  const match = /^\/skill\s+(\S+)(?:\s+([\s\S]*))?$/i.exec(userText.trim())
+  if (!match?.[1] || !/^[A-Za-z0-9._:/@-]+$/.test(match[1])) return userText
+  const skillName = match[1]
+  const task = (match[2] ?? "").trim()
+  const body =
+    task.length > 0
+      ? `User request: ${task}`
+      : "No additional user request was provided. Load the skill and respond according to its instructions."
+  return [
+    `Use the skill named \`${skillName}\` for this turn.`,
+    `First call the \`Skill\` tool with name \`${skillName}\` before doing the task.`,
+    "After the skill content is loaded, follow its instructions and continue.",
+    "",
+    body,
+  ].join("\n")
+}
+
+function isUnsupportedZCodeMethod(error: unknown): boolean {
+  return /-32601\b|method not found|unknown method/i.test(errorMessage(error))
+}
+
+function commandRank(command: AgentCommand): number {
+  const scopeRank = command.source === "project" ? 0 : command.source === "user" ? 1 : command.source.startsWith("plugin:") ? 2 : 3
+  const kindRank = command.kind === "skill" ? 0 : 1
+  return scopeRank * 2 + kindRank
+}
 
 type Options = {
   spec: AgentSpec
@@ -551,7 +585,7 @@ class ZCodeSession {
       }
       attachments.push({ ref: image.path, fileName: basename(image.path), mime: image.mediaType, bytes: image.bytes })
     }
-    const text = withAttachmentPaths(userText, skipped)
+    const text = withAttachmentPaths(expandZCodeSkillPrompt(userText), skipped)
     let finish!: Turn["finish"]
     const toolThrottle = new ToolOutputThrottle((next) => {
       void ctx.emit(next)
@@ -736,6 +770,162 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
 
   let catalogGeneration = 0
   let catalogFlight: { generation: number; promise: Promise<AgentModel[]> } | undefined
+  const commandCache = new Map<string, { at: number; commands: Promise<AgentCommand[]> }>()
+  const discoveryConns = new Set<ZCodeConnection>()
+
+  const zcodeCatalogueStamp = async (cwd: string): Promise<string> => {
+    const home = homedir()
+    const dataBase = process.env.ZCODE_DATA_BASE_DIR || home
+    const ancestors = await ancestorDirs(cwd, { maxDepth: COMMAND_LIMITS.depth, stopAtGitRoot: true })
+    const dirs = [
+      ...ancestors.flatMap((dir) => [join(dir, ".zcode", "skills"), join(dir, ".zcode", "commands"), join(dir, ".agents", "skills")]),
+      join(dataBase, ".zcode", "skills"),
+      join(dataBase, ".zcode", "commands"),
+      join(home, ".agents", "skills"),
+      join(dataBase, ".zcode", "cli", "plugins"),
+    ]
+    const files = [...ancestors.map((dir) => join(dir, ".zcode", "settings.json")), join(dataBase, ".zcode", "settings.json")]
+    return `${binaryStampCached(executable)}\0${await directoryStamp(dirs, files)}`
+  }
+
+  const localZCodeCommandNames = async (realCwd: string): Promise<{ project: Set<string>; user: Set<string> }> => {
+    const home = homedir()
+    const dataBase = process.env.ZCODE_DATA_BASE_DIR || home
+    const [realDataBase, dirs] = await Promise.all([
+      realpath(dataBase).catch(() => resolve(dataBase)),
+      projectDirs(realCwd, { maxDepth: COMMAND_LIMITS.depth, home }),
+    ])
+    const fold = (p: string) => (process.platform === "darwin" || process.platform === "win32" ? p.toLowerCase() : p)
+    const budget = { entries: 0 }
+    const project = new Set<string>()
+    for (const dir of dirs) {
+      const realDir = await realpath(dir).catch(() => resolve(dir))
+      if (fold(realDir) === fold(realDataBase)) continue
+      for (const name of await commandNamesIn(join(dir, ".zcode", "commands"), budget)) project.add(name)
+    }
+    const user = await commandNamesIn(join(dataBase, ".zcode", "commands"), budget)
+    return { project, user }
+  }
+
+  const probeCommands = async (realCwd: string, nativeId?: string): Promise<AgentCommand[]> => {
+    const healthy = (s: ZCodeSession) =>
+      !s.closing && !s.draining && !s.poisoned && !s.connection.failure && s.cwd === realCwd && evaluateSessionReuse(s) === "reuse"
+    const live = nativeId
+      ? [...sessions.values()].find((s) => healthy(s) && s.nativeId === nativeId)
+      : [...sessions.values()].find(healthy)
+
+    let conn = live?.connection
+    let owned = false
+    if (!conn) {
+      if (disposing) throw new Error("ZCode adapter disposed")
+      conn = new ZCodeConnection(command, realCwd, { requestTimeoutMs })
+      discoveryConns.add(conn)
+      owned = true
+    }
+    try {
+      if (owned) {
+        if (disposing) throw new Error("ZCode adapter disposed")
+        await conn.handshake({ timeoutMs: listTimeoutMs })
+      }
+      const workspace = { workspacePath: realCwd, workspaceKey: realCwd }
+      const skillParams: Json = live && (!nativeId || live.nativeId === nativeId) ? { workspace, sessionId: live.nativeId } : { workspace }
+      let presentationUnsupported = false
+      let skillsUnsupported = false
+      const [presentation, skillCatalog, localNames] = await Promise.all([
+        conn.request("workspace/readPresentation", { workspace }, { timeoutMs: listTimeoutMs }).catch((error: unknown) => {
+          if (isUnsupportedZCodeMethod(error)) {
+            presentationUnsupported = true
+            return undefined
+          }
+          throw error
+        }),
+        conn.request("skills/referenceCatalog", skillParams, { timeoutMs: listTimeoutMs }).catch((error: unknown) => {
+          if (isUnsupportedZCodeMethod(error)) {
+            skillsUnsupported = true
+            return undefined
+          }
+          throw error
+        }),
+        localZCodeCommandNames(realCwd),
+      ])
+      if (presentationUnsupported && skillsUnsupported) return []
+      const merged = new Map<string, AgentCommand>()
+      const put = (cmd: AgentCommand) => {
+        const existing = merged.get(cmd.name)
+        if (!existing || commandRank(cmd) < commandRank(existing)) merged.set(cmd.name, cmd)
+      }
+      if (skillCatalog) {
+        if (!Array.isArray(skillCatalog.skills)) throw new Error(`ZCode skills/referenceCatalog returned invalid metadata for ${realCwd}`)
+        for (const raw of skillCatalog.skills) {
+          const skill = obj(raw)
+          const rawName = str(skill.name)
+          if (!rawName || skill.enabled === false) continue
+          const scope = str(skill.scope)
+          const plugin = scope === "plugin" ? str(skill.pluginName) : ""
+          const name = plugin && !rawName.startsWith(`${plugin}:`) ? `${plugin}:${rawName}` : rawName
+          const source = scope === "workspace" ? "project" : scope === "user" ? "user" : plugin ? `plugin:${plugin}` : "agent"
+          const description = str(skill.description) || undefined
+          put({ name, insert: `/skill ${rawName}`, kind: "skill", ...(description ? { description } : {}), source })
+        }
+      }
+      if (presentation) {
+        if (!Array.isArray(presentation.slashCommands)) {
+          throw new Error(`ZCode workspace/readPresentation returned invalid metadata for ${realCwd}`)
+        }
+        for (const raw of presentation.slashCommands) {
+          const item = obj(raw)
+          const name = str(item.name)
+          if (!name) continue
+          const rawSource = str(item.source)
+          const source =
+            rawSource === "custom"
+              ? localNames.project.has(name)
+                ? "project"
+                : localNames.user.has(name)
+                  ? "user"
+                  : "agent"
+              : "agent"
+          const description = str(item.description) || undefined
+          put({ name, insert: `/${name}`, kind: "command", ...(description ? { description } : {}), source })
+        }
+      }
+      return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))
+    } finally {
+      if (owned) {
+        discoveryConns.delete(conn)
+        await conn.close()
+      }
+    }
+  }
+
+  const listCommands = async (cwd: string, nativeId?: string): Promise<AgentCommand[]> => {
+    const realCwd = await realpath(cwd).catch(() => resolve(cwd))
+    const stamp = await zcodeCatalogueStamp(realCwd)
+    const now = Date.now()
+    for (const [oldKey, oldEntry] of commandCache) {
+      if (now - oldEntry.at >= COMMANDS_CACHE_MS) commandCache.delete(oldKey)
+    }
+    const key = `${stamp}\0${realCwd}\0${nativeId ?? ""}`
+    const hit = commandCache.get(key)
+    if (hit) {
+      commandCache.delete(key)
+      commandCache.set(key, hit)
+      return hit.commands
+    }
+    const entry = {
+      at: now,
+      commands: probeCommands(realCwd, nativeId).catch((error: unknown) => {
+        if (commandCache.get(key) === entry) commandCache.delete(key)
+        throw error
+      }),
+    }
+    commandCache.set(key, entry)
+    if (commandCache.size > COMMANDS_CACHE_MAX) {
+      const oldest = commandCache.keys().next().value
+      if (oldest !== undefined) commandCache.delete(oldest)
+    }
+    return entry.commands
+  }
 
   const catalog = (): Promise<AgentModel[]> => {
     if (catalogFlight && catalogFlight.generation === catalogGeneration) return catalogFlight.promise
@@ -795,9 +985,11 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
       }
     },
     listModels: catalog,
+    listCommands,
     forgetDetect() {
       catalogGeneration += 1
       catalogFlight = undefined
+      commandCache.clear()
     },
     // isDefault / defaultEffort come from zcode's own `current` model and its reasoning.defaultLevel.
     catalogDefaultSource: "agent",
@@ -1000,10 +1192,13 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
     },
     async dispose() {
       disposing = true
+      commandCache.clear()
+      const probes = [...discoveryConns]
+      discoveryConns.clear()
       const all = [...sessions.values(), ...drainingSessions]
       sessions.clear()
       drainingSessions.clear()
-      await Promise.all(all.map((session) => release(session.sessionId, session)))
+      await Promise.all([...probes.map((conn) => conn.close()), ...all.map((session) => release(session.sessionId, session))])
     },
   }
 }

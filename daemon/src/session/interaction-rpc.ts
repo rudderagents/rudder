@@ -3,7 +3,7 @@ import {
 } from "./service-types"
 import { projectPushQuestion } from "../cards/projector"
 import { waitsForReader } from "./activity"
-import { SELF_DEVICE_KIND } from "../pair"
+import { cleanDeviceIdentity, SELF_DEVICE_KIND } from "../pair"
 import type { TurnExecutionIdentity } from "../turn-termination"
 import { classifyRisk, gitHeadBranch } from "../permission-risk"
 import { ruleMatches, type SessionRule } from "../v32"
@@ -13,6 +13,7 @@ import type { Actor } from "../watch/api"
 import type {
   PermissionOption,
   PermissionRequest,
+  QuestionAnswerSpec,
   QuestionAnswers,
   QuestionItem,
   QuestionRequest,
@@ -98,7 +99,17 @@ export function revokeDevice(this: SessionServiceHost, id: string) {
 // `prefs` (v67 A5, optional): `{done: false}` mutes done notices for this phone, `{daemonUpdate: false}` computer-update notices (keys merge); an app that sends none keeps the last.
 // `liveStart` (r70 1.2a, optional): the phone's push-to-start token, so rudderd can start its card; null withdraws it.
 // `platform` (optional): `PUSH_PLATFORMS`; an app that sends none keeps the last.
-export function registerPush(this: SessionServiceHost, deviceKey: string | undefined, ticket: string, prefs: unknown, liveStart: unknown, platform: unknown) {
+// `deviceIdentity` (optional): install-independent HMAC identity; backfills legacy rows and deduplicates across APNs envs.
+export function registerPush(
+  this: SessionServiceHost,
+  deviceKey: string | undefined,
+  ticket: string,
+  prefs: unknown,
+  liveStart: unknown,
+  platform: unknown,
+  deviceIdentity?: unknown,
+  locale?: unknown,
+) {
   if (!deviceKey) throw Object.assign(new Error("device unknown"), { code: "unauthorized" })
   if (!isPushTicket(ticket)) throw Object.assign(new Error("ticket must be the push gateway's base64url ticket"), { code: "invalid" })
   const given = prefs as { done?: unknown; daemonUpdate?: unknown } | undefined
@@ -130,7 +141,21 @@ export function registerPush(this: SessionServiceHost, deviceKey: string | undef
     this.store.setDevicePushPrefs(deviceKey, JSON.stringify(next))
   }
   if (start !== undefined) this.store.setDeviceLiveStart(deviceKey, start)
+  const reportedLocale =
+    typeof locale === "string" && locale.trim()
+      ? locale.trim()
+      : start && typeof start.locale === "string" && start.locale.trim()
+        ? start.locale.trim()
+        : undefined
+  if (reportedLocale) this.store.setDeviceLocale(deviceKey, reportedLocale)
   if (platform !== undefined) this.store.setDevicePushPlatform(deviceKey, platform)
+  const cleanId = cleanDeviceIdentity(deviceIdentity)
+  if (cleanId && (device.kind ?? "phone") === "phone") {
+    const conflicts = this.store.claimDeviceIdentity(device.id, cleanId)
+    for (const old of conflicts) {
+      this.hooks.card?.dropDeviceCard?.(old.session_key, undefined, old.push_token ?? undefined)
+    }
+  }
   this.hooks.onPushRegistered?.(this.store.deviceByKey(deviceKey) ?? device)
   return { ok: true, remote: this.hooks.push !== undefined }
 }
@@ -308,9 +333,27 @@ export function respondQuestion(this: SessionServiceHost, id: string, params: Re
     }
   }
   this.settleQuestion(id, "answered", answers, undefined, selection?.selectedOptionIds, actor)
+  this.skippedQuestionTurns.delete(pending.sessionId)
   this.resumeStatus(pending.sessionId)
   pending.resolve(answers)
   return { ok: true, answers, answer: formatAnswer(answers[pending.firstKey]) }
+}
+
+function allFormFieldsOmitted(
+  spec: QuestionAnswerSpec,
+  response:
+    | { selections: QuestionSpecSelections; answers?: QuestionAnswers; optionIds?: Record<string, string[]> }
+    | { selections?: undefined; answers: QuestionAnswers; optionIds?: undefined },
+  content: Record<string, unknown>,
+): boolean {
+  if (spec.items.length === 0 || Object.keys(content).length > 0) return false
+  if (response.selections) {
+    return spec.items.every((item) => {
+      const sel = response.selections![item.id]
+      return sel?.action === "omit" || (sel === undefined && item.canOmit && !item.hasDefault)
+    })
+  }
+  return spec.items.every((item) => item.canOmit && !item.hasDefault)
 }
 
 export function respondFormQuestion(this: SessionServiceHost, 
@@ -332,6 +375,12 @@ export function respondFormQuestion(this: SessionServiceHost,
   const summary = response.answers ? { answers: response.answers, optionIds: response.optionIds } : projectFormAnswers(pending, response.selections!)
   const { answers, optionIds } = summary
   this.settleQuestion(id, "answered", answers, undefined, optionIds, actor, response.selections)
+  const turnId = this.latestTurns.get(pending.sessionId)?.id
+  if (turnId && allFormFieldsOmitted(form.spec, response, content)) {
+    this.skippedQuestionTurns.set(pending.sessionId, turnId)
+  } else {
+    this.skippedQuestionTurns.delete(pending.sessionId)
+  }
   this.resumeStatus(pending.sessionId)
   pending.resolve({ ...answers, [FORM_CONTENT]: content })
   return { ok: true, answers, answer: formatAnswer(answers[pending.firstKey]) }

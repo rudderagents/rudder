@@ -13,7 +13,7 @@ import {
   type GitPrRunner,
 } from "./git-actions"
 import { buildGitGuideTour, buildTurnGuideTour, clearGuideTourCache } from "./guide-tour"
-import type { TurnChanges } from "./turn-changes"
+import { currentStates, type TurnChanges } from "./turn-changes"
 import { gitStatus, hardenedGitConfigEnv } from "./workspace"
 
 async function runCmd(cwd: string, argv: string[]) {
@@ -297,6 +297,134 @@ describe("v263 lightweight Git actions & security guards", () => {
       expect(Object.values(env)).toContain("submodule.recurse")
       expect(Object.values(env)).toContain("protocol.ext.allow")
       expect(Object.values(env)).toContain("protocol.fd.allow")
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("gitSuggestCommit extracts Python symbols, deduplicates candidates, and returns empty when clean", async () => {
+    const { root, repo, cleanup } = await makeTempRepo()
+    try {
+      await mkdir(join(repo, "storyforge"), { recursive: true })
+      await mkdir(join(repo, "packs/style/martin-anime"), { recursive: true })
+      await mkdir(join(repo, "tests"), { recursive: true })
+      await writeFile(join(repo, "storyforge/draw.py"), "def old():\n    return 1\n")
+      await writeFile(join(repo, "packs/style/martin-anime/style.json"), '{"v": 1}\n')
+      await writeFile(join(repo, "tests/test_packs_and_fingerprints.py"), "def test_ok():\n    assert True\n")
+      await runCmd(repo, ["git", "add", "."])
+      await runCmd(repo, ["git", "commit", "-m", "chore: init"])
+
+      // Clean tree returns empty message.
+      const clean = await gitSuggestCommit({ cwd: repo, styleSeed: 0 }, root)
+      expect(clean.message).toBe("")
+      expect(clean.stagedCount).toBe(0)
+
+      // Python `def` added symbol is extracted and all 3 seeds are pairwise distinct.
+      await writeFile(join(repo, "storyforge/draw.py"), "def render_panel():\n    return 2\n")
+      await writeFile(join(repo, "packs/style/martin-anime/style.json"), '{"v": 2}\n')
+      await writeFile(join(repo, "tests/test_packs_and_fingerprints.py"), "def test_ok():\n    assert 2 == 2\n")
+      const py0 = await gitSuggestCommit({ cwd: repo, styleSeed: 0 }, root)
+      const py1 = await gitSuggestCommit({ cwd: repo, styleSeed: 1 }, root)
+      const py2 = await gitSuggestCommit({ cwd: repo, styleSeed: 2 }, root)
+      expect(py0.subject).toContain("render_panel")
+      expect(new Set([py0.message, py1.message, py2.message]).size).toBe(3)
+
+      // Without an added symbol (JSON/config-only change), all 3 seeds remain pairwise distinct.
+      await runCmd(repo, ["git", "checkout", "--", "storyforge/draw.py", "tests/test_packs_and_fingerprints.py"])
+      const json0 = await gitSuggestCommit({ cwd: repo, styleSeed: 0 }, root)
+      const json1 = await gitSuggestCommit({ cwd: repo, styleSeed: 1 }, root)
+      const json2 = await gitSuggestCommit({ cwd: repo, styleSeed: 2 }, root)
+      expect(new Set([json0.message, json1.message, json2.message]).size).toBe(3)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("gitStatus reports hasRemote/aheadOfDefault and currentStates marks committed files across later edits and subdirs", async () => {
+    const { root, repo, cleanup } = await makeTempRepo()
+    try {
+      const sub = join(repo, "sub")
+      await mkdir(sub, { recursive: true })
+      const modPath = join(sub, "doc.md")
+      const delPath = join(sub, "old.txt")
+
+      // Unborn HEAD: committed stays undefined.
+      await writeFile(modPath, "v1\n")
+      const unbornHash = await runCmd(repo, ["git", "hash-object", modPath])
+      const unbornChanges: TurnChanges = {
+        turnId: "t-unborn",
+        sessionId: "s1",
+        source: "git",
+        root: sub,
+        startedAt: 1,
+        endedAt: 2,
+        approx: false,
+        files: [{ path: "doc.md", status: "A", added: 1, removed: 0, binary: false, bytes: 3, after: unbornHash }],
+      }
+      expect((await currentStates(unbornChanges)).get("doc.md")?.committed).toBeUndefined()
+
+      // Commit initial state (no remote yet).
+      await writeFile(delPath, "remove me\n")
+      await runCmd(repo, ["git", "add", "."])
+      await runCmd(repo, ["git", "commit", "-m", "chore: initial"])
+      const localStatus = await gitStatus(repo, root)
+      expect(localStatus.hasRemote).toBe(false)
+      expect(localStatus.aheadOfDefault).toBe(0)
+
+      const beforeMod = await runCmd(repo, ["git", "hash-object", modPath])
+      const beforeDel = await runCmd(repo, ["git", "hash-object", delPath])
+
+      // Simulate an uncommitted turn editing doc.md and deleting old.txt.
+      await writeFile(modPath, "v2\n")
+      const afterMod = await runCmd(repo, ["git", "hash-object", modPath])
+      await rm(delPath)
+      const turn: TurnChanges = {
+        turnId: "t-mod",
+        sessionId: "s1",
+        source: "git",
+        root: sub,
+        startedAt: 1,
+        endedAt: 2,
+        approx: false,
+        files: [
+          { path: "doc.md", status: "M", added: 1, removed: 1, binary: false, bytes: 3, before: beforeMod, after: afterMod },
+          { path: "old.txt", status: "D", added: 0, removed: 1, binary: false, bytes: 10, before: beforeDel },
+        ],
+      }
+      const uncommitted = await currentStates(turn)
+      expect(uncommitted.get("doc.md")?.committed).toBeUndefined()
+      expect(uncommitted.get("old.txt")?.committed).toBeUndefined()
+
+      // Even after an extra dirty tweak before committing, doc.md stays uncommitted.
+      await writeFile(modPath, "v2-dirty\n")
+      expect((await currentStates(turn)).get("doc.md")?.committed).toBeUndefined()
+
+      // Commit the turn on a feature branch with a bare remote -> hasRemote=true, aheadOfDefault=1, committed=true.
+      const bare = join(root, "origin.git")
+      await mkdir(bare, { recursive: true })
+      await runCmd(bare, ["git", "init", "--bare", "-b", "main"])
+      await runCmd(repo, ["git", "remote", "add", "origin", bare])
+      await runCmd(repo, ["git", "checkout", "-b", "feat/turn"])
+      await writeFile(modPath, "v2\n")
+      await runCmd(repo, ["git", "add", "-A"])
+      await runCmd(repo, ["git", "commit", "-m", "feat: turn"])
+
+      const featStatus = await gitStatus(repo, root)
+      expect(featStatus.hasRemote).toBe(true)
+      expect(featStatus.aheadOfDefault).toBe(1)
+
+      const committed = await currentStates(turn)
+      expect(committed.get("doc.md")?.committed).toBe(true)
+      expect(committed.get("old.txt")?.committed).toBe(true)
+
+      // Second commit + later dirty edit (like docs/delivery-log.md): current="changed" and HEAD != before -> still committed=true.
+      await writeFile(modPath, "v3\n")
+      await runCmd(repo, ["git", "add", "sub/doc.md"])
+      await runCmd(repo, ["git", "commit", "-m", "docs: later update"])
+      await writeFile(modPath, "v3-wip\n")
+      const reEdited = await currentStates(turn)
+      expect(reEdited.get("doc.md")?.current).toBe("changed")
+      expect(reEdited.get("doc.md")?.committed).toBe(true)
     } finally {
       await cleanup()
     }

@@ -189,9 +189,9 @@ export function updateNotice(
   const critical = level === "critical"
   const text =
     locale === "zh-Hant"
-      ? `⬆ ${critical ? "重要：" : ""}有新版本：rudder ${latest}（目前為 ${current}）· 執行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
+      ? `⬆ ${critical ? "重要更新：" : "有新版本："}rudder ${latest}（目前為 ${current}）· 執行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
       : locale === "zh"
-      ? `⬆ ${critical ? "重要：" : ""}有新版本：rudder ${latest}（当前为 ${current}）· 运行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
+      ? `⬆ ${critical ? "重要更新：" : "有新版本："}rudder ${latest}（当前为 ${current}）· 运行 ${BOLD_WHITE}${command}${RESET}${AMBER}`
       : `⬆ ${critical ? "Important: " : ""}rudder ${latest} is available (you have ${current}) · run ${BOLD_WHITE}${command}${RESET}${AMBER}`
   return `${AMBER}${text}${RESET}`
 }

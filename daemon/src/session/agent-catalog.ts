@@ -12,7 +12,9 @@ import {
 } from "./service-types"
 import { effectiveDefault, invalidateEffectiveCache } from "./effective-settings"
 import { createHash } from "node:crypto"
+import { resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
+import { mergeAgentCommands } from "../commands"
 import { AgentError, unavailableCode } from "../adapter/agent-error"
 import { AUTH_BACKOFF_MS, classifyQuotaError, QuotaReadError, TRANSIENT_BACKOFF_MS } from "../adapter/acp/quota"
 import { compareVersions } from "../adapter/version"
@@ -21,6 +23,7 @@ import { capabilityModes, modesForAutoApproval } from "../adapter/modes"
 import {
   BackgroundListSkipped,
   type AgentAdapter,
+  type AgentCommand,
   type AgentModel,
   type AgentQuota,
   type Availability,
@@ -190,9 +193,90 @@ export async function availability(this: SessionServiceHost, adapter: AgentAdapt
   return this.versionGate(adapter, result)
 }
 
+const COMMAND_CATALOG_MAX_ITEMS = 512
+const COMMAND_CATALOG_MAX_DESC = 256
+const COMMAND_CATALOG_MAX_BYTES = 256 * 1024
+
+function sanitizeCatalogCommands(commands: readonly AgentCommand[]): AgentCommand[] {
+  const seen = new Set<string>()
+  const bounded: AgentCommand[] = []
+  for (const command of commands) {
+    if (bounded.length >= COMMAND_CATALOG_MAX_ITEMS) break
+    if (!command || typeof command.name !== "string" || !command.name || typeof command.insert !== "string" || !command.insert) continue
+    if (seen.has(command.name)) continue
+    seen.add(command.name)
+    const kind: AgentCommand["kind"] = command.kind === "skill" ? "skill" : "command"
+    const rawSource = typeof command.source === "string" ? command.source : "agent"
+    const source =
+      rawSource === "project" || rawSource === "user" || (rawSource.startsWith("plugin:") && rawSource.length > "plugin:".length)
+        ? rawSource
+        : "agent"
+    const description =
+      typeof command.description === "string" && command.description
+        ? command.description.slice(0, COMMAND_CATALOG_MAX_DESC)
+        : undefined
+    bounded.push({
+      name: command.name,
+      insert: command.insert,
+      kind,
+      source,
+      ...(description ? { description } : {}),
+    })
+  }
+  return bounded
+}
+
+function serializeCommandCatalog(commands: readonly AgentCommand[], cwd?: string): string | undefined {
+  const normalizedCwd = cwd?.trim() ? resolve(cwd) : undefined
+  const bounded = sanitizeCatalogCommands(commands)
+  if (bounded.length === 0) return undefined
+  const encode = (items: AgentCommand[]) =>
+    JSON.stringify(normalizedCwd ? { cwd: normalizedCwd, commands: items } : { commands: items })
+  let encoded = encode(bounded)
+  if (Buffer.byteLength(encoded, "utf8") > COMMAND_CATALOG_MAX_BYTES) {
+    const trimmed = bounded.map(({ description: _drop, ...rest }) => rest)
+    while (trimmed.length > 0) {
+      encoded = encode(trimmed)
+      if (Buffer.byteLength(encoded, "utf8") <= COMMAND_CATALOG_MAX_BYTES) break
+      trimmed.length = Math.floor(trimmed.length / 2)
+    }
+    if (trimmed.length === 0) return undefined
+  }
+  return encoded
+}
+
+/** Persists an ACP agent's latest `available_commands_update` snapshot so draft pickers work across restarts. */
+export function saveCommandCatalog(this: SessionServiceHost, agent: string, commands: AgentCommand[], cwd?: string) {
+  if (!commands.length) return
+  const value = serializeCommandCatalog(commands, cwd)
+  if (!value) return
+  const key = `command_catalog:${agent}`
+  if (this.store.getMeta(key) !== value) this.store.setMeta(key, value)
+}
+
+/** Restores the persisted ACP command snapshot for `agent`, stripping `project` entries when `cwd` differs. */
+export function savedCommandCatalog(this: SessionServiceHost, agent: string, cwd?: string): AgentCommand[] | undefined {
+  try {
+    const raw = this.store.getMeta(`command_catalog:${agent}`)
+    if (!raw) return undefined
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+    const record = parsed as { cwd?: unknown; commands?: unknown }
+    if (!Array.isArray(record.commands)) return undefined
+    const requestedCwd = cwd?.trim() ? resolve(cwd) : undefined
+    const storedCwd = typeof record.cwd === "string" && record.cwd.trim() ? resolve(record.cwd) : undefined
+    const sameCwd = requestedCwd !== undefined && storedCwd !== undefined && requestedCwd === storedCwd
+    const sanitized = sanitizeCatalogCommands(record.commands as AgentCommand[])
+    const filtered = sameCwd ? sanitized : sanitized.filter((cmd) => cmd.source !== "project")
+    return filtered.length > 0 ? filtered : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** The composer's `/` list for a session: its agent's skills and commands in the session's folder. Without a session,
  *  `draft` names the agent and folder a phone's draft page will create in (v261 3161): the agent lists for that folder
- *  without a native session, so an agent that only knows commands inside one (ACP) answers `ready: false`. */
+ *  without a native session, falling back to persisted ACP command snapshots when no live session exists. */
 export async function listCommands(this: SessionServiceHost, sessionId: string, draft?: { agent: string; cwd: string }) {
   if (!sessionId && draft) {
     const adapter = this.adapters.get(draft.agent)
@@ -204,16 +288,30 @@ export async function listCommands(this: SessionServiceHost, sessionId: string, 
       sessionId: "",
       permissionMode: this.modeForLaunch(draft.agent, "ask").mode,
     })
-    return { commands: commands ?? [], ...(adapter.spec.transport === "acp" && commands === undefined ? { ready: false } : {}) }
+    if (adapter.spec.transport === "acp") {
+      const saved = this.savedCommandCatalog(draft.agent, cwd)
+      if (commands !== undefined) {
+        return { commands: saved ? mergeAgentCommands(commands, saved, { dropSecondaryProject: true }) : commands }
+      }
+      if (saved !== undefined) return { commands: saved }
+      return { commands: [], ready: false }
+    }
+    return { commands: commands ?? [] }
   }
   const session = this.store.getSession(sessionId)
   if (!session) throw Object.assign(new Error("session not found"), { code: "not_found" })
   const adapter = this.adapters.get(session.agent)
-  const commands = await adapter?.listCommands?.(session.cwd || WORKSPACE_ROOT, session.native_id ?? undefined, {
+  const cwd = session.cwd || WORKSPACE_ROOT
+  const commands = await adapter?.listCommands?.(cwd, session.native_id ?? undefined, {
     sessionId,
     permissionMode: this.modeForLaunch(session.agent, session.permission_mode || "ask").mode,
   })
-  return { commands: commands ?? [], ...(adapter?.spec.transport === "acp" && commands === undefined ? { ready: false } : {}) }
+  if (adapter?.spec.transport === "acp" && commands === undefined) {
+    const saved = this.savedCommandCatalog(session.agent, cwd)
+    if (saved !== undefined) return { commands: saved }
+    return { commands: [], ready: false }
+  }
+  return { commands: commands ?? [] }
 }
 
 // One listing per agent at a time. A non-empty answer is reused for a minute, so session.create's window check

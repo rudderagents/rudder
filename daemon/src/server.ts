@@ -17,6 +17,7 @@ import { access } from "node:fs/promises"
 import { hostname, networkInterfaces } from "node:os"
 import { join } from "node:path"
 import { ATTACHMENT_LIMIT_BYTES, tooLarge } from "./attachments"
+import { openWorkspaceLanFile, type OpenedLanFile } from "./file-service"
 import { readBodyCapped } from "./body"
 import { ChangeFeed } from "./watch/changes"
 import { WatchRefresher } from "./watch/refresh"
@@ -27,7 +28,7 @@ import { createAdapterRegistry, singleAdapterRegistry, type AdapterRegistry, typ
 import { ProcessLifecycleLog, ProcessWatchdog } from "./adapter/process-supervisor"
 import { APP_VERSION, DAEMON_HOST, DAEMON_PORT, DEFAULT_RELAY } from "./config"
 import { copyOf, type PhoneCopy } from "./phone-copy"
-import { PROTOCOL_MIN, PROTOCOL_VERSION, errorFrame, eventFrame, parseControlFrame, parseFrame, resultFrame, type Frame } from "./protocol"
+import { PROTOCOL_MIN, PROTOCOL_VERSION, UnsupportedProtocolError, errorFrame, eventFrame, parseControlFrame, parseFrame, resultFrame, type Frame } from "./protocol"
 import type { UpdateControl } from "./update/control"
 import { cleanDeviceIdentity, cleanDeviceName, currentPairingToken, introductionTokens, mintIntroductionToken, mintPairingToken, pairingTokenIsCurrent, pairUrl, pruneIntroductionTokens, pairDevice, inviteWatch, redeemPairing, selfPair, watchIntroductionTokens, type PairingToken } from "./pair"
 import { type ClientData, RelayConn } from "./relay/conn"
@@ -51,7 +52,7 @@ import { closePools, workerPoolSnapshot } from "./worker-pool"
 import { DomainBus } from "./events/domain-bus"
 import { DaemonDiagnosticLog } from "./diagnostics-log"
 import { NotifyPolicy } from "./notify-policy"
-import { attachProjections } from "./projections"
+import { attachProjections, NotificationArbiter } from "./projections"
 import { SessionService, type FileAccess } from "./session-service"
 import type { HandoffOptions } from "./handoff"
 import type { DeviceRow, LiveCardRow, Store } from "./store"
@@ -59,6 +60,45 @@ import { BACKPRESSURE_CLOSE, MAX_BUFFERED_BYTES, SYNC_COMPRESS_MAX_BYTES, compre
 import { warmProtectedRoots } from "./workspace"
 import { decodeBinaryFrame, encodeBinaryFrame, isBinaryFrame, takeBinaryPayload } from "./binary-frame"
 import { type HostCandidate, advertisedHost, helloHosts, hostCandidates, linkHosts, type TlsMaterial } from "./tls"
+
+export function isLanRemoteAddress(address: string | null | undefined): boolean {
+  if (!address) return false
+  const trimmed = address.trim()
+  if (!trimmed) return false
+  const zoneCut = trimmed.indexOf("%")
+  const noZone = zoneCut >= 0 ? trimmed.slice(0, zoneCut) : trimmed
+  const lower = noZone.toLowerCase()
+  const ipv4Candidate = lower.startsWith("::ffff:") ? lower.slice(7) : lower
+  const octets = ipv4Candidate.split(".")
+  if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
+    const nums = octets.map((part) => Number(part))
+    if (nums.some((n) => n < 0 || n > 255)) return false
+    const [a, b] = nums as [number, number, number, number]
+    if (a === 127 || a === 10) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 169 && b === 254) return true
+    // Tailscale CGNAT (100.64.0.0/10) and all public IPv4 addresses are not LAN.
+    return false
+  }
+  if (lower === "::1") return true
+  if (!lower.includes(":")) return false
+  const firstSep = lower.indexOf(":")
+  const firstRaw = firstSep >= 0 ? lower.slice(0, firstSep) : lower
+  if (!/^[0-9a-f]{1,4}$/.test(firstRaw)) return false
+  const first = Number.parseInt(firstRaw, 16)
+  // Link-local fe80::/10.
+  if (first >= 0xfe80 && first <= 0xfebf) return true
+  // ULA fc00::/7, excluding Tailscale's fd7a:115c:a1e0::/48 range.
+  if (first >= 0xfc00 && first <= 0xfdff) {
+    const parts = lower.split(":")
+    const h1 = parts[1] && /^[0-9a-f]{1,4}$/.test(parts[1]) ? Number.parseInt(parts[1], 16) : -1
+    const h2 = parts[2] && /^[0-9a-f]{1,4}$/.test(parts[2]) ? Number.parseInt(parts[2], 16) : -1
+    if (first === 0xfd7a && h1 === 0x115c && h2 === 0xa1e0) return false
+    return true
+  }
+  return false
+}
 
 export type ServerOptions = {
   store: Store
@@ -131,6 +171,7 @@ export type RelayOptions = {
   discovered?: boolean
   identity: RelayIdentity
   onState?: (base: string, state: RelayLinkState) => void
+  onUpgradeRequired?: () => void
   /** Test hooks for the reconnect timing. */
   minBackoffMs?: number
   maxBackoffMs?: number
@@ -178,6 +219,7 @@ export function startServer(options: ServerOptions) {
   const now = options.now ?? Date.now
   const sockets = new Set<Client>()
   const socketsByKey = new Map<string, Set<Client>>()
+  const connVersions = new WeakMap<object, number>()
   // Keyed by base; reconciled in place by setRelayBases, so an unchanged base keeps its link and its phones.
   const relayLinks = new Map<string, RelayLink>()
   let cachedTunnelActive = false
@@ -316,21 +358,42 @@ export function startServer(options: ServerOptions) {
     const device = store.deviceByKey(conn.data.key)
     if (!device) return
     if (!updateControl) {
-      reply(conn, frame.id, "unavailable", "updates are not available")
+      reply(conn, frame.id, "unavailable", "updates are not available", undefined, frame.v)
       return
     }
     try {
       const params = isObject(frame.params) ? frame.params : {}
       const result = await updateControl.handle(method, params, { deviceId: device.id, kind: device.kind ?? "phone" })
-      sendRpc(conn, resultFrame(frame.id, result))
+      sendRpc(conn, resultFrame(frame.id, result, frame.v))
     } catch (error) {
       const code = (error as { code?: unknown }).code
-      reply(conn, frame.id, typeof code === "string" ? code : "failed", error instanceof Error ? error.message : String(error))
+      reply(conn, frame.id, typeof code === "string" ? code : "failed", error instanceof Error ? error.message : String(error), undefined, frame.v)
     }
   }
 
   const fileControllers = new Map<string, { controller: AbortController; users: number }>()
-  const cancelDeviceFiles = (key: string) => fileControllers.get(key)?.controller.abort(revokedFileAccess())
+  const activeLanStreamClosers = new Map<string, Set<() => void>>()
+  const registerDeviceStream = (key: string, abort: () => void): (() => void) => {
+    let set = activeLanStreamClosers.get(key)
+    if (!set) {
+      set = new Set()
+      activeLanStreamClosers.set(key, set)
+    }
+    set.add(abort)
+    return () => {
+      const current = activeLanStreamClosers.get(key)
+      if (!current) return
+      current.delete(abort)
+      if (current.size === 0) activeLanStreamClosers.delete(key)
+    }
+  }
+  const cancelDeviceFiles = (key: string) => {
+    fileControllers.get(key)?.controller.abort(revokedFileAccess())
+    const closers = activeLanStreamClosers.get(key)
+    if (!closers) return
+    activeLanStreamClosers.delete(key)
+    for (const abort of [...closers]) abort()
+  }
 
   async function withFileAccess<T>(key: string, run: (access: FileAccess) => Promise<T>, requestSignal?: AbortSignal): Promise<T> {
     let entry = fileControllers.get(key)
@@ -356,24 +419,27 @@ export function startServer(options: ServerOptions) {
   // A watch key opens only /v1/watch; `options.watch` names the one file route it may use, and only with `w`.
   async function fileHttp(
     request: Request,
-    run: (access: FileAccess) => Promise<Response>,
-    options?: { watch?: (device: DeviceRow, access: FileAccess) => Promise<Response> },
+    run: (access: FileAccess, key: string) => Promise<Response>,
+    options?: {
+      watch?: (device: DeviceRow, access: FileAccess) => Promise<Response>
+      headers?: Record<string, string>
+    },
   ): Promise<Response> {
     const key = bearer(request)
     const caller = key ? store.deviceByKey(key) : null
-    if (!key || !caller) return Response.json({ error: "unauthorized" }, { status: 401 })
+    if (!key || !caller) return Response.json({ error: "unauthorized" }, { status: 401, headers: options?.headers })
     try {
       if (caller.kind === "watch") {
         if (!options?.watch || !new URL(request.url).searchParams.has("w")) {
-          return Response.json({ error: "forbidden" }, { status: 403 })
+          return Response.json({ error: "forbidden" }, { status: 403, headers: options?.headers })
         }
         const watch = options.watch
         return await withFileAccess(caller.session_key, (access) => watch(caller, access), request.signal)
       }
-      return await withFileAccess(key, run, request.signal)
+      return await withFileAccess(key, (access) => run(access, key), request.signal)
     } catch (error) {
       if ((error as { code?: unknown })?.code === "unauthorized") {
-        return Response.json({ error: "unauthorized" }, { status: 401 })
+        return Response.json({ error: "unauthorized" }, { status: 401, headers: options?.headers })
       }
       throw error
     }
@@ -424,6 +490,7 @@ export function startServer(options: ServerOptions) {
     gateway: options.push?.gateway ?? null,
     onTicketDropped: ticketDropped,
   })
+  const arbiter = new NotificationArbiter({ store, notifyPolicy })
   const card = new LiveCardNotifier(store, {
     gateway: options.push?.gateway ?? null,
     agentLabel: (agentId) => adapters.get(agentId)?.spec.label,
@@ -442,7 +509,12 @@ export function startServer(options: ServerOptions) {
           options.push?.applyEndpoint?.(deviceId, ticket, endpoint, "backfill")
         }
       : undefined,
+    shouldMuteDoneAlert: (deviceKey, sessionId) => arbiter.shouldMuteDoneAlert(deviceKey, sessionId),
+    resolveEventId: (info) => arbiter.resolveEventId(info),
+    onAlertDelivered: (info) => arbiter.recordCardAlertDelivered(info),
+    onNoticeAbsorbed: (info) => arbiter.recordCardNoticeAbsorbed(info),
   })
+  arbiter.attachCard(card)
   if (options.push) {
     options.push.onEndpointClaimed = (superseded) => card.dropDeviceCard(superseded.session_key, undefined, superseded.push_token ?? undefined)
   }
@@ -457,7 +529,9 @@ export function startServer(options: ServerOptions) {
     // Deferred so the revoke result still reaches the device that revoked itself.
     deviceRevoked: (key) => {
       cancelDeviceFiles(key)
-      setTimeout(() => closeDevice(key), 0)
+      setTimeout(() => {
+        if (!stopped) closeDevice(key)
+      }, 0)
     },
     eventCursor: () => hub.lastEventId,
     push: pushSender,
@@ -511,6 +585,7 @@ export function startServer(options: ServerOptions) {
     notifyPolicy,
     card,
     push: pushSender,
+    arbiter,
     watchRefresher: watchRefresher ?? undefined,
   })
   let stopped = false
@@ -958,6 +1033,37 @@ export function startServer(options: ServerOptions) {
       if (preview && request.method === "GET") {
         return fileHttp(request, (access) => handleTurnPreview(preview[1]!, preview[2]!, url.searchParams, service, access))
       }
+      const lanFile = /^\/v1\/sessions\/([^/]+)\/file$/.exec(url.pathname)
+      if (lanFile) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return new Response(null, { status: 405, headers: { ...LAN_FILE_ROUTE_HEADER, allow: "GET, HEAD" } })
+        }
+        const isLan = isLanRemoteAddress(serverRef.requestIP(request)?.address)
+        return fileHttp(
+          request,
+          (access, deviceKey) =>
+            handleLanFile(request, lanFile[1]!, url.searchParams, isLan, service, access, {
+              setTimeout: (seconds) => serverRef.timeout(request, seconds),
+              registerStream: (abort) => registerDeviceStream(deviceKey, abort),
+            }),
+          { headers: LAN_FILE_ROUTE_HEADER },
+        )
+      }
+      if (url.pathname === "/v1/fs/file") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return new Response(null, { status: 405, headers: { ...LAN_FILE_ROUTE_HEADER, allow: "GET, HEAD" } })
+        }
+        const isLan = isLanRemoteAddress(serverRef.requestIP(request)?.address)
+        return fileHttp(
+          request,
+          (access, deviceKey) =>
+            handleWorkspaceLanFile(request, url.searchParams, isLan, options.workspaceRoot, access, {
+              setTimeout: (seconds) => serverRef.timeout(request, seconds),
+              registerStream: (abort) => registerDeviceStream(deviceKey, abort),
+            }),
+          { headers: LAN_FILE_ROUTE_HEADER },
+        )
+      }
       if (url.pathname === "/v1/watch/rpc" && request.method === "POST") {
         return handleWatchRpc(request)
       }
@@ -978,7 +1084,14 @@ export function startServer(options: ServerOptions) {
         }
         if (caller.kind === "watch") return new Response("watch devices use /v1/watch", { status: 403 })
         const upgraded = serverRef.upgrade(request, {
-          data: { key, via: "direct", tier: null, pairing: false, chunked: request.headers.get("x-rudder-chunks") === "1" },
+          data: {
+            key,
+            via: "direct",
+            tier: null,
+            pairing: false,
+            chunked: request.headers.get("x-rudder-chunks") === "1",
+            lan: isLanRemoteAddress(serverRef.requestIP(request)?.address),
+          },
         })
         if (!upgraded) return new Response("upgrade failed", { status: 500 })
         return undefined
@@ -1116,6 +1229,10 @@ export function startServer(options: ServerOptions) {
       stopAccountDevices()
       stopNetWatch?.()
       stopNetWatch = null
+      for (const closers of activeLanStreamClosers.values()) {
+        for (const abort of [...closers]) abort()
+      }
+      activeLanStreamClosers.clear()
       hub.close()
       feed.close()
       perf.close()
@@ -1447,8 +1564,9 @@ export function startServer(options: ServerOptions) {
     return enqueueSocketSend(conn, rawBytes, () => sendReplaying(conn, raw, { lane }))
   }
 
-  function reply(conn: Client, id: string, code: string, message: string, copy?: PhoneCopy) {
-    return sendRpc(conn, errorFrame(id, code, message, copy))
+  function reply(conn: Client, id: string, code: string, message: string, copy?: PhoneCopy, versionOverride?: number) {
+    const version = versionOverride ?? connVersions.get(conn) ?? PROTOCOL_VERSION
+    return sendRpc(conn, errorFrame(id, code, message, copy, undefined, version))
   }
 
   function helloId(raw: string): string | undefined {
@@ -1572,9 +1690,19 @@ export function startServer(options: ServerOptions) {
     try {
       frame = parseFrame(raw)
     } catch (error) {
+      if (error instanceof UnsupportedProtocolError) {
+        const versionMeta = {
+          ...(typeof error.version === "number" ? { version: error.version } : {}),
+          protocol: PROTOCOL_VERSION,
+          protocolMin: PROTOCOL_MIN,
+        }
+        sendRpc(conn, errorFrame(error.id ?? "parse", "unsupported_protocol", error.message, undefined, undefined, PROTOCOL_VERSION, versionMeta))
+        return
+      }
       reply(conn, "parse", "bad_frame", String(error))
       return
     }
+    connVersions.set(conn, frame.v)
     if (frame.type !== "invoke" || !frame.method) {
       reply(conn, frame.id, "bad_frame", "expected invoke")
       return
@@ -1899,6 +2027,7 @@ export function startServer(options: ServerOptions) {
     if (!stillPaired()) return
     if (frame.method.startsWith("file.") || frame.method.startsWith("attachment.") || frame.method === "turn.preview" || frame.method === "preview.fetch" || frame.method === "preview.fetch.chunk") {
       const preferBinary = Boolean(conn.data.binaryFrames)
+      const lan = conn.data.via === "direct" && conn.data.lan === true
       const result = await withFileAccess(deviceKey, (fileAccess) =>
         service.invoke(frame.method!, params, frame.id, {
           deviceKey,
@@ -1906,6 +2035,7 @@ export function startServer(options: ServerOptions) {
           frameBytes: rpcLimit(conn),
           binaryPayload,
           preferBinary,
+          lan,
         }))
       if (stillPaired()) await sendFileRpc(conn, result, preferBinary, rpcPriority(frame.method))
       return
@@ -2016,6 +2146,7 @@ export function startServer(options: ServerOptions) {
           minBackoffMs: relay.minBackoffMs,
           maxBackoffMs: relay.maxBackoffMs,
           onState: (state) => relay.onState?.(base, state),
+          onUpgradeRequired: relay.onUpgradeRequired,
           onHealthChange: () => maybeEmitRelayHealth(base),
           tunnelActive: () => cachedTunnelActive,
           log: (line) => console.log(`rudderd: ${new Date().toISOString()} ${line}`),
@@ -2481,6 +2612,7 @@ export function startServer(options: ServerOptions) {
     setRelay,
     relayLinks: () => [...relayLinks.values()],
     setRelayBases,
+    setAllowedBlobBases: (bases: readonly string[]) => service.setAllowedBlobBases(bases),
     stopRelay,
     accountDevices,
     introductions,
@@ -2612,6 +2744,317 @@ export function attachmentResponseHeaders(mediaType: string, byteLength: number)
     headers["content-disposition"] = "attachment"
   }
   return headers
+}
+
+const LAN_FILE_ROUTE_HEADER = { "x-rudder-file-route": "1" } as const
+const LAN_FILE_STREAM_CHUNK_BYTES = 256 * 1024
+
+function lanFileJson(body: Record<string, unknown>, status: number, extra: Record<string, string> = {}): Response {
+  const errorCode = typeof body.code === "string" ? { "x-rudder-error-code": body.code } : {}
+  return Response.json(body, { status, headers: { ...LAN_FILE_ROUTE_HEADER, ...errorCode, ...extra } })
+}
+
+function ifMatchAllows(header: string | null, version: string): boolean {
+  if (header === null) return true
+  const trimmed = header.trim()
+  if (!trimmed) return false
+  if (trimmed === "*") return true
+  const expected = `"${version}"`
+  return trimmed.split(",").some((part) => {
+    const candidate = part.trim()
+    if (!candidate || candidate.startsWith("W/") || candidate.startsWith("w/")) return false
+    return candidate === expected
+  })
+}
+
+function parseSingleByteRange(raw: string, size: number): { start: number; end: number } | "invalid" {
+  const trimmed = raw.trim()
+  if (!trimmed.toLowerCase().startsWith("bytes=")) return "invalid"
+  const spec = trimmed.slice(6).trim()
+  if (!spec || spec.includes(",")) return "invalid"
+  const dash = spec.indexOf("-")
+  if (dash < 0) return "invalid"
+  const startRaw = spec.slice(0, dash).trim()
+  const endRaw = spec.slice(dash + 1).trim()
+  if (!startRaw && !endRaw) return "invalid"
+  if (size === 0) return "invalid"
+  if (!startRaw) {
+    if (!/^\d+$/.test(endRaw)) return "invalid"
+    const suffix = Number(endRaw)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return "invalid"
+    const start = Math.max(0, size - suffix)
+    return { start, end: size - 1 }
+  }
+  if (!/^\d+$/.test(startRaw)) return "invalid"
+  const start = Number(startRaw)
+  if (!Number.isSafeInteger(start) || start >= size) return "invalid"
+  if (!endRaw) return { start, end: size - 1 }
+  if (!/^\d+$/.test(endRaw)) return "invalid"
+  const end = Number(endRaw)
+  if (!Number.isSafeInteger(end) || end < start) return "invalid"
+  return { start, end: Math.min(end, size - 1) }
+}
+
+function lanFileErrorResponse(error: unknown): Response {
+  const code = (error as { code?: unknown })?.code
+  const message = error instanceof Error ? error.message : String(error)
+  switch (code) {
+    case "not_found":
+      return lanFileJson({ error: message, code: "not_found" }, 404)
+    case "forbidden":
+    case "not_file":
+    case "outside":
+      return lanFileJson({ error: message, code: "forbidden" }, 403)
+    case "invalid":
+      return lanFileJson({ error: message, code: "invalid" }, 400)
+    case "too_large":
+      return lanFileJson({ error: message, code: "too_large" }, 413)
+    case "file_changed":
+      return lanFileJson({ error: message, code: "file_changed" }, 412)
+    case "unauthorized":
+      return lanFileJson({ error: message, code: "unauthorized" }, 401)
+    default:
+      throw error
+  }
+}
+
+/** `GET`/`HEAD /v1/fs/file?path=...`: LAN-only authenticated HTTP Range streaming for workspace files. */
+async function handleWorkspaceLanFile(
+  request: Request,
+  query: URLSearchParams,
+  isLan: boolean,
+  workspaceRoot: string | undefined,
+  access: FileAccess,
+  streamHooks: { setTimeout: (seconds: number) => void; registerStream: (abort: () => void) => () => void },
+): Promise<Response> {
+  if (!isLan) {
+    return lanFileJson({ error: "LAN connection required", code: "lan_required" }, 403)
+  }
+  streamHooks.setTimeout(120)
+  const path = query.get("path")
+  if (!path) {
+    return lanFileJson({ error: "path required", code: "invalid" }, 400)
+  }
+  let opened: OpenedLanFile
+  try {
+    opened = await openWorkspaceLanFile(path, workspaceRoot)
+  } catch (error) {
+    return lanFileErrorResponse(error)
+  }
+  return streamOpenedLanFile(request, opened, access, streamHooks)
+}
+
+/** `GET`/`HEAD /v1/sessions/:id/file`: LAN-only authenticated HTTP Range streaming for large files and videos. */
+async function handleLanFile(
+  request: Request,
+  rawSessionId: string,
+  query: URLSearchParams,
+  isLan: boolean,
+  service: SessionService,
+  access: FileAccess,
+  streamHooks: { setTimeout: (seconds: number) => void; registerStream: (abort: () => void) => () => void },
+): Promise<Response> {
+  if (!isLan) {
+    return lanFileJson({ error: "LAN connection required", code: "lan_required" }, 403)
+  }
+  streamHooks.setTimeout(120)
+  const [sessionId] = decodeSegments(rawSessionId) ?? []
+  if (sessionId === undefined) {
+    return lanFileJson({ error: "invalid path", code: "invalid" }, 400)
+  }
+  const variant = query.get("variant")
+  if (variant !== null && variant !== "original") {
+    return lanFileJson({ error: "only original variant is supported", code: "invalid" }, 400)
+  }
+  const params: Record<string, unknown> = {}
+  const attachmentId = query.get("attachmentId")
+  const path = query.get("path")
+  const messageId = query.get("messageId")
+  if (attachmentId) params.attachmentId = attachmentId
+  if (path) params.path = path
+  if (messageId) params.messageId = messageId
+  if (!attachmentId && !path) {
+    return lanFileJson({ error: "path or attachmentId required", code: "invalid" }, 400)
+  }
+
+  let opened: OpenedLanFile
+  try {
+    opened = await service.openLanFile(sessionId, params)
+  } catch (error) {
+    return lanFileErrorResponse(error)
+  }
+
+  return streamOpenedLanFile(request, opened, access, streamHooks)
+}
+
+function streamOpenedLanFile(
+  request: Request,
+  opened: OpenedLanFile,
+  access: FileAccess,
+  streamHooks: { setTimeout: (seconds: number) => void; registerStream: (abort: () => void) => () => void },
+): Response {
+
+  let handleClosed = false
+  let abortListener: (() => void) | null = null
+  let unregisterStream: (() => void) | null = null
+  const closeHandleOnce = () => {
+    if (unregisterStream) {
+      unregisterStream()
+      unregisterStream = null
+    }
+    if (abortListener) {
+      access.signal.removeEventListener("abort", abortListener)
+      abortListener = null
+    }
+    if (handleClosed) return
+    handleClosed = true
+    void opened.handle.close().catch(() => undefined)
+  }
+
+  try {
+    access.check()
+    const etag = `"${opened.version}"`
+    const mime = opened.mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? ""
+    const headers: Record<string, string> = {
+      ...LAN_FILE_ROUTE_HEADER,
+      "content-type": opened.mediaType,
+      "accept-ranges": "bytes",
+      etag,
+      "x-rudder-file-version": opened.version,
+      "x-rudder-file-size": String(opened.size),
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "sandbox",
+    }
+    if (!INLINE_SAFE_IMAGE_TYPES.has(mime)) {
+      headers["content-disposition"] = "attachment"
+    }
+
+    if (!ifMatchAllows(request.headers.get("if-match"), opened.version)) {
+      closeHandleOnce()
+      return lanFileJson({ error: "file changed", code: "file_changed" }, 412)
+    }
+
+    const rangeHeader = request.headers.get("range")
+    const ifRange = request.headers.get("if-range")
+    const useRange = Boolean(rangeHeader) && (!ifRange || ifMatchAllows(ifRange, opened.version))
+
+    let status = 200
+    let start = 0
+    let end = opened.size - 1
+    let length = opened.size
+
+    if (useRange && rangeHeader) {
+      const parsed = parseSingleByteRange(rangeHeader, opened.size)
+      if (parsed === "invalid") {
+        closeHandleOnce()
+        return new Response(null, {
+          status: 416,
+          headers: { ...LAN_FILE_ROUTE_HEADER, "content-range": `bytes */${opened.size}` },
+        })
+      }
+      status = 206
+      start = parsed.start
+      end = parsed.end
+      length = end - start + 1
+      headers["content-range"] = `bytes ${start}-${end}/${opened.size}`
+    }
+    headers["content-length"] = String(length)
+
+    if (request.method === "HEAD" || length === 0) {
+      closeHandleOnce()
+      return new Response(null, { status, headers })
+    }
+
+    let cursor = start
+    let remaining = length
+    let aborted = false
+    // Bun 1.4.3's HTTP writer can stall the TCP socket indefinitely when controller.error() fires on a
+    // backpressured chunked ReadableStream; closeHandleOnce() + controller.close() stops reads and ends
+    // the response immediately, while clients verify exact byte length and get 401/412 on the next call.
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const abortStream = () => {
+          aborted = true
+          closeHandleOnce()
+          try {
+            controller.close()
+          } catch {}
+        }
+        unregisterStream = streamHooks.registerStream(abortStream)
+        abortListener = () => {
+          aborted = true
+          closeHandleOnce()
+          try {
+            controller.close()
+          } catch {}
+        }
+        access.signal.addEventListener("abort", abortListener, { once: true })
+        if (access.signal.aborted) {
+          abortListener()
+        } else {
+          try {
+            access.check()
+          } catch {
+            abortStream()
+          }
+        }
+      },
+      async pull(controller) {
+        try {
+          access.check()
+          if (aborted || handleClosed || remaining <= 0) {
+            closeHandleOnce()
+            try {
+              controller.close()
+            } catch {}
+            return
+          }
+          const toRead = Math.min(LAN_FILE_STREAM_CHUNK_BYTES, remaining)
+          const buf = new Uint8Array(toRead)
+          const { bytesRead } = await opened.handle.read(buf, 0, toRead, cursor)
+          access.check()
+          if (aborted || handleClosed) {
+            closeHandleOnce()
+            try {
+              controller.close()
+            } catch {}
+            return
+          }
+          if (bytesRead === 0 || !(await opened.isUnchanged())) {
+            closeHandleOnce()
+            try {
+              controller.close()
+            } catch {}
+            return
+          }
+          cursor += bytesRead
+          remaining -= bytesRead
+          controller.enqueue(bytesRead === toRead ? buf : buf.subarray(0, bytesRead))
+          if (remaining <= 0) {
+            closeHandleOnce()
+            controller.close()
+          }
+        } catch {
+          closeHandleOnce()
+          try {
+            controller.close()
+          } catch {}
+        }
+      },
+      cancel() {
+        aborted = true
+        closeHandleOnce()
+      },
+    })
+    return new Response(body, { status, headers })
+  } catch (error) {
+    closeHandleOnce()
+    if ((error as { code?: unknown })?.code === "unauthorized") {
+      return lanFileJson({ error: "unauthorized", code: "unauthorized" }, 401)
+    }
+    throw error
+  }
 }
 
 /** `GET /v1/sessions/:id/attachments/:attachmentId` with the device key. The body is the file; the path stays on this computer. */

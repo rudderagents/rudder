@@ -651,59 +651,68 @@ describe("session service push hook", () => {
     const created = await svc.invoke("session.create", { title: "修复登录", agent: "s" }, "c")
     const sessionId = (created.result as { session: { id: string } }).session.id
     await svc.invoke("message.send", { sessionId, text: "登录后跳回首页了\n帮我看看" }, "m")
+    await svc.turnSettled(sessionId)
+    await Bun.sleep(40)
+    expect(pushed).toHaveLength(0)
+
+    fail = new Error("agent crashed")
+    await svc.invoke("message.send", { sessionId, text: "again" }, "m2")
     await waitFor(() => pushed.length === 1)
     expect(pushed[0]).toMatchObject({
       v: 1,
       kind: "done",
       sessionId,
       title: "修复登录",
-      body: "All tests pass.",
       agent: "Claude Code",
-      outcome: "done",
-      firstPrompt: "登录后跳回首页了",
+      outcome: "failed",
+      body: "agent crashed",
+      firstPrompt: "again",
       changes: { added: 0, removed: 0, files: 0 },
     })
     expect(pushed[0]!.machine).toBeString()
-    expect(collapse[0]).toStartWith("done-w-")
-
-    fail = new Error("agent crashed")
-    await svc.invoke("message.send", { sessionId, text: "again" }, "m2")
-    await waitFor(() => pushed.length === 2)
-    expect(pushed[1]).toMatchObject({ kind: "done", outcome: "failed", body: "agent crashed" })
-    expect(pushed[1]!.reason).toBeUndefined()
-    expect(collapse[1]).toBe(`done-${sessionId}`)
+    expect(pushed[0]!.reason).toBeUndefined()
+    expect(collapse[0]).toBe(`done-${sessionId}`)
 
     fail = new Error("Claude AI usage limit reached|1761944400")
     await svc.invoke("message.send", { sessionId, text: "third" }, "m3")
-    await waitFor(() => pushed.length === 3)
-    expect(pushed[2]).toMatchObject({ outcome: "failed", reason: { code: "usage_limit", resetsAt: 1761944400000 } })
-    expect(pushed[2]!.copy).toBeUndefined()
+    await waitFor(() => pushed.length === 2)
+    expect(pushed[1]).toMatchObject({ outcome: "failed", reason: { code: "usage_limit", resetsAt: 1761944400000 } })
+    expect(pushed[1]!.copy).toBeUndefined()
 
     // Copy rudderd wrote for the phone rides along; `body` stays its text for an older extension.
     const copy = phoneCopy.agentStartFailed("Claude Code", phoneCopy.agentMismatch("agent", "Claude Code", "grok"))
     fail = copyError(copy)
     await svc.invoke("message.send", { sessionId, text: "fourth" }, "m4")
-    await waitFor(() => pushed.length === 4)
-    expect(pushed[3]).toMatchObject({ outcome: "failed", body: copy.text, copy })
+    await waitFor(() => pushed.length === 3)
+    expect(pushed[2]).toMatchObject({ outcome: "failed", body: copy.text, copy })
   })
 
-  test("a turn without a reply pushes done with an empty body; a stopped turn pushes nothing", async () => {
+  test("a turn without a reply and a stopped turn push nothing; a failed turn still pushes", async () => {
     const pushed: PushPayload[] = []
     let hold = false
+    let fail: Error | undefined
     const { service: svc } = service(async (_text, ctx) => {
+      if (fail) throw fail
       if (hold) await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve, { once: true }))
     }, (payload) => pushed.push(payload))
     const created = await svc.invoke("session.create", { title: "t", agent: "s" }, "c")
     const sessionId = (created.result as { session: { id: string } }).session.id
     await svc.invoke("message.send", { sessionId, text: "go" }, "m")
-    await waitFor(() => pushed.length === 1)
-    expect(pushed[0]).toMatchObject({ kind: "done", body: "", outcome: "done" })
+    await svc.turnSettled(sessionId)
+    await Bun.sleep(40)
+    expect(pushed).toHaveLength(0)
 
     hold = true
     await svc.invoke("message.send", { sessionId, text: "long" }, "m2")
     await svc.invoke("message.steer", { sessionId, action: "cancel" }, "s")
     await Bun.sleep(50)
-    expect(pushed).toHaveLength(1)
+    expect(pushed).toHaveLength(0)
+
+    hold = false
+    fail = new Error("boom")
+    await svc.invoke("message.send", { sessionId, text: "fail" }, "m3")
+    await waitFor(() => pushed.length === 1)
+    expect(pushed[0]).toMatchObject({ kind: "done", body: "boom", outcome: "failed" })
   })
 
   test("done pushes collapse per session", async () => {
@@ -1123,5 +1132,39 @@ describe("PushNotifier outbox spin guard", () => {
       notifier?.close()
       store.db.close()
     }
+  })
+
+  test("event=fallback payload shape is accepted by push-gateway worker", async () => {
+    // Load dynamically via runtime URL so rudderd's tsc does not pull Cloudflare Worker globals into its graph.
+    const gwIndexUrl = new URL("../../server/push-gateway/src/index.ts", import.meta.url).href
+    const gwTicketUrl = new URL("../../server/push-gateway/src/ticket.ts", import.meta.url).href
+    const gatewayMod = (await import(gwIndexUrl)) as {
+      default: { fetch(req: Request, env: unknown, ctx: unknown): Promise<Response> }
+    }
+    const { sealTicket } = (await import(gwTicketUrl)) as {
+      sealTicket(key: string, device: { token: string; env: "sandbox" }): Promise<{ ticket: string }>
+    }
+    const ticketKey = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")
+    const { ticket } = await sealTicket(ticketKey, { token: "0f".repeat(32), env: "sandbox" })
+    const env = {
+      TICKET_KEY: ticketKey,
+      JWT_CACHE: { get: async () => null, put: async () => {} },
+    }
+    const req = new Request("https://gw.test/v1/push", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ticket,
+        kind: "liveactivity",
+        token: "ab".repeat(32),
+        event: "fallback",
+        deliveryId: "contract-1",
+        fallback: { ciphertext: Buffer.from("sealed").toString("base64"), collapseId: "p-1" },
+        scope: "0123456789abcdef0123456789abcdef",
+      }),
+    })
+    const res = await gatewayMod.default.fetch(req, env, { waitUntil() {}, passThroughOnException() {}, props: {} })
+    // Without CARD_DEADMAN bound in this minimal contract check, validation passes and returns 503 (never 400).
+    expect(res.status).toBe(503)
   })
 })

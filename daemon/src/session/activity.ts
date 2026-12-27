@@ -30,7 +30,13 @@ function scheduleMidSentenceRecheck(
 ): void {
   clearActivityTimers(health)
   const { activity } = health
-  if (activity.stage !== "writing" || activity.midSentence !== true || hasOpenGate(health) || activity.published) return
+  if (
+    activity.stage !== "writing" ||
+    activity.midSentence !== true ||
+    hasOpenGate(health) ||
+    activity.published?.state === "stalled" ||
+    (activity.published?.state === "retrying" && !activity.retry?.preserveQuietSince)
+  ) return
   const remaining = limits.writingMs - (now - quietSince(activity))
   if (remaining < 0 || remaining >= host.guard.checkMs) return
   const delay = Math.max(10, Math.min(remaining + 50, host.guard.checkMs))
@@ -69,10 +75,23 @@ export function progressed(host: SessionServiceHost, sessionId: string, health: 
   if (health.activity.published) publish(host, sessionId, health, undefined)
 }
 
-export function retrying(host: SessionServiceHost, sessionId: string, health: TurnHealth, attempt: number, delayMs: number): void {
+export function retrying(
+  host: SessionServiceHost,
+  sessionId: string,
+  health: TurnHealth,
+  attempt: number,
+  delayMs: number,
+  preserveQuietSince = false,
+): void {
+  const now = Date.now()
   clearActivityTimers(health)
-  noteRetry(health.activity, attempt, delayMs, Date.now())
-  publish(host, sessionId, health, { state: "retrying", attempt })
+  noteRetry(health.activity, attempt, delayMs, now, preserveQuietSince ? { preserveQuietSince: true } : undefined)
+  const limits = limitsOf(host, health.identity.agentId, health.activity)
+  const next = judgeActivity(health.activity, health, now, limits)
+  publish(host, sessionId, health, next)
+  if (preserveQuietSince && next?.state !== "stalled") {
+    scheduleMidSentenceRecheck(host, sessionId, health, limits, now)
+  }
 }
 
 /** An approval or a question has opened: the turn waits for the reader, not the reader for the turn. */
@@ -113,7 +132,7 @@ export function checkActivity(host: SessionServiceHost, sessionId: string, healt
   const limits = limitsOf(host, health.identity.agentId, activity)
   const judged = judgeActivity(activity, health, now, limits)
   // Asked on every quiet check, not only at the limit: the agent's record tells a change only against an earlier look.
-  const quiet = !hasOpenGate(health) && judged?.state !== "retrying" && now - activity.progressAt >= host.guard.checkMs
+  const quiet = !hasOpenGate(health) && (judged?.state !== "retrying" || activity.retry?.preserveQuietSince === true) && now - activity.progressAt >= host.guard.checkMs
   const probe = quiet ? host.adapters.get(health.identity.agentId)?.progressedAt : undefined
   if (!probe) {
     publish(host, sessionId, health, judged)
@@ -122,8 +141,14 @@ export function checkActivity(host: SessionServiceHost, sessionId: string, healt
   }
   if (activity.probing) return
   activity.probing = true
-  const timeout = new Promise<undefined>((resolve) => setTimeout(resolve, PROBE_TIMEOUT_MS).unref?.())
+  let clearProbeTimeout = () => {}
+  const timeout = new Promise<undefined>((resolve) => {
+    const timer = setTimeout(resolve, PROBE_TIMEOUT_MS)
+    timer.unref?.()
+    clearProbeTimeout = () => clearTimeout(timer)
+  })
   void Promise.race([probe(health.identity), timeout])
+    .finally(clearProbeTimeout)
     .catch((error) => {
       host.diagnosticLog.record("turn", "warn", `reading the agent's own progress failed: ${error instanceof Error ? error.message : String(error)}`)
       return undefined

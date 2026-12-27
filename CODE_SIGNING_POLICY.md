@@ -1,8 +1,6 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-> **Current status.** macOS releases are signed with Apple Developer ID (`Team ID: RU6YBAV7ZA`) and notarized by Apple. Windows binaries are built in GitHub Actions (`.github/workflows/windows.yml`) and are enrolling with SignPath Foundation; unsigned CI artifacts are never distributed as signed releases.
+> **Current status.** macOS releases are signed with Apple Developer ID (`Team ID: RU6YBAV7ZA`) and notarized by Apple. Windows binaries are built in GitHub Actions (`.github/workflows/windows.yml`); enrollment with [SignPath Foundation](https://signpath.org/) (free code signing via [SignPath.io](https://signpath.io/)) is in progress, and unsigned CI artifacts are never distributed as signed releases.
 
 ## Open-source scope
 
@@ -48,7 +46,7 @@ Expected: `Status : Valid` and a certificate issued to **SignPath Foundation**. 
 
 ### macOS
 
-See [Verify the binary](README.md#verify-the-binary) for `shasum`, `codesign`, `spctl`, and `gh attestation verify` commands.
+See [Verify the binary](README.md#verify-the-binary) for `shasum`, `codesign`, and `spctl` commands.
 
 ## Reporting issues
 

@@ -162,7 +162,7 @@ describe("the lines", () => {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: strips the ANSI colours under test
     const strip = (line: string) => line.replaceAll(/\x1b\[[0-9;]*m/g, "")
     const cmd = "brew upgrade rudder"
-    expect(strip(updateNotice("1.1.0", "1.0.0", "zh", cmd, "critical"))).toBe("⬆ 重要：有新版本：rudder 1.1.0（当前为 1.0.0）· 运行 brew upgrade rudder")
+    expect(strip(updateNotice("1.1.0", "1.0.0", "zh", cmd, "critical"))).toBe("⬆ 重要更新：rudder 1.1.0（当前为 1.0.0）· 运行 brew upgrade rudder")
     expect(strip(updateNotice("1.1.0", "1.0.0", "zh-Hant", cmd, "critical"))).toContain("重要")
     expect(strip(updateNotice("1.1.0", "1.0.0", "en", cmd, "critical"))).toBe("⬆ Important: rudder 1.1.0 is available (you have 1.0.0) · run brew upgrade rudder")
     expect(updateNotice("1.1.0", "1.0.0", "en", cmd, "important")).toBe(updateNotice("1.1.0", "1.0.0", "en", cmd))

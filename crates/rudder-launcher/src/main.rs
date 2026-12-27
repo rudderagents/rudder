@@ -53,19 +53,29 @@ fn main() {
     let service_mode = rest.is_empty() || rest[0] == "run";
     let force_seed = rest.first().is_some_and(|a| a == "uninstall");
 
+    let required_epoch = boots::db_epoch(&home_dir);
     let choice: Option<Choice> = if force_seed {
         seed.as_ref()
+            .filter(|s| boots::seed_schema_epoch(&s.path) >= required_epoch)
             .map(|s| s.to_choice())
-            .or_else(|| select::choose(&runtimes, None))
+            .or_else(|| select::choose_for_db_epoch(&runtimes, None, required_epoch))
     } else {
-        select::choose(&runtimes, seed.as_ref())
+        select::choose_for_db_epoch(&runtimes, seed.as_ref(), required_epoch)
     };
     let Some(choice) = choice else {
-        eprintln!(
-            "rudder-launcher: no runtime found under {} and no bundled seed next to {}",
-            runtimes.display(),
-            exe.display()
-        );
+        if required_epoch > 0 {
+            eprintln!(
+                "rudder-launcher: database format (epoch {required_epoch}) is newer than any installed runtime under {} or {}. Update or reinstall Rudder.",
+                runtimes.display(),
+                exe.display()
+            );
+        } else {
+            eprintln!(
+                "rudder-launcher: no Rudder runtime found under {} or {}. Reinstall Rudder.",
+                runtimes.display(),
+                exe.display()
+            );
+        }
         std::process::exit(NO_RUNTIME);
     };
 
@@ -74,7 +84,7 @@ fn main() {
             boots::Decision::Run(c) => c,
             boots::Decision::RolledBack { bad, to } => {
                 eprintln!(
-                    "rudder-launcher: {bad} keeps crashing, falling back to {}",
+                    "rudder-launcher: runtime {bad} failed repeatedly on startup; rolling back to {}",
                     to.version
                 );
                 to

@@ -205,13 +205,13 @@ test("first check is scheduled within 0–6 h of start", async () => {
   r.co.stop()
 })
 
-test("checks again 24 h after a successful check", async () => {
+test("checks again 6 h after a successful check", async () => {
   const r = rig({ random: 0 })
   r.setRelease(null)
   r.co.start()
   await r.advance(1)
   expect(r.log.checks).toBe(1)
-  await r.advance(24 * HOUR - 10)
+  await r.advance(6 * HOUR - 10)
   expect(r.log.checks).toBe(1)
   await r.advance(20)
   expect(r.log.checks).toBe(2)

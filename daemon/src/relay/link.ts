@@ -1,3 +1,4 @@
+import { APP_VERSION } from "../config"
 import { RelayConn, type RelayConnHost } from "./conn"
 import type { RelayIdentity } from "./identity"
 import {
@@ -123,6 +124,10 @@ export type RelayLinkOptions = {
   host: RelayConnHost
   minBackoffMs?: number
   maxBackoffMs?: number
+  /** How long a socket must remain open before resetting backoff (defaults to 30 s). */
+  minStableOpenMs?: number
+  /** Fired when the relay closes with 4026 (upgrade_required); reconnect stops. */
+  onUpgradeRequired?: () => void
   /** Aborts a stuck CONNECTING dial after this many milliseconds (defaults to 15 s). */
   connectTimeoutMs?: number
   /** Interval between WebSocket pings (defaults to 6 s). */
@@ -196,6 +201,7 @@ export class RelayLink {
     this.fsmConfig = {
       minBackoffMs: options.minBackoffMs ?? 1000,
       maxBackoffMs: options.maxBackoffMs ?? 60_000,
+      minStableOpenMs: options.minStableOpenMs,
       connectTimeoutMs: options.connectTimeoutMs ?? 15_000,
       pingIntervalMs,
       silenceMs,
@@ -392,7 +398,12 @@ export class RelayLink {
     try {
       // `watch`: this daemon answers `watch.http` / `watch.pair` text frames; `meta`: accepts `relay.meta` and `relay.ping`.
       const targetUrl = this.url()
-      const headers = { ...this.options.identity.sign(new URL(targetUrl).host), "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch,meta" }
+      const headers = {
+        ...this.options.identity.sign(new URL(targetUrl).host),
+        "x-rudder-relay-window": "1",
+        "x-rudder-relay-features": "watch,meta",
+        "x-rudder-client": `rudderd/${APP_VERSION}/0`,
+      }
       // Noise frames are already incompressible ciphertext; disable RFC 7692 permessage-deflate to avoid wasted CPU/memory.
       socket = this.options.openSocket
         ? this.options.openSocket(targetUrl, headers)
@@ -465,7 +476,8 @@ export class RelayLink {
       this.metaNode = null
       this.metaNodeRegion = null
       this.metaPeerCountry = null
-      this.step({ type: "socketClosed", nowMs: this.monotonicNow(), gen, code: event.code, reason: event.reason })
+      this.step({ type: "socketClosed", nowMs: this.monotonicNow(), gen, code: event.code, reason: event.reason, stopReconnect: event.code === 4026 })
+      if (event.code === 4026) this.options.onUpgradeRequired?.()
     })
     socket.addEventListener("error", (event) => {
       if (socket !== this.socket) return

@@ -15,12 +15,12 @@ In scope: the `rudder` daemon, the `rudder-launcher` launcher (`crates/rudder-la
 network peer or the relay to read or alter session content, path traversal in the file and attachment endpoints,
 or signing/notarization problems with the published binaries.
 
-The Rudder iOS app, the relay and the push gateway are closed source; reports about them are welcome through the same
+The Rudder iOS, Mac, and Android apps, the relay, and the push gateway are closed source; reports about them are welcome through the same
 channel.
 
 ## Supported versions
 
-Only the latest release receives security fixes. Upgrade with `brew upgrade rudder`.
+Only the latest release receives security fixes. Upgrade via Rudder for Mac (auto-update or `brew upgrade --cask rudderagents/tap/rudder`) or `brew upgrade rudder`.
 
 ## Verifying what you run
 

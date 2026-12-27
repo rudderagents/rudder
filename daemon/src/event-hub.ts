@@ -15,7 +15,7 @@ import {
 } from "./ws-send"
 
 /** Features a client may ask for in `hello {features}`. */
-export const HUB_FEATURES = ["delta", "markUnread", "ackCursor", "agentImages", "outline", "sendIdentity", "turnState", "chain", "sync", "bodyPages", "queueResume", "open", "tailPush", "liveOutline", "deflate", "turnScopedStop", "createReceipt", "watch", "directorySync", "directoryDeltaRebase", "turnLimitHandoff", "modelDraft", "gitWorktree", "interest", "steerImages", "binaryFrames", "relayBlob", "turn.activity.v1", "turn.continue.v1", "localPreview", "gitActions", "guideTour", "muxLanes", "viewportOpen"] as const
+export const HUB_FEATURES = ["delta", "markUnread", "ackCursor", "agentImages", "outline", "sendIdentity", "turnState", "chain", "sync", "bodyPages", "queueResume", "open", "deltaOpen", "tailPush", "liveOutline", "deflate", "turnScopedStop", "createReceipt", "watch", "directorySync", "directoryDeltaRebase", "turnLimitHandoff", "modelDraft", "gitWorktree", "interest", "steerImages", "binaryFrames", "relayBlob", "turn.activity.v1", "turn.continue.v1", "localPreview", "gitActions", "guideTour", "muxLanes", "viewportOpen"] as const
 export type HubFeature = (typeof HUB_FEATURES)[number]
 
 /** Sessions one socket may watch for `session.tail` (`session.watch`). */
@@ -126,7 +126,7 @@ export type ReplayResult = { replayed: boolean; count: number }
 const RESERVE_KEY = "event_id_reserved"
 const RESERVE_BLOCK = 10_000
 const MAX_TIMER_MS = 2_147_000_000
-const FULL_ONLY_FEATURES: ReadonlySet<string> = new Set(["chain", "sync", "bodyPages", "queueResume", "open", "tailPush", "directorySync", "directoryDeltaRebase"])
+const FULL_ONLY_FEATURES: ReadonlySet<string> = new Set(["chain", "sync", "bodyPages", "queueResume", "open", "deltaOpen", "tailPush", "directorySync", "directoryDeltaRebase"])
 const defaultReplaySleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /**

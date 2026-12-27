@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { ToolDiff } from "./adapter/types"
+import { type AppLocale, appLocale } from "./app-locale"
 import { snapshotPatch, type TurnChanges } from "./turn-changes"
 import { gitDiff, gitStatus, WORKSPACE_ROOT } from "./workspace"
 
@@ -43,7 +44,7 @@ export interface GuideTourStep {
 
 export interface GuideTour {
   fingerprint: string
-  locale: "zh" | "en"
+  locale: AppLocale
   cached: boolean
   steps: GuideTourStep[]
 }
@@ -94,8 +95,8 @@ export function clearGuideTourCache(): void {
   cacheBytes = 0
 }
 
-function normalizeLocale(raw?: string): "zh" | "en" {
-  return raw && raw.toLowerCase().startsWith("zh") ? "zh" : "en"
+function normalizeLocale(raw?: string): AppLocale {
+  return appLocale(raw)
 }
 
 function classifyIntent(path: string, lines: GuideTourLine[]): GuideTourIntent {
@@ -207,42 +208,124 @@ function trimSnippet(hunk: ParsedHunk): GuideTourSnippet {
   }
 }
 
-function copyForIntent(intent: GuideTourIntent, files: string[], snippet: GuideTourSnippet, locale: "zh" | "en"): { shortTitle: string; title: string; summary: string } {
+function copyForIntent(intent: GuideTourIntent, files: string[], snippet: GuideTourSnippet, locale: AppLocale): { shortTitle: string; title: string; summary: string } {
   const primary = files[0]?.split("/").pop() ?? "file"
-  const extra = files.length > 1 ? (locale === "zh" ? ` 等 ${files.length} 个文件` : ` (+${files.length - 1})`) : ""
-  if (locale === "zh") {
-    const labels: Record<GuideTourIntent, [string, string, string]> = {
-      guard: ["安全校验与边界", `收紧 ${primary} 的校验逻辑`, `优先确认 ${primary}${extra} 的拦截条件与错误回退，防止异常输入或越界操作进入主流程。`],
-      behavior: ["核心逻辑调整", `调整 ${primary} 的运行行为`, `这段改动直接影响 ${primary}${extra} 的分支结果（+${snippet.added} −${snippet.removed}），建议重点核对边界条件。`],
-      api: ["接口与路由变更", `更新 ${primary} 的调用契约`, `核对 ${primary}${extra} 的请求参数、状态码或返回字段是否与两端保持一致。`],
-      state: ["状态与缓存更新", `调整 ${primary} 的状态管理`, `关注 ${primary}${extra} 的状态写入、重置与并发读取路径，避免脏数据残留。`],
-      ui: ["界面与交互更新", `更新 ${primary} 的展示细节`, `检查 ${primary}${extra} 的布局、文案与可点击状态，确认没有引入额外层级或阻塞。`],
-      refactor: ["结构精简重构", `整理 ${primary} 的实现结构`, `本步主要是 ${primary}${extra} 的模块整理或增量补充，确保行为保持等价。`],
-      config: ["配置与文案变更", `更新 ${primary} 的配置项`, `核对 ${primary}${extra} 的键值、开关默认值与跨端同步情况。`],
-      test: ["回归测试补齐", `补充 ${primary} 的验证用例`, `最后查看 ${primary}${extra} 是否覆盖关键成功路径与异常边界。`],
-      docs: ["文档记录更新", `同步 ${primary} 的说明文档`, `确认 ${primary}${extra} 与实际代码行为及交付记录一致。`],
-      other: ["其余文件变动", `检查 ${primary} 的相关修改`, `核对 ${primary}${extra} 的改动（+${snippet.added} −${snippet.removed}）是否符合本轮目标。`],
-    }
-    const [shortTitle, title, summary] = labels[intent]
-    return { shortTitle, title, summary }
+  const delta = `+${snippet.added} −${snippet.removed}`
+  const extraCount = files.length - 1
+  const extraByLocale: Record<AppLocale, string> = {
+    "zh-Hans": extraCount > 0 ? ` 等 ${files.length} 个文件` : "",
+    "zh-Hant": extraCount > 0 ? ` 等 ${files.length} 個檔案` : "",
+    en: extraCount > 0 ? ` (+${extraCount})` : "",
+    ja: extraCount > 0 ? ` ほか ${extraCount} 件` : "",
+    ko: extraCount > 0 ? ` 외 ${extraCount}개` : "",
+    de: extraCount > 0 ? ` (+${extraCount})` : "",
+    fr: extraCount > 0 ? ` (+${extraCount})` : "",
+    "es-419": extraCount > 0 ? ` (+${extraCount})` : "",
   }
-  const labelsEn: Record<GuideTourIntent, [string, string, string]> = {
-    guard: ["Safety guards", `Tighten checks in ${primary}`, `Verify the validation and fallback branches in ${primary}${extra} first to prevent invalid or unsafe input.`],
-    behavior: ["Core behavior", `Update logic in ${primary}`, `Review the modified branch behavior in ${primary}${extra} (+${snippet.added} −${snippet.removed}) and confirm edge cases.`],
-    api: ["API contract", `Adjust interface in ${primary}`, `Check request fields, status codes, and response shapes in ${primary}${extra} across client and daemon.`],
-    state: ["State & cache", `Update state handling in ${primary}`, `Inspect state updates, resets, and concurrent reads in ${primary}${extra} for stale state.`],
-    ui: ["UI & interaction", `Refine presentation in ${primary}`, `Verify layout, copy, and interactive states in ${primary}${extra} stay responsive and clean.`],
-    refactor: ["Code structure", `Clean up ${primary}`, `Check structural changes in ${primary}${extra} to ensure behavior remains equivalent.`],
-    config: ["Config & copy", `Update config in ${primary}`, `Verify keys, defaults, and cross-platform parity in ${primary}${extra}.`],
-    test: ["Test coverage", `Verify tests in ${primary}`, `Confirm ${primary}${extra} covers the main success path and edge-case failures.`],
-    docs: ["Documentation", `Sync docs in ${primary}`, `Ensure ${primary}${extra} matches the shipped behavior.`],
-    other: ["Other changes", `Inspect edits in ${primary}`, `Review edits in ${primary}${extra} (+${snippet.added} −${snippet.removed}) against the goal.`],
+  const extra = extraByLocale[locale]
+  const labelsByLocale: Record<AppLocale, Record<GuideTourIntent, [string, string, string]>> = {
+    "zh-Hans": {
+      guard: ["安全校验与边界", `收紧 ${primary} 的校验逻辑`, `优先确认 ${primary}${extra} 的拦截条件与错误回退，避免异常输入进入主流程。`],
+      behavior: ["核心逻辑调整", `调整 ${primary} 的行为`, `直接影响 ${primary}${extra} 的分支结果（${delta}），建议核对边界条件。`],
+      api: ["接口与路由变更", `更新 ${primary} 的调用契约`, `核对 ${primary}${extra} 的请求参数、状态码与返回字段是否一致。`],
+      state: ["状态与缓存更新", `调整 ${primary} 的状态管理`, `关注 ${primary}${extra} 的状态写入、重置与并发读取，避免脏数据残留。`],
+      ui: ["界面与交互更新", `更新 ${primary} 的展示细节`, `检查 ${primary}${extra} 的布局、文案与可点击状态。`],
+      refactor: ["结构精简重构", `整理 ${primary} 的实现结构`, `模块整理或增量补充 ${primary}${extra}，确认行为等价。`],
+      config: ["配置与文案变更", `更新 ${primary} 的配置项`, `核对 ${primary}${extra} 的键值与默认开关。`],
+      test: ["回归测试补齐", `补充 ${primary} 的验证用例`, `查看 ${primary}${extra} 是否覆盖成功路径与异常边界。`],
+      docs: ["文档记录更新", `同步 ${primary} 的说明文档`, `确认 ${primary}${extra} 与当前代码行为一致。`],
+      other: ["其余文件变动", `检查 ${primary} 的相关修改`, `核对 ${primary}${extra} 的改动（${delta}）是否符合本轮目标。`],
+    },
+    "zh-Hant": {
+      guard: ["安全檢查與邊界", `收緊 ${primary} 的檢查邏輯`, `優先確認 ${primary}${extra} 的攔截條件與錯誤回退，避免異常輸入進入主流程。`],
+      behavior: ["核心邏輯調整", `調整 ${primary} 的行為`, `直接影響 ${primary}${extra} 的分支結果（${delta}），建議核對邊界條件。`],
+      api: ["介面與路由變更", `更新 ${primary} 的呼叫契約`, `核對 ${primary}${extra} 的請求參數、狀態碼與回傳欄位是否一致。`],
+      state: ["狀態與快取更新", `調整 ${primary} 的狀態管理`, `留意 ${primary}${extra} 的狀態寫入、重設與並行讀取，避免殘留舊資料。`],
+      ui: ["介面與互動更新", `更新 ${primary} 的顯示細節`, `檢查 ${primary}${extra} 的版面、文案與可點選狀態。`],
+      refactor: ["結構精簡重構", `整理 ${primary} 的實作結構`, `模組整理或增量補充 ${primary}${extra}，確認行為等價。`],
+      config: ["設定與文案變更", `更新 ${primary} 的設定項目`, `核對 ${primary}${extra} 的鍵值與預設開關。`],
+      test: ["回歸測試補齊", `補充 ${primary} 的驗證案例`, `確認 ${primary}${extra} 是否涵蓋成功路徑與異常邊界。`],
+      docs: ["文件紀錄更新", `同步 ${primary} 的說明文件`, `確認 ${primary}${extra} 與目前程式碼行為一致。`],
+      other: ["其他檔案變動", `檢查 ${primary} 的相關修改`, `核對 ${primary}${extra} 的改動（${delta}）是否符合本次目標。`],
+    },
+    en: {
+      guard: ["Safety guards", `Tighten checks in ${primary}`, `Verify validation and fallback branches in ${primary}${extra} first to block invalid input.`],
+      behavior: ["Core behavior", `Update logic in ${primary}`, `Review branch changes in ${primary}${extra} (${delta}) and check edge cases.`],
+      api: ["API contract", `Adjust interface in ${primary}`, `Check request fields, status codes, and response shapes in ${primary}${extra}.`],
+      state: ["State & cache", `Update state handling in ${primary}`, `Inspect writes, resets, and concurrent reads in ${primary}${extra} for stale state.`],
+      ui: ["UI & interaction", `Refine presentation in ${primary}`, `Check layout, copy, and interactive states in ${primary}${extra}.`],
+      refactor: ["Code structure", `Clean up ${primary}`, `Confirm structural edits in ${primary}${extra} preserve existing behavior.`],
+      config: ["Config & copy", `Update config in ${primary}`, `Verify keys, defaults, and localized text in ${primary}${extra}.`],
+      test: ["Test coverage", `Verify tests in ${primary}`, `Confirm ${primary}${extra} covers the main path and failure cases.`],
+      docs: ["Documentation", `Sync docs in ${primary}`, `Confirm ${primary}${extra} matches current behavior.`],
+      other: ["Other changes", `Inspect edits in ${primary}`, `Review edits in ${primary}${extra} (${delta}) against the goal.`],
+    },
+    ja: {
+      guard: ["安全チェック", `${primary} の検証を強化`, `${primary}${extra} の検証条件とエラー時のフォールバックを先に確認し、不正な入力を防ぎます。`],
+      behavior: ["コア動作", `${primary} の処理を更新`, `${primary}${extra} の分岐変更（${delta}）と境界条件を確認してください。`],
+      api: ["API 契約", `${primary} のインターフェースを更新`, `${primary}${extra} のリクエスト項目、ステータスコード、レスポンス形式を確認してください。`],
+      state: ["状態とキャッシュ", `${primary} の状態管理を更新`, `${primary}${extra} の更新・リセット・並列読み込みで古い状態が残らないか確認してください。`],
+      ui: ["UI と操作", `${primary} の表示を調整`, `${primary}${extra} のレイアウト、文言、操作状態を確認してください。`],
+      refactor: ["構造整理", `${primary} を整理`, `${primary}${extra} の構造変更で既存動作が変わっていないか確認してください。`],
+      config: ["設定と文言", `${primary} の設定を更新`, `${primary}${extra} のキーと既定値を確認してください。`],
+      test: ["テスト", `${primary} のテストを確認`, `${primary}${extra} が正常系と異常系を網羅しているか確認してください。`],
+      docs: ["ドキュメント", `${primary} の説明を同期`, `${primary}${extra} が現在の動作と一致しているか確認してください。`],
+      other: ["その他の変更", `${primary} の変更を確認`, `${primary}${extra} の変更（${delta}）が今回の目的に沿っているか確認してください。`],
+    },
+    ko: {
+      guard: ["안전 검증", `${primary} 검증 강화`, `${primary}${extra}의 검증 조건과 오류 폴백을 먼저 확인하시기 바랍니다.`],
+      behavior: ["핵심 동작", `${primary} 로직 수정`, `${primary}${extra}의 분기 변경(${delta})과 경계 조건을 확인하시기 바랍니다.`],
+      api: ["API 계약", `${primary} 인터페이스 조정`, `${primary}${extra}의 요청 필드, 상태 코드, 응답 형식을 확인하시기 바랍니다.`],
+      state: ["상태 및 캐시", `${primary} 상태 처리 수정`, `${primary}${extra}의 상태 저장, 초기화, 동시 읽기를 점검하시기 바랍니다.`],
+      ui: ["UI 및 상호작용", `${primary} 화면 다듬기`, `${primary}${extra}의 레이아웃, 문구, 상호작용 상태를 확인하시기 바랍니다.`],
+      refactor: ["구조 정리", `${primary} 정리`, `${primary}${extra}의 구조 변경이 기존 동작을 유지하는지 확인하시기 바랍니다.`],
+      config: ["설정 및 문구", `${primary} 설정 수정`, `${primary}${extra}의 키와 기본값을 확인하시기 바랍니다.`],
+      test: ["테스트", `${primary} 테스트 확인`, `${primary}${extra}가 정상 경로와 오류 경로를 모두 다루는지 확인하시기 바랍니다.`],
+      docs: ["문서", `${primary} 문서 동기화`, `${primary}${extra}가 현재 동작과 일치하는지 확인하시기 바랍니다.`],
+      other: ["기타 변경", `${primary} 수정 사항 확인`, `${primary}${extra}의 변경(${delta})이 목표에 맞는지 확인하시기 바랍니다.`],
+    },
+    de: {
+      guard: ["Sicherheitsprüfungen", `Prüfungen in ${primary} verschärfen`, `Validierungs- und Fallback-Zweige in ${primary}${extra} zuerst prüfen, um ungültige Eingaben abzufangen.`],
+      behavior: ["Kernverhalten", `Logik in ${primary} aktualisieren`, `Geänderte Verzweigungen in ${primary}${extra} (${delta}) und Randfälle prüfen.`],
+      api: ["API-Vertrag", `Schnittstelle in ${primary} anpassen`, `Anfragefelder, Statuscodes und Antwortformate in ${primary}${extra} prüfen.`],
+      state: ["Status & Cache", `Statusverwaltung in ${primary} anpassen`, `Schreibvorgänge, Resets und parallele Lesezugriffe in ${primary}${extra} prüfen.`],
+      ui: ["UI & Interaktion", `Darstellung in ${primary} verfeinern`, `Layout, Texte und interaktive Zustände in ${primary}${extra} prüfen.`],
+      refactor: ["Codestruktur", `${primary} aufräumen`, `Sicherstellen, dass die Strukturänderungen in ${primary}${extra} das Verhalten erhalten.`],
+      config: ["Konfiguration & Texte", `Konfiguration in ${primary} aktualisieren`, `Schlüssel und Standardwerte in ${primary}${extra} prüfen.`],
+      test: ["Testabdeckung", `Tests in ${primary} prüfen`, `Sicherstellen, dass ${primary}${extra} Erfolgs- und Fehlerpfade abdeckt.`],
+      docs: ["Dokumentation", `Doku in ${primary} abgleichen`, `Sicherstellen, dass ${primary}${extra} dem aktuellen Verhalten entspricht.`],
+      other: ["Weitere Änderungen", `Änderungen in ${primary} prüfen`, `Änderungen in ${primary}${extra} (${delta}) mit dem Ziel abgleichen.`],
+    },
+    fr: {
+      guard: ["Contrôles", `Renforcer les vérifications dans ${primary}`, `Vérifier d’abord la validation et les replis dans ${primary}${extra} pour bloquer les entrées invalides.`],
+      behavior: ["Comportement clé", `Mettre à jour la logique dans ${primary}`, `Examiner les branches modifiées dans ${primary}${extra} (${delta}) et les cas limites.`],
+      api: ["Contrat API", `Ajuster l’interface dans ${primary}`, `Vérifier les champs de requête, codes d’état et réponses dans ${primary}${extra}.`],
+      state: ["État et cache", `Mettre à jour l’état dans ${primary}`, `Contrôler les écritures, réinitialisations et lectures concurrentes dans ${primary}${extra}.`],
+      ui: ["Interface", `Affiner l’affichage dans ${primary}`, `Vérifier la mise en page, les libellés et les états interactifs dans ${primary}${extra}.`],
+      refactor: ["Structure", `Réorganiser ${primary}`, `Confirmer que les changements structurels dans ${primary}${extra} conservent le comportement.`],
+      config: ["Configuration", `Mettre à jour la configuration dans ${primary}`, `Vérifier les clés et valeurs par défaut dans ${primary}${extra}.`],
+      test: ["Tests", `Vérifier les tests dans ${primary}`, `Confirmer que ${primary}${extra} couvre le cas nominal et les erreurs.`],
+      docs: ["Documentation", `Synchroniser ${primary}`, `Vérifier que ${primary}${extra} reflète le comportement actuel.`],
+      other: ["Autres changements", `Examiner ${primary}`, `Vérifier les modifications dans ${primary}${extra} (${delta}) par rapport à l’objectif.`],
+    },
+    "es-419": {
+      guard: ["Controles", `Reforzar validaciones en ${primary}`, `Revisa primero las validaciones y rutas de respaldo en ${primary}${extra} para bloquear entradas inválidas.`],
+      behavior: ["Comportamiento clave", `Actualizar la lógica en ${primary}`, `Revisa los cambios en las ramas de ${primary}${extra} (${delta}) y los casos límite.`],
+      api: ["Contrato de API", `Ajustar la interfaz en ${primary}`, `Verifica los campos de solicitud, códigos de estado y respuestas en ${primary}${extra}.`],
+      state: ["Estado y caché", `Actualizar el estado en ${primary}`, `Inspecciona escrituras, reinicios y lecturas concurrentes en ${primary}${extra}.`],
+      ui: ["Interfaz", `Ajustar la presentación en ${primary}`, `Verifica el diseño, los textos y los estados interactivos en ${primary}${extra}.`],
+      refactor: ["Estructura", `Limpiar ${primary}`, `Confirma que los cambios estructurales en ${primary}${extra} mantengan el comportamiento.`],
+      config: ["Configuración", `Actualizar la configuración en ${primary}`, `Verifica las claves y los valores predeterminados en ${primary}${extra}.`],
+      test: ["Pruebas", `Verificar pruebas en ${primary}`, `Confirma que ${primary}${extra} cubra el flujo principal y los errores.`],
+      docs: ["Documentación", `Sincronizar ${primary}`, `Confirma que ${primary}${extra} coincida con el comportamiento actual.`],
+      other: ["Otros cambios", `Revisar cambios en ${primary}`, `Revisa los cambios en ${primary}${extra} (${delta}) frente al objetivo.`],
+    },
   }
-  const [shortTitle, title, summary] = labelsEn[intent]
+  const [shortTitle, title, summary] = labelsByLocale[locale][intent]
   return { shortTitle, title, summary }
 }
 
-function buildStepsFromHunks(hunks: ParsedHunk[], locale: "zh" | "en"): GuideTourStep[] {
+function buildStepsFromHunks(hunks: ParsedHunk[], locale: AppLocale): GuideTourStep[] {
   const buckets = new Map<GuideTourIntent, ParsedHunk[]>()
   for (const hunk of hunks) {
     const list = buckets.get(hunk.intent) ?? []

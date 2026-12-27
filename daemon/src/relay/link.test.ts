@@ -1,4 +1,5 @@
 import { describe, expect, jest, test } from "bun:test"
+import { APP_VERSION } from "../config"
 import type { RelayConnHost } from "./conn"
 import type { RelayIdentity } from "./identity"
 import { MAX_RELAY_CONNS, RelayLink, type RelayLinkState } from "./link"
@@ -34,7 +35,7 @@ class SilentSocket extends EventTarget {
 const identity = { slotId: "slot", sign: () => ({}) } as unknown as RelayIdentity
 const host = {} as RelayConnHost
 
-function link(answersPing: boolean, sockets: SilentSocket[], states: RelayLinkState[], maxBackoffMs = 10, logs: string[] = []) {
+function link(answersPing: boolean, sockets: SilentSocket[], states: RelayLinkState[], maxBackoffMs = 10, logs: string[] = [], minStableOpenMs?: number) {
   return new RelayLink({
     base: "wss://relay.test",
     identity,
@@ -43,6 +44,7 @@ function link(answersPing: boolean, sockets: SilentSocket[], states: RelayLinkSt
     silenceMs: 400,
     minBackoffMs: 10,
     maxBackoffMs,
+    minStableOpenMs,
     openSocket: () => {
       const socket = new SilentSocket(answersPing)
       sockets.push(socket)
@@ -105,9 +107,9 @@ describe("relay link liveness", () => {
     expect((relay as unknown as { backoffMs: number }).backoffMs).toBeGreaterThan(20)
   })
 
-  test("an answered link starts the backoff over", async () => {
+  test("an answered link starts the backoff over only after staying open past minStableOpenMs", async () => {
     const sockets: SilentSocket[] = []
-    const relay = link(true, sockets, [], 10_000)
+    const relay = link(true, sockets, [], 10_000, [], 50)
     relay.start()
     await Bun.sleep(200)
     relay.stop()
@@ -499,7 +501,7 @@ describe("relay link watch lane", () => {
       },
     })
     relay.start()
-    expect(seen).toEqual([{ "x-rudder-slot-sig": "s", "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch,meta" }])
+    expect(seen).toEqual([{ "x-rudder-slot-sig": "s", "x-rudder-relay-window": "1", "x-rudder-relay-features": "watch,meta", "x-rudder-client": `rudderd/${APP_VERSION}/0` }])
     relay.stop()
   })
 

@@ -598,6 +598,10 @@ export class SessionRepository {
       this.ctx.db.query("DELETE FROM limit_resumes WHERE session_id = ?").run(id)
       this.ctx.db.query("DELETE FROM permission_rules WHERE session_id = ?").run(id)
       this.ctx.db.query("DELETE FROM message_sends WHERE session_id = ?").run(id)
+      this.ctx.db
+        .query("DELETE FROM restart_resumes WHERE turn_id IN (SELECT id FROM session_turns WHERE session_id = ?)")
+        .run(id)
+      this.ctx.db.query("DELETE FROM pending_agent_images WHERE session_id = ?").run(id)
       this.ctx.db.query("DELETE FROM session_turns WHERE session_id = ?").run(id)
       this.ctx.db.query("DELETE FROM turn_changes WHERE session_id = ?").run(id)
       this.ctx.db.query("DELETE FROM file_restore_progress WHERE session_id = ?").run(id)
@@ -620,6 +624,82 @@ export class SessionRepository {
       .run(Date.now(), sessionId)
   }
 
+  private pruneSessionBackgroundLinks(sessionId: string) {
+    if (this.ctx.db.query("SELECT 1 FROM turn_background_links LIMIT 1").get()) {
+      this.ctx.db
+        .query(
+          `DELETE FROM late_agent_events WHERE (agent_id, native_session_id, task_id) IN
+           (SELECT agent_id, native_session_id, task_id FROM turn_background_links WHERE json_extract(identity, '$.sessionId') = ?)`,
+        )
+        .run(sessionId)
+      this.ctx.db.query("DELETE FROM turn_background_links WHERE json_extract(identity, '$.sessionId') = ?").run(sessionId)
+    }
+    if (this.ctx.db.query("SELECT 1 FROM session_turns WHERE session_id = ? LIMIT 1").get(sessionId)) {
+      this.ctx.db
+        .query("DELETE FROM restart_resumes WHERE turn_id IN (SELECT id FROM session_turns WHERE session_id = ?)")
+        .run(sessionId)
+      this.ctx.db.query("DELETE FROM session_turns WHERE session_id = ?").run(sessionId)
+    }
+    if (this.ctx.db.query("SELECT 1 FROM turn_changes WHERE session_id = ? LIMIT 1").get(sessionId)) {
+      this.ctx.db.query("DELETE FROM turn_changes WHERE session_id = ?").run(sessionId)
+    }
+  }
+
+  private pruneOrphanedTurnsAfterRewind(sessionId: string, maxSeq?: number) {
+    // Drive the probe from session_turns with PK lookup on messages.id so large rewinds stay O(turns).
+    const orphaned = (
+      maxSeq === undefined
+        ? this.ctx.db
+            .query(
+              `SELECT st.id FROM session_turns st
+               WHERE st.session_id = ?
+                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = st.user_message_id AND m.session_id = ?)`,
+            )
+            .all(sessionId, sessionId)
+        : this.ctx.db
+            .query(
+              `SELECT st.id FROM session_turns st
+               WHERE st.session_id = ?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.id = st.user_message_id AND m.session_id = ? AND m.seq <= ? AND ${notPendingPurge("m")}
+                 )`,
+            )
+            .all(sessionId, sessionId, maxSeq)
+    ) as { id: string }[]
+    if (orphaned.length > 0) {
+      const turnIdsJson = JSON.stringify(orphaned.map((row) => row.id))
+      if (this.ctx.db.query("SELECT 1 FROM turn_background_links LIMIT 1").get()) {
+        this.ctx.db
+          .query(
+            `DELETE FROM late_agent_events WHERE (agent_id, native_session_id, task_id) IN
+             (SELECT agent_id, native_session_id, task_id FROM turn_background_links
+              WHERE json_extract(identity, '$.sessionId') = ?
+                AND json_extract(identity, '$.turnId') IN (SELECT value FROM json_each(?)))`,
+          )
+          .run(sessionId, turnIdsJson)
+        this.ctx.db
+          .query(
+            `DELETE FROM turn_background_links
+             WHERE json_extract(identity, '$.sessionId') = ?
+               AND json_extract(identity, '$.turnId') IN (SELECT value FROM json_each(?))`,
+          )
+          .run(sessionId, turnIdsJson)
+      }
+      this.ctx.db
+        .query("DELETE FROM restart_resumes WHERE turn_id IN (SELECT value FROM json_each(?))")
+        .run(turnIdsJson)
+      this.ctx.db
+        .query("DELETE FROM session_turns WHERE session_id = ? AND id IN (SELECT value FROM json_each(?))")
+        .run(sessionId, turnIdsJson)
+    }
+    if (this.ctx.db.query("SELECT 1 FROM turn_changes WHERE session_id = ? LIMIT 1").get(sessionId)) {
+      this.ctx.db
+        .query("DELETE FROM turn_changes WHERE session_id = ? AND turn_id NOT IN (SELECT id FROM session_turns WHERE session_id = ?)")
+        .run(sessionId, sessionId)
+    }
+  }
+
   // Also drops the agent-native session: the next turn starts a fresh agent conversation.
   clearMessages(sessionId: string) {
     this.ctx.transaction(() => {
@@ -631,6 +711,7 @@ export class SessionRepository {
           "UPDATE sessions SET last_seq = 0, last_read_seq = 0, native_id = NULL, native_resume_at = NULL, import_cursor = NULL, fork_native = NULL, carry_seq = 0, generation = generation + 1, updated_at = ? WHERE id = ?",
         )
         .run(Date.now(), sessionId)
+      this.pruneSessionBackgroundLinks(sessionId)
       this.ctx.db.query("DELETE FROM file_restore_progress WHERE session_id = ?").run(sessionId)
       this.outbox.cancelForSession(sessionId)
       this.ctx.resetPreview(sessionId)
@@ -641,6 +722,7 @@ export class SessionRepository {
     return this.ctx.transaction(() => {
       this.invalidateContext(sessionId)
       const purge = this.messages.stageSessionPurge(sessionId, 0)
+      this.pruneSessionBackgroundLinks(sessionId)
       this.ctx.db
         .query(
           "UPDATE sessions SET last_seq = 0, last_read_seq = 0, native_id = NULL, native_resume_at = NULL, import_cursor = NULL, fork_native = NULL, carry_seq = 0, generation = generation + 1, updated_at = ? WHERE id = ?",
@@ -681,6 +763,7 @@ export class SessionRepository {
           )
           .run(lastSeq, lastSeq, lastSeq, Date.now(), sessionId)
       }
+      this.pruneOrphanedTurnsAfterRewind(sessionId)
       this.ctx.db.query("DELETE FROM file_restore_progress WHERE session_id = ?").run(sessionId)
       this.outbox.cancelForSession(sessionId)
       this.ctx.resetPreview(sessionId)
@@ -699,6 +782,7 @@ export class SessionRepository {
       const last = this.ctx.db
         .query(`SELECT MAX(seq) AS seq FROM messages WHERE session_id = ? AND seq <= ? AND ${NOT_PENDING_PURGE}`)
         .get(sessionId, seq) as { seq: number | null }
+      this.pruneOrphanedTurnsAfterRewind(sessionId, seq)
       const lastSeq = last.seq ?? 0
       if (native) {
         this.ctx.db

@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs"
 import * as fsp from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
 import { attachmentDir, saveAttachment } from "./attachments"
-import { FileService, MAX_PREVIEW_QUEUE, openSealed, parseSipsSize, resolveInside, seal, type ToolRunner } from "./file-service"
+import { FileService, isSensitiveUserLibraryPath, MAX_PREVIEW_QUEUE, openSealed, parseSipsSize, resolveInside, seal, type ToolRunner } from "./file-service"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
 import { WORKSPACE_ROOT } from "./workspace"
@@ -125,8 +125,12 @@ describe("resolveInside", () => {
 
   test("a picture in a hidden folder resolves; anything else there, even named .png, does not", async () => {
     mkdirSync(join(folder, ".claude", "scratch"), { recursive: true })
-    writeFileSync(join(folder, ".claude", "scratch", "shot.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]))
-    writeFileSync(join(folder, ".claude", "scratch", "photo.jpg"), new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16]))
+    const tinyJpg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03,
+      0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9,
+    ])
+    writeFileSync(join(folder, ".claude", "scratch", "shot.png"), PNG)
+    writeFileSync(join(folder, ".claude", "scratch", "photo.jpg"), tinyJpg)
     writeFileSync(join(folder, ".claude", "scratch", "fake.png"), "TOKEN=1")
     writeFileSync(join(folder, ".claude", "scratch", "empty.png"), "")
     symlinkSync(join(folder, ".claude"), join(folder, "agent"))
@@ -423,13 +427,77 @@ describe("file.ship and attachment.fetch", () => {
     const source = join(folder, "oversized-preview.png")
     writeFileSync(source, "")
     truncateSync(source, 50 * 1024 * 1024 + 1)
-    let conversions = 0
-    const files = new FileService({ cacheDir: join(cacheRoot, "bounded"), blobBase: "https://blob.test", platform: "darwin",
-      run: async () => { conversions += 1; return { code: 1, stdout: "", timedOut: false } },
+    const cacheDir = join(cacheRoot, "bounded")
+    const seen: string[][] = []
+    const files = new FileService({ cacheDir, blobBase: "https://blob.test", platform: "darwin",
+      run: async (argv) => {
+        seen.push(argv)
+        const outPath = argv[argv.indexOf("--out") + 1]
+        if (outPath) {
+          writeFileSync(outPath, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]))
+          return { code: 0, stdout: "", timedOut: false }
+        }
+        return { code: 1, stdout: "", timedOut: false }
+      },
     })
-    expect(await failure(files.thumb({ path: source, name: "oversized-preview.png" }))).toBe("too_large")
-    expect(conversions).toBe(0)
-    expect(existsSync(join(cacheRoot, "bounded")) ? readdirSync(join(cacheRoot, "bounded")) : []).toEqual([])
+    const located = { path: source, name: "oversized-preview.png" }
+    expect(await failure(files.thumb(located))).toBe("too_large")
+    expect(await failure(files.stat(located, "screen"))).toBe("too_large")
+    expect(seen.length).toBe(0)
+    expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([])
+
+    // LAN ({ unlimited: true }) may still generate a thumbnail directly without snapshot copies, while screen stays capped.
+    const lanThumb = await files.thumb(located, undefined, false, { unlimited: true })
+    expect(lanThumb.mediaType).toBe("image/jpeg")
+    expect(seen[0]?.[0]).toBe("sips")
+    expect(seen[0]?.includes(source)).toBe(true)
+    expect(readdirSync(cacheDir).some((name) => name.includes("snap."))).toBe(false)
+    expect(await failure(files.stat(located, "screen", { unlimited: true }))).toBe("too_large")
+  })
+
+  test("original file.stat and file.thumb probe oversized in-workspace videos directly while screen stays too_large", async () => {
+    const size = 60 * 1024 * 1024
+    const source = join(folder, "large-recording.mp4")
+    writeFileSync(source, "")
+    truncateSync(source, size)
+    const seen: string[][] = []
+    const cacheDir = join(cacheRoot, "oversized-stat")
+    const files = new FileService({ cacheDir, blobBase: "https://blob.test", platform: "darwin",
+      run: async (argv) => {
+        seen.push(argv)
+        if (argv[0] === "/usr/bin/mdimport") {
+          return { code: 0, stdout: 'kMDItemDurationSeconds = "25.0";\n', timedOut: false }
+        }
+        if (argv[0] === "qlmanage") {
+          const outDir = argv[argv.indexOf("-o") + 1]!
+          writeFileSync(join(outDir, "large-recording.mp4.png"), PNG)
+          return { code: 0, stdout: "", timedOut: false }
+        }
+        if (argv[0] === "sips") {
+          const outPath = argv[argv.indexOf("--out") + 1]!
+          writeFileSync(outPath, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]))
+          return { code: 0, stdout: "", timedOut: false }
+        }
+        return { code: 1, stdout: "", timedOut: false }
+      },
+    })
+    const located = { path: source, name: "large-recording.mp4" }
+    expect(await failure(files.stat(located, "screen"))).toBe("too_large")
+    expect(seen.length).toBe(0)
+
+    const info = await files.stat(located, "original")
+    expect(info.name).toBe("large-recording.mp4")
+    expect(info.size).toBe(size)
+    expect(info.mediaType).toBe("video/mp4")
+    expect(info.kind).toBe("video")
+    expect(typeof info.mtimeMs).toBe("number")
+    expect(info.durationMs).toBe(25_000)
+    expect(seen.find((argv) => argv[0] === "/usr/bin/mdimport")?.at(-1)).toBe(source)
+
+    const thumb = await files.thumb(located)
+    expect(thumb.mediaType).toBe("image/jpeg")
+    expect(seen.find((argv) => argv[0] === "qlmanage")?.at(-1)).toBe(source)
+    expect(readdirSync(cacheDir).some((name) => name.includes("snap."))).toBe(false)
   })
 
   test("preview slots queue boundedly and release cleanly when full or when a converter fails", async () => {
@@ -887,4 +955,254 @@ describe("stat and the preview cache stop redoing whole-file work", () => {
       await service.shutdown()
     }
   }, 30_000)
+
+  test("external non-protected media/files and hidden-dir verified media work while secrets, fakes, /etc, and relative escapes stay forbidden", async () => {
+    const extDir = mkdtempSync(join(tmpdir(), "rudder-ext-ok-"))
+    const hiddenDir = join(extDir, ".gemini", "scratch")
+    mkdirSync(hiddenDir, { recursive: true })
+    const validMp4 = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0, 0, 0, 0, 0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d])
+    const validMp3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0])
+    const validWav = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x41, 0x56, 0x45])
+    const extVideo = join(extDir, "recording.MP4")
+    const extPdf = join(extDir, "report.pdf")
+    const extAudio = join(extDir, "clip.mp3")
+    const extWav = join(extDir, "tone.wav")
+    const hiddenVideo = join(hiddenDir, "preview.mp4")
+    const hiddenPdf = join(hiddenDir, "notes.pdf")
+    const hiddenFakeVideo = join(hiddenDir, "fake.mp4")
+    const hiddenSecret = join(hiddenDir, ".env")
+    const fakeKey = join(extDir, ".ssh")
+    mkdirSync(fakeKey, { recursive: true })
+    const sshKey = join(fakeKey, "id_ed25519")
+    writeFileSync(extVideo, validMp4)
+    writeFileSync(extPdf, PDF)
+    writeFileSync(extAudio, validMp3)
+    writeFileSync(extWav, validWav)
+    writeFileSync(hiddenVideo, validMp4)
+    writeFileSync(hiddenPdf, PDF)
+    writeFileSync(hiddenFakeVideo, "TOKEN=secret")
+    writeFileSync(hiddenSecret, "SECRET=1")
+    writeFileSync(sshKey, "PRIVATE KEY")
+    try {
+      const files = new FileService({ cacheDir: join(cacheRoot, "ext-media"), blobBase: "https://blob.test", platform: "linux" })
+      const { service, sessionId } = await serviceWith(files)
+      for (const path of [extVideo, extPdf, extAudio, extWav, hiddenVideo, hiddenPdf]) {
+        const res = await service.invoke("file.stat", { sessionId, path }, `stat-${path}`)
+        expect(res.type).toBe("result")
+      }
+      const vidStat = (await service.invoke("file.stat", { sessionId, path: extVideo }, "vs")).result as Record<string, unknown>
+      expect(vidStat).toMatchObject({ kind: "video", mediaType: "video/mp4", size: validMp4.byteLength })
+      const audStat = (await service.invoke("file.stat", { sessionId, path: extAudio }, "as")).result as Record<string, unknown>
+      expect(audStat).toMatchObject({ mediaType: "audio/mpeg", size: validMp3.byteLength })
+
+      // Hidden fake media/polyglots, hidden secrets, sensitive ~/Library, OS sensitive paths, ~/.. escapes, and dangling symlinks stay forbidden.
+      const fakeId3Wav = join(hiddenDir, "id3.wav")
+      const fakeId3Mp3 = join(hiddenDir, "id3.mp3")
+      const fakeAac = join(hiddenDir, "fake.aac")
+      const heicAsMp4 = join(hiddenDir, "heic.mp4")
+      const bareFreeMp4 = join(hiddenDir, "free.mp4")
+      const fakePdf = join(hiddenDir, "bad.pdf")
+      const cwdHiddenDir = join(folder, ".hidden-magic")
+      mkdirSync(cwdHiddenDir, { recursive: true })
+      const fakeCwdJpg = join(cwdHiddenDir, "secret.jpg")
+      const danglingLink = join(folder, "dangling-etc.txt")
+      writeFileSync(fakeId3Wav, Buffer.from("ID3SECRET"))
+      writeFileSync(fakeId3Mp3, Buffer.from("ID3SECRET_BYTES"))
+      writeFileSync(fakeAac, Buffer.from([0xff, 0xf1, 0x50, 0x80, 0x01, 0x00, 0x00, 0x53, 0x45, 0x43, 0x52, 0x45, 0x54]))
+      writeFileSync(heicAsMp4, Buffer.from([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0, 0, 0, 0, 0x68, 0x65, 0x69, 0x63, 0x6d, 0x69, 0x66, 0x31]))
+      writeFileSync(bareFreeMp4, Buffer.from([0, 0, 0, 0x10, 0x66, 0x72, 0x65, 0x65, 0, 0, 0, 0, 0, 0, 0, 0]))
+      writeFileSync(fakePdf, Buffer.from("%PDF-XSECRET"))
+      writeFileSync(fakeCwdJpg, Buffer.from([0xff, 0xd8, 0xff, 0x53, 0x45, 0x43, 0x52, 0x45, 0x54]))
+      symlinkSync("/etc/rudder-missing-secret", danglingLink)
+      const relEscape = join(folder, "..", "rel-escape.mp4")
+      writeFileSync(relEscape, validMp4)
+      try {
+        for (const blocked of [
+          hiddenFakeVideo,
+          hiddenSecret,
+          sshKey,
+          fakeId3Wav,
+          fakeId3Mp3,
+          fakeAac,
+          heicAsMp4,
+          bareFreeMp4,
+          fakePdf,
+          join(".hidden-magic", "secret.jpg"),
+          "dangling-etc.txt",
+          "/etc/hosts",
+          "/tmp/../etc/rudder-nonexistent-secret",
+          "~/../etc/hosts",
+          "~/Library/Safari/History.db",
+          "~/Library/Application Support/Google/Chrome/Default/Cookies",
+          "../rel-escape.mp4",
+        ]) {
+          const res = await service.invoke("file.stat", { sessionId, path: blocked }, `blk-${blocked}`)
+          expect(res.error?.code).toBe("forbidden")
+        }
+        expect(isSensitiveUserLibraryPath(join(homedir(), "Library", "Safari", "History.db"), false)).toBe(true)
+        expect(isSensitiveUserLibraryPath(join(homedir(), "Library", "Mobile Documents", "com~apple~CloudDocs", "demo.mp4"), false)).toBe(false)
+      } finally {
+        rmSync(relEscape, { force: true })
+        rmSync(danglingLink, { force: true })
+        rmSync(cwdHiddenDir, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(extDir, { recursive: true, force: true })
+    }
+  })
+
+  test("oversized >50 MB video/PDF stat and thumb work directly off-LAN while other, ship, screen, slice, and external images stay capped", async () => {
+    const size = 60 * 1024 * 1024
+    const buf = Buffer.from([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0, 0, 0, 0, 0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d])
+    const largePath = join(folder, "lan-large.mp4")
+    const largePdf = join(folder, "large.pdf")
+    const largeLog = join(folder, "big.log")
+    const nestedDir = join(folder, "nested", "ep002")
+    const nestedPath = join(nestedDir, "video.mp4")
+    const swapDir = join(folder, "nested", "swap-ep")
+    const swapTargetDir = join(folder, "nested", "swap-real")
+    const swapPath = join(swapDir, "video.mp4")
+    const extDir = mkdtempSync(join(tmpdir(), "rudder-ext-large-"))
+    const extPath = join(extDir, "icloud-video.mp4")
+    const extBigImg = join(extDir, "external-over-8mb.png")
+    const hiddenExtDir = join(extDir, ".hidden-img")
+    const hiddenBigImg = join(hiddenExtDir, "hidden-over-50mb.png")
+    mkdirSync(nestedDir, { recursive: true })
+    mkdirSync(swapDir, { recursive: true })
+    mkdirSync(swapTargetDir, { recursive: true })
+    mkdirSync(hiddenExtDir, { recursive: true })
+    for (const target of [largePath, nestedPath, swapPath, extPath]) {
+      writeFileSync(target, buf)
+      truncateSync(target, size)
+    }
+    writeFileSync(largePdf, PDF)
+    truncateSync(largePdf, size)
+    writeFileSync(largeLog, "log-entry\n")
+    truncateSync(largeLog, size)
+    writeFileSync(extBigImg, PNG)
+    truncateSync(extBigImg, 9 * 1024 * 1024)
+    writeFileSync(hiddenBigImg, PNG)
+    truncateSync(hiddenBigImg, size)
+    const backslashDir = process.platform === "win32" ? null : join(folder, "nested", "foo\\bar")
+    const backslashVideo = backslashDir ? join(backslashDir, "video.mp4") : null
+    if (backslashDir && backslashVideo) {
+      mkdirSync(backslashDir, { recursive: true })
+      writeFileSync(backslashVideo, buf)
+      truncateSync(backslashVideo, size)
+    }
+    const cacheDir = join(cacheRoot, "lan-unlimited")
+    const seenArgs: string[][] = []
+    let swapOnQl = false
+    const runner: ToolRunner = async (argv) => {
+      seenArgs.push(argv)
+      if (argv[0] === "/usr/bin/mdimport") {
+        return { code: 0, stdout: 'kMDItemDurationSeconds = "12.5";\n', timedOut: false }
+      }
+      if (argv[0] === "qlmanage") {
+        const input = argv[argv.length - 1]!
+        if (swapOnQl && input === realpathSync(swapPath)) {
+          renameSync(swapDir, join(folder, "nested", "swap-old"))
+          symlinkSync(swapTargetDir, swapDir)
+        }
+        const outDir = argv[argv.indexOf("-o") + 1]!
+        writeFileSync(join(outDir, `${input.split("/").pop()!}.png`), PNG)
+        return { code: 0, stdout: "", timedOut: false }
+      }
+      if (argv[0] === "sips") {
+        const outPath = argv[argv.indexOf("--out") + 1]!
+        writeFileSync(outPath, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]))
+        return { code: 0, stdout: "", timedOut: false }
+      }
+      return { code: 1, stdout: "", timedOut: false }
+    }
+    const files = new FileService({ cacheDir, blobBase: "https://blob.test", platform: "darwin", run: runner })
+    const { service, sessionId } = await serviceWith(files)
+    try {
+      // Off-LAN: stat (durationMs) and thumb (<= 64 KB JPEG via direct path) succeed for root, nested, and external >50 MB videos.
+      for (const [label, targetPath, expectedReal] of [
+        ["root", "lan-large.mp4", realpathSync(largePath)],
+        ["nested", "nested/ep002/video.mp4", realpathSync(nestedPath)],
+        ["external", extPath, realpathSync(extPath)],
+      ] as const) {
+        seenArgs.length = 0
+        const remoteStat = (await service.invoke("file.stat", { sessionId, path: targetPath }, `rs-${label}`, { lan: false })).result as Record<string, unknown>
+        expect(remoteStat).toMatchObject({ size, kind: "video", durationMs: 12_500 })
+        expect(seenArgs.find((argv) => argv[0] === "/usr/bin/mdimport")?.at(-1)).toBe(expectedReal)
+
+        const remoteThumb = await service.invoke("file.thumb", { sessionId, path: targetPath }, `rt-${label}`, { lan: false })
+        expect(remoteThumb.type).toBe("result")
+        const jpg = Buffer.from((remoteThumb.result as { data: string }).data, "base64")
+        expect(jpg.byteLength).toBeLessThanOrEqual(64 * 1024)
+        expect(seenArgs.find((argv) => argv[0] === "qlmanage")?.at(-1)).toBe(expectedReal)
+
+        expect((await service.invoke("file.get", { sessionId, path: targetPath, offset: 0, length: 16 }, `rg-${label}`, { lan: false })).error?.code).toBe("too_large")
+        expect((await service.invoke("file.stat", { sessionId, path: targetPath, variant: "screen" }, `rscr-${label}`, { lan: false })).error?.code).toBe("too_large")
+      }
+
+      // Off-LAN: >50 MB PDF thumb works directly without snapshots.
+      seenArgs.length = 0
+      const pdfThumb = await service.invoke("file.thumb", { sessionId, path: "large.pdf" }, "rt-pdf", { lan: false })
+      expect(pdfThumb.type).toBe("result")
+      expect(seenArgs.find((argv) => argv[0] === "qlmanage")?.at(-1)).toBe(realpathSync(largePdf))
+
+      // Off-LAN: >50 MB `other` thumb stays capped at 50 MB, while LAN succeeds directly.
+      expect((await service.invoke("file.thumb", { sessionId, path: "big.log" }, "rt-log", { lan: false })).error?.code).toBe("too_large")
+      expect((await service.invoke("file.thumb", { sessionId, path: "big.log" }, "lt-log", { lan: true })).type).toBe("result")
+
+      // Off-LAN: file.ship >50 MB, external image >8 MB, and hidden external image >50 MB stay capped.
+      const shipBlob = {
+        id: "blob-dddddddddddddddd",
+        uploadToken: "up",
+        key: Buffer.alloc(32).toString("base64"),
+        nonce: Buffer.alloc(12).toString("base64"),
+      }
+      expect((await service.invoke("file.ship", { sessionId, path: "lan-large.mp4", blob: shipBlob }, "rs-ship", { lan: false })).error?.code).toBe("too_large")
+      expect((await service.invoke("file.stat", { sessionId, path: extBigImg }, "rs-ext-img", { lan: false })).error?.code).toBe("too_large")
+      expect((await service.invoke("file.thumb", { sessionId, path: extBigImg }, "rt-ext-img", { lan: false })).error?.code).toBe("too_large")
+      expect((await service.invoke("file.stat", { sessionId, path: hiddenBigImg }, "rs-hid-img", { lan: false })).error?.code).toBe("too_large")
+      expect((await service.invoke("file.thumb", { sessionId, path: hiddenBigImg }, "rt-hid-img", { lan: false })).error?.code).toBe("too_large")
+
+      // POSIX directory containing a literal backslash passes verifyDirectPathIdentity without splitting on `\`.
+      // (Open handle directly because Bun 1.4.3 realpath() on macOS throws ENOENT for literal `\` in POSIX paths.)
+      if (backslashVideo) {
+        const realRoot = realpathSync(folder)
+        const backslashPath = join(realRoot, "nested", "foo\\bar", "video.mp4")
+        const backslashLocated = {
+          path: backslashPath,
+          name: "video.mp4",
+          access: { root: { path: realRoot, identity: await fsp.lstat(realRoot) } },
+        }
+        const handle = await fsp.open(backslashPath, "r")
+        try {
+          const verify = files as unknown as { verifyDirectPathIdentity: (located: typeof backslashLocated, source: typeof handle) => Promise<string> }
+          const digest = await verify.verifyDirectPathIdentity(backslashLocated, handle)
+          expect(digest.split("|").length).toBeGreaterThanOrEqual(4)
+        } finally {
+          await handle.close()
+        }
+      }
+
+      // LAN: nested subdirectory >50 MB stat, thumb, and slice past 50 MB all succeed without snapshot copies.
+      const lanNestedStat = (await service.invoke("file.stat", { sessionId, path: "nested/ep002/video.mp4" }, "ls-nested", { lan: true })).result as Record<string, unknown>
+      expect(lanNestedStat).toMatchObject({ size, kind: "video", durationMs: 12_500 })
+      const lanNestedThumb = await service.invoke("file.thumb", { sessionId, path: "nested/ep002/video.mp4" }, "lt-nested", { lan: true })
+      expect(lanNestedThumb.type).toBe("result")
+      const tail = (await service.invoke("file.get", { sessionId, path: "nested/ep002/video.mp4", offset: size - 16, length: 16 }, "lg-nested", { lan: true })).result as { bytes: number; offset: number; data: string }
+      expect(tail.bytes).toBe(size)
+      expect(tail.offset).toBe(size - 16)
+      expect(Buffer.from(tail.data, "base64").byteLength).toBe(16)
+      expect(readdirSync(cacheDir).some((name) => name.includes("snap."))).toBe(false)
+
+      // Security regression: swapping an intermediate directory for a symlink during qlmanage fails with file_changed.
+      swapOnQl = true
+      const swapped = await service.invoke("file.thumb", { sessionId, path: "nested/swap-ep/video.mp4" }, "lt-swap", { lan: false })
+      expect(swapped.error?.code).toBe("file_changed")
+    } finally {
+      rmSync(largePdf, { force: true })
+      rmSync(largeLog, { force: true })
+      rmSync(extDir, { recursive: true, force: true })
+      rmSync(join(folder, "nested"), { recursive: true, force: true })
+      await service.shutdown()
+    }
+  })
 })
