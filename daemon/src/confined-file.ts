@@ -1,4 +1,4 @@
-import { constants, type Stats } from "node:fs"
+import { type BigIntStats, constants, type Stats } from "node:fs"
 import { type FileHandle, lstat, mkdir, open } from "node:fs/promises"
 import { isAbsolute, join, relative, sep } from "node:path"
 
@@ -12,15 +12,19 @@ function outside() {
   return Object.assign(new Error("file is outside the allowed folder"), { code: "ELOOP" })
 }
 
-export function sameObject(a: Stats, b: Stats) {
+export type StatIdentity = Stats | BigIntStats
+
+export function sameObject(a: StatIdentity, b: StatIdentity) {
   return a.dev === b.dev && a.ino === b.ino
 }
 
 /** Open a file whose canonical spelling is under the verified root. Linux walks through held directory FDs. */
-export async function openConfinedFile(root: string, path: string, expected: Stats, expectedRoot?: Stats): Promise<FileHandle> {
+export async function openConfinedFile(root: string, path: string, expected: StatIdentity, expectedRoot?: StatIdentity): Promise<FileHandle> {
   const rel = relative(root, path)
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw outside()
-  const identity = await lstat(root)
+  const bigFile = typeof expected.ino === "bigint"
+  const bigRoot = expectedRoot ? typeof expectedRoot.ino === "bigint" : true
+  const identity: StatIdentity = bigRoot ? await lstat(root, { bigint: true }) : await lstat(root)
   if (!identity.isDirectory() || (expectedRoot && !sameObject(identity, expectedRoot))) throw outside()
 
   let handle: FileHandle | undefined
@@ -36,8 +40,9 @@ export async function openConfinedFile(root: string, path: string, expected: Sta
       handle = await open(path, readFlags | noLinks)
     }
     if (!handle) throw outside()
-    const actual = await handle.stat()
-    if (!actual.isFile() || !sameObject(expected, actual) || !sameObject(identity, await lstat(root))) throw outside()
+    const actual: StatIdentity = bigFile ? await handle.stat({ bigint: true }) : await handle.stat()
+    const currentRoot: StatIdentity = bigRoot ? await lstat(root, { bigint: true }) : await lstat(root)
+    if (!actual.isFile() || !sameObject(expected, actual) || !sameObject(identity, currentRoot)) throw outside()
     return handle
   } catch (error) {
     await handle?.close()
@@ -46,12 +51,14 @@ export async function openConfinedFile(root: string, path: string, expected: Sta
 }
 
 /** Keep the resolved Linux directory pinned while exercising name-based operations beneath it. */
-export async function withLinuxDirectory<T>(root: string, parts: string[], create: boolean, expected: Stats,
+export async function withLinuxDirectory<T>(root: string, parts: string[], create: boolean, expected: StatIdentity,
   use: (path: string, assertNamed: () => Promise<void>) => Promise<T>): Promise<T> {
+  const big = typeof expected.ino === "bigint"
   let directory = await open(root, directoryFlags)
   const fdPath = () => join("/proc/self/fd", String(directory.fd))
   try {
-    if (!sameObject(expected, await directory.stat())) throw outside()
+    const initialDir: StatIdentity = big ? await directory.stat({ bigint: true }) : await directory.stat()
+    if (!sameObject(expected, initialDir)) throw outside()
     let spelled = root
     for (const part of parts) {
       if (!part || part === "." || part === ".." || part.includes("/") || part.includes("\0")) throw outside()
@@ -66,7 +73,10 @@ export async function withLinuxDirectory<T>(root: string, parts: string[], creat
       await previous.close()
     }
     const assertNamed = async () => {
-      if (!sameObject(expected, await lstat(root)) || !sameObject(await directory.stat(), await lstat(spelled))) throw outside()
+      const currentRoot: StatIdentity = big ? await lstat(root, { bigint: true }) : await lstat(root)
+      const currentDir: StatIdentity = big ? await directory.stat({ bigint: true }) : await directory.stat()
+      const currentSpelled: StatIdentity = big ? await lstat(spelled, { bigint: true }) : await lstat(spelled)
+      if (!sameObject(expected, currentRoot) || !sameObject(currentDir, currentSpelled)) throw outside()
     }
     return await use(fdPath(), assertNamed)
   } finally {

@@ -29,10 +29,18 @@ export class TurnRepository {
       .get(identity.sessionId, identity.deviceId, identity.clientMessageId) as SendRequestRow | null
   }
 
-  deleteSend(identity: SendIdentity): void {
-    this.ctx.db
-      .query("DELETE FROM message_sends WHERE session_id = ? AND device_id = ? AND client_message_id = ?")
-      .run(identity.sessionId, identity.deviceId, identity.clientMessageId)
+  deleteUncertainSend(identity: SendIdentity): boolean {
+    return (
+      this.ctx.db
+        .query(
+          `DELETE FROM message_sends
+           WHERE session_id = ? AND device_id = ? AND client_message_id = ?
+             AND request_hash = ?
+             AND json_valid(result)
+             AND json_extract(result, '$.uncertain') IS 1`,
+        )
+        .run(identity.sessionId, identity.deviceId, identity.clientMessageId, identity.requestHash).changes > 0
+    )
   }
 
   /** Mark the uncertain delivery boundary before entering the external adapter. */

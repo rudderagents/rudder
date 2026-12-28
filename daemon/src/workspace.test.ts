@@ -1,10 +1,32 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { NATIVE_PATH_HOST } from "./platform"
+import { existsSync, linkSync, mkdtempSync, mkdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
+import { join, win32 } from "node:path"
+import { NATIVE_PATH_HOST, type PathHost } from "./platform"
 import { resolveInside } from "./file-service"
-import { expandUntrackedDirs, gitDiff, gitOperation, gitStatus, hardenedGit, isProtectedPath, listDir, openRegular, protectedRoots, parseNumstat, parseStatusV2, existsWithin, resetExistsWithin, readWorkspaceFile, resolveSafe, resolveSafeAsync, searchFiles, spawnCapped } from "./workspace"
+import {
+  expandUntrackedDirs,
+  gitDiff,
+  gitOperation,
+  gitStatus,
+  hardenedGit,
+  isProtectedPath,
+  isSensitiveUserLibraryPath,
+  listDir,
+  openRegular,
+  protectedRoots,
+  parseNumstat,
+  parseStatusV2,
+  existsWithin,
+  resetExistsWithin,
+  readWorkspaceFile,
+  resolveFsDirectoryAsync,
+  resolveFsFileAsync,
+  resolveSafe,
+  resolveSafeAsync,
+  searchFiles,
+  spawnCapped,
+} from "./workspace"
 
 function run(cwd: string, ...args: string[]) {
   const proc = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -862,6 +884,207 @@ describe("Rudder's own data", () => {
       await expect(gitDiff(".", "pipe", dir)).rejects.toMatchObject({ code: "invalid" })
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("verified external local paths for fs.*", () => {
+  let base = ""
+  let root = ""
+  let external = ""
+  let extSub = ""
+  let extHidden = ""
+  let extLinkDir = ""
+  let extLinkFile = ""
+  let extHardTarget = ""
+  let extHardLink = ""
+  let extRudderHome = ""
+  let extProtectedAlias = ""
+  let inWsLink = ""
+  const savedRudderHome = process.env.RUDDER_HOME
+
+  beforeAll(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), "rudder-fs-ext-")))
+    root = join(base, "ws")
+    external = join(base, "external")
+    extSub = join(external, "alpha")
+    extHidden = join(external, ".secret")
+    extRudderHome = join(base, "RudderProtectedData")
+    mkdirSync(root, { recursive: true })
+    mkdirSync(extSub, { recursive: true })
+    mkdirSync(extHidden, { recursive: true })
+    mkdirSync(extRudderHome, { recursive: true })
+    writeFileSync(join(external, "manifest.json"), '{"ok":true}')
+    writeFileSync(join(external, "big.txt"), "x".repeat(64))
+    writeFileSync(join(external, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0x03]))
+    writeFileSync(join(extSub, "nested.txt"), "nested")
+    writeFileSync(join(external, ".env"), "TOKEN=secret")
+    writeFileSync(join(extHidden, "id_ed25519"), "PRIVATE KEY")
+    writeFileSync(join(extRudderHome, "rudder.sqlite"), "devices")
+    extLinkDir = join(external, "link-dir")
+    extLinkFile = join(external, "link-file.txt")
+    symlinkSync(extSub, extLinkDir)
+    symlinkSync(join(external, "manifest.json"), extLinkFile)
+    extHardTarget = join(external, "hard-target.txt")
+    extHardLink = join(external, "hard-link.txt")
+    writeFileSync(extHardTarget, "shared")
+    linkSync(extHardTarget, extHardLink)
+    extProtectedAlias = join(external, "rudder-alias")
+    symlinkSync(extRudderHome, extProtectedAlias)
+    inWsLink = join(root, "ws-escape.txt")
+    symlinkSync(join(external, "manifest.json"), inWsLink)
+    process.env.RUDDER_HOME = extRudderHome
+  })
+
+  afterAll(() => {
+    if (savedRudderHome === undefined) delete process.env.RUDDER_HOME
+    else process.env.RUDDER_HOME = savedRudderHome
+    rmSync(base, { recursive: true, force: true })
+  })
+
+  test("lists external dirs folders-first, skips hidden/symlinks, and bounds parent", async () => {
+    const listed = await listDir(external, root)
+    expect(listed.path).toBe(external)
+    expect(listed.parent).toBe(base)
+    expect(listed.entries.map((e) => e.name)).toEqual(["alpha", "big.txt", "bin.dat", "hard-link.txt", "hard-target.txt", "manifest.json"])
+    expect(listed.entries[0]?.directory).toBe(true)
+
+    if (existsSync("/Volumes")) {
+      const volumes = await listDir("/Volumes", root)
+      expect(volumes.parent).toBeNull()
+      expect(volumes.entries.some((e) => e.name === "Macintosh HD")).toBe(false)
+    }
+    await expect(listDir("/", root)).rejects.toMatchObject({ code: "forbidden" })
+  })
+
+  test("reads external files and reports directories with invalid / is a directory", async () => {
+    const text = await readWorkspaceFile(join(external, "manifest.json"), 100, root)
+    expect(text).toMatchObject({ path: join(external, "manifest.json"), text: '{"ok":true}', truncated: false, binary: false })
+    const truncated = await readWorkspaceFile(join(external, "big.txt"), 10, root)
+    expect(truncated).toMatchObject({ text: "x".repeat(10), truncated: true, bytes: 64, binary: false })
+    const bin = await readWorkspaceFile(join(external, "bin.dat"), 100, root)
+    expect(bin).toMatchObject({ text: "", binary: true, bytes: 4 })
+    await expect(readWorkspaceFile(external, 100, root)).rejects.toMatchObject({ code: "invalid", message: "is a directory" })
+  })
+
+  test("searches external dirs while skipping hidden entries and symlinks and honoring limits", async () => {
+    const found = await searchFiles("nest", external, 50, root)
+    expect(found.entries.map((e) => e.path)).toEqual([join(extSub, "nested.txt")])
+    expect((await searchFiles("env", external, 50, root)).entries).toEqual([])
+    expect((await searchFiles("link-", external, 50, root)).entries).toEqual([])
+    const capped = await searchFiles(".", external, 2, root)
+    expect(capped.entries).toHaveLength(2)
+    expect(capped.truncated).toBe(true)
+    expect(await searchFiles("nest", external, 50, root, 0)).toMatchObject({ entries: [], truncated: true })
+  })
+
+  test("keeps relative escapes, in-workspace symlinks, external symlinks (with trailing slash), hard links, hidden, sensitive, and protected roots forbidden", async () => {
+    const hiddenErr = { code: "forbidden", message: "暂不支持访问隐藏文件（以 . 开头）" }
+    await expect(readWorkspaceFile("../external/manifest.json", 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(listDir("../external", root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(readWorkspaceFile("ws-escape.txt", 100, root)).rejects.toMatchObject({ code: "forbidden" })
+
+    await expect(readWorkspaceFile(extLinkFile, 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(readWorkspaceFile(extLinkDir, 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(listDir(extLinkDir, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(listDir(`${extLinkDir}/`, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(searchFiles("nest", `${extLinkDir}/`, 50, root)).rejects.toMatchObject({ code: "forbidden" })
+
+    await expect(readWorkspaceFile(extHardLink, 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(readWorkspaceFile(extHardTarget, 100, root)).rejects.toMatchObject({ code: "forbidden" })
+
+    await expect(readWorkspaceFile(join(external, ".env"), 100, root)).rejects.toMatchObject(hiddenErr)
+    await expect(listDir(extHidden, root)).rejects.toMatchObject(hiddenErr)
+    await expect(readWorkspaceFile(join(extHidden, "id_ed25519"), 100, root)).rejects.toMatchObject(hiddenErr)
+
+    for (const sensitive of ["/etc/hosts", "/etc", "/tmp/../etc/rudder-nonexistent-secret", "/System", "/dev/null"]) {
+      await expect(readWorkspaceFile(sensitive, 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    }
+    for (const sensitiveDir of ["/etc", "/tmp/../etc", "/System", "/dev"]) {
+      await expect(listDir(sensitiveDir, root)).rejects.toMatchObject({ code: "forbidden" })
+      await expect(searchFiles("a", sensitiveDir, 10, root)).rejects.toMatchObject({ code: "forbidden" })
+    }
+
+    await expect(readWorkspaceFile(join(extRudderHome, "rudder.sqlite"), 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(readWorkspaceFile(join(extProtectedAlias, "rudder.sqlite"), 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(listDir(extProtectedAlias, root)).rejects.toMatchObject({ code: "forbidden" })
+    if (process.platform === "darwin") {
+      await expect(readWorkspaceFile(join(extRudderHome.toLowerCase(), "rudder.sqlite"), 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    }
+
+    const safariProbe = join(homedir(), "Library", "Safari", "NonExistentProbe.db")
+    await expect(readWorkspaceFile(safariProbe, 100, root)).rejects.toMatchObject({ code: "forbidden" })
+    expect(isSensitiveUserLibraryPath(join(homedir(), "Library", "Mobile Documents", "com~apple~CloudDocs", "demo.txt"), false)).toBe(false)
+  })
+
+  test("refuses Windows UNC, device/NT, ADS, and reserved names before touching the filesystem", async () => {
+    let touched = 0
+    const winHost: PathHost = {
+      path: win32,
+      windows: true,
+      realpath: (p) => {
+        touched += 1
+        return p
+      },
+      isSymbolicLink: () => {
+        touched += 1
+        return false
+      },
+      realpathAsync: async (p) => {
+        touched += 1
+        return p
+      },
+      isSymbolicLinkAsync: async () => {
+        touched += 1
+        return false
+      },
+    }
+    for (const bad of ["\\\\evil\\share\\a.txt", "//evil/share/a.txt", "\\\\?\\C:\\x", "\\??\\C:\\x", "D:\\dir\\a.txt:stream", "D:\\dir\\CON"]) {
+      await expect(resolveFsFileAsync(bad, "C:\\ws", winHost)).rejects.toMatchObject({ code: "forbidden" })
+      await expect(resolveFsDirectoryAsync(bad, "C:\\ws", winHost)).rejects.toMatchObject({ code: "forbidden" })
+    }
+    expect(touched).toBe(0)
+  })
+
+  test("openRegular verifies BigIntStats identities cleanly", async () => {
+    const target = join(external, "manifest.json")
+    const info = statSync(target, { bigint: true })
+    const parentInfo = statSync(external, { bigint: true })
+    const handle = await openRegular(target, info, external, parentInfo, { singleLink: true })
+    try {
+      const buf = Buffer.alloc(16)
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+      expect(buf.subarray(0, bytesRead).toString("utf8")).toBe('{"ok":true}')
+    } finally {
+      await handle.close()
+    }
+  })
+
+  test("keeps parent null when addressing a symlinked workspace root by canonical path", async () => {
+    const wsLink = join(base, "ws-link")
+    symlinkSync(root, wsLink)
+    try {
+      const listed = await listDir(root, wsLink)
+      expect(listed.path).toBe(root)
+      expect(listed.parent).toBeNull()
+    } finally {
+      rmSync(wsLink, { force: true })
+    }
+  })
+
+  test("assertExternalParentAllowed fails closed on ELOOP and EACCES", async () => {
+    for (const code of ["ELOOP", "EACCES"] as const) {
+      const host: PathHost = {
+        ...NATIVE_PATH_HOST,
+        realpathAsync: async (p) => {
+          if (p === external || p === base) {
+            throw Object.assign(new Error(`mock ${code}`), { code })
+          }
+          return realpathSync(p)
+        },
+      }
+      await expect(resolveFsFileAsync(join(external, "manifest.json"), root, host)).rejects.toMatchObject({ code: "forbidden" })
+      await expect(resolveFsDirectoryAsync(join(external, "alpha"), root, host)).rejects.toMatchObject({ code: "forbidden" })
     }
   })
 })

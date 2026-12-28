@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { LiveCardNotifier } from "./live-card"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createAdapterRegistry } from "./adapter/index"
@@ -1364,6 +1364,35 @@ describe("SessionService", () => {
 
     const usage = await service.invoke("usage.get", {}, "a14")
     expect((usage.result as { usage: { sessions: number; bytes: number } }).usage.sessions).toBeGreaterThan(0)
+  })
+
+  test("supports readLinkedWorkspaceItem flow for external local directories", async () => {
+    const extRoot = realpathSync(mkdtempSync(join(tmpdir(), "rudder-ext-rpc-")))
+    try {
+      mkdirSync(join(extRoot, "sub"), { recursive: true })
+      writeFileSync(join(extRoot, "manifest.json"), '{"title":"demo"}')
+      writeFileSync(join(extRoot, "sub", "notes.txt"), "hello")
+
+      const store = new Store(":memory:")
+      const service = new SessionService(store, createFakeAdapter(), () => {})
+      const asDir = await service.invoke("fs.read", { path: extRoot }, "ext-1")
+      expect(asDir.type).toBe("error")
+      expect(asDir.error).toMatchObject({ code: "invalid", message: "is a directory" })
+
+      const listed = await service.invoke("fs.list", { path: extRoot }, "ext-2")
+      expect(listed.type).toBe("result")
+      expect((listed.result as { entries: Array<{ name: string }> }).entries.map((entry) => entry.name)).toEqual(["sub", "manifest.json"])
+
+      const read = await service.invoke("fs.read", { path: join(extRoot, "manifest.json") }, "ext-3")
+      expect(read.type).toBe("result")
+      expect(read.result).toMatchObject({ text: '{"title":"demo"}', binary: false, truncated: false })
+
+      const searched = await service.invoke("fs.search", { query: "note", path: extRoot }, "ext-4")
+      expect(searched.type).toBe("result")
+      expect((searched.result as { entries: Array<{ name: string }> }).entries.map((entry) => entry.name)).toEqual(["notes.txt"])
+    } finally {
+      rmSync(extRoot, { recursive: true, force: true })
+    }
   })
 
   test("emits a tool card after an allowed command", async () => {

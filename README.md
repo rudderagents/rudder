@@ -10,9 +10,9 @@
 
 <h1 align="center">Rudder</h1>
 
-<p align="center"><b>Your coding agents, on Mac and iPhone.</b></p>
+<p align="center"><b>100% native SwiftUI cockpit for your coding agents — from Mac to Apple Watch.</b></p>
 
-<p align="center">End-to-end encrypted · Account optional · No tracking</p>
+<p align="center">No Electron bloat · Zero-cloud-dependency LAN &amp; Tailscale · Account optional · End-to-end encrypted</p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square"></a>
@@ -40,6 +40,12 @@
 Rudder lets you run, review, and steer the coding agents on your computer from a native **Mac** workspace and your **iPhone**. This repository holds the open-source computer side: the `rudder` daemon, the Rust launcher, and the wire protocol shared by every client.
 
 Each coding agent runs locally via the official CLI you already use and connects to its model provider under your own settings. Sessions stay on your computer; conversations and files you open travel over an encrypted connection.
+
+### Why native?
+
+- **100% Native SwiftUI & AppKit** — Mac three-pane workspace, iPhone, iPad, and Apple Watch with instant wake/resume, no Electron memory bloat, and no WebView reconnect stalls.
+- **Zero-cloud-dependency LAN & Tailscale** — Local certificate-pinned pairing needs no account and no cloud token minting on the direct path, so local connections stay up even during cloud outages.
+- **Apple Watch & Lock Screen Face ID approvals** — Approve commands, answer agent prompts, and send press-to-talk voice replies with a 3-second undo window right from your wrist.
 
 ## Download
 

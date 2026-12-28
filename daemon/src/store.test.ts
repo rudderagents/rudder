@@ -416,6 +416,29 @@ describe("send records", () => {
     }
   })
 
+  test("deleteUncertainSend removes only matching uncertain receipts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-sends-"))
+    const path = join(dir, "rudder.db")
+    try {
+      const store = new Store(path)
+      const uncertain = identity("u")
+      const settled = identity("m")
+      store.putSend(uncertain, { ok: false, uncertain: true, clientMessageId: "u" })
+      store.putSend(settled, { ok: true, message: { id: "m" } })
+
+      expect(store.deleteUncertainSend({ ...uncertain, requestHash: "wrong" })).toBe(false)
+      expect(store.getSend(uncertain)).not.toBeNull()
+
+      expect(store.deleteUncertainSend(settled)).toBe(false)
+      expect(store.getSend(settled)).not.toBeNull()
+
+      expect(store.deleteUncertainSend(uncertain)).toBe(true)
+      expect(store.getSend(uncertain)).toBeNull()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("an older database gets the columns filled from its results", () => {
     const dir = mkdtempSync(join(tmpdir(), "rudder-sends-"))
     const path = join(dir, "rudder.db")

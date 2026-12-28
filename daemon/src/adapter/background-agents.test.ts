@@ -532,19 +532,35 @@ describe("the session while a subagent outlives the speech", () => {
   test("steerable background-paused send clears uncertain receipt when steer returns false and fallback throws", async () => {
     let finish = () => {}
     let bumpGeneration = () => {}
+    let attempt = 0
+    let sawUncertainReceipt = false
+    const clientMessageId = crypto.randomUUID()
     const h = serve("steerable", {
       spec: { ...spec("qwen"), id: "steerable", capabilities: { ...spec("qwen").capabilities, steer: true } },
-      async reply(_text, next) {
-        next.emit({ type: "native", nativeId: "native-1" })
-        next.emit({ type: "text", id: "reply-1", text: "started" })
-        next.emit({ type: "background", open: 1, paused: true, tasks: [{ id: "t", kind: "subagent", title: "Sleep", startedAt: 1, status: "running" }] })
-        await new Promise<void>((resolve) => {
-          finish = resolve
-          next.signal.addEventListener("abort", () => resolve())
-        })
+      async reply(text, next) {
+        if (text === "first") {
+          next.emit({ type: "native", nativeId: "native-1" })
+          next.emit({ type: "text", id: "reply-1", text: "started" })
+          next.emit({ type: "background", open: 1, paused: true, tasks: [{ id: "t", kind: "subagent", title: "Sleep", startedAt: 1, status: "running" }] })
+          await new Promise<void>((resolve) => {
+            finish = resolve
+            next.signal.addEventListener("abort", () => resolve())
+          })
+          return
+        }
+        next.emit({ type: "text", id: "reply-2", text: "retried" })
       },
       async steer() {
-        bumpGeneration()
+        if (attempt === 0) {
+          const provisional = h.store.db
+            .query<{ result: string }, [string, string]>("SELECT result FROM message_sends WHERE session_id = ? AND client_message_id = ?")
+            .get(h.id, clientMessageId)
+          expect(provisional).not.toBeNull()
+          expect(JSON.parse(provisional!.result)).toMatchObject({ ok: false, uncertain: true, clientMessageId })
+          sawUncertainReceipt = true
+          bumpGeneration()
+        }
+        attempt += 1
         return false
       },
     })
@@ -553,13 +569,19 @@ describe("the session while a subagent outlives the speech", () => {
     }
     await h.send("first")
     await h.waitFor(waiting)
-    const clientMessageId = crypto.randomUUID()
     const reply = await h.service.invoke("message.send", { sessionId: h.id, text: "retry me", clientMessageId, expectedGeneration: 0 }, "phone")
     expect(reply).toMatchObject({ type: "error", error: { code: "stale_generation" } })
+    expect(sawUncertainReceipt).toBe(true)
     const receipt = h.store.db
       .query<{ result: string }, [string, string]>("SELECT result FROM message_sends WHERE session_id = ? AND client_message_id = ?")
       .get(h.id, clientMessageId)
     expect(receipt).toBeNull()
+    expect(h.store.listMessages(h.id).some((row) => row.text === "retry me")).toBe(false)
+    expect(h.store.listQueuedSends()).toHaveLength(0)
+
+    const retry = await h.service.invoke("message.send", { sessionId: h.id, text: "retry me", clientMessageId, expectedGeneration: 1 }, "phone")
+    expect(retry).toMatchObject({ type: "result", result: { ok: true, clientMessageId, queued: { text: "retry me" } } })
+    expect(h.store.listQueuedSends()).toHaveLength(1)
     finish()
     await h.waitFor((row) => row.status === "idle")
   })

@@ -402,7 +402,7 @@ export async function sendWithAttachments(this: SessionServiceHost, sessionId: s
                 return steered.result
               })
             }
-            if (identity) this.store.deleteSend(identity)
+            if (identity) this.store.deleteUncertainSend(identity)
           }
         }
         return this.withSessionActor(sessionId, () =>

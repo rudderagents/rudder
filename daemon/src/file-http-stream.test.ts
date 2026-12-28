@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
@@ -428,5 +428,56 @@ describe("LAN HTTP Range file streaming endpoint", () => {
     // Also verify helper rejects public IP addresses used by /v1/fs/file handler.
     expect(isLanRemoteAddress("203.0.113.10")).toBe(false)
     expect(isLanRemoteAddress("127.0.0.1")).toBe(true)
+  })
+
+  test("workspace /v1/fs/file streams verified external files and blocks unsafe external paths", async () => {
+    const workspace = makeTempDir("rudder-fs-http-ext-ws-")
+    const external = makeTempDir("rudder-fs-http-ext-dir-")
+    const payload = new Uint8Array(128 * 1024)
+    for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31 + 3) & 0xff
+    const extVideo = join(external, "clip.mp4")
+    const extLink = join(external, "link.mp4")
+    const extHard = join(external, "hard.mp4")
+    const extHardTarget = join(external, "hard-target.mp4")
+    const extHidden = join(external, ".env")
+    const wsLinkOut = join(workspace, "link-out.mp4")
+    writeFileSync(extVideo, payload)
+    writeFileSync(extHardTarget, "hard")
+    linkSync(extHardTarget, extHard)
+    symlinkSync(extVideo, extLink)
+    symlinkSync(extVideo, wsLinkOut)
+    writeFileSync(extHidden, "SECRET=1")
+
+    const { store, started, origin, sessionKey } = await setupServer(workspace)
+    try {
+      const auth = { authorization: `Bearer ${sessionKey}` }
+      const url = `${origin}/v1/fs/file?path=${encodeURIComponent(extVideo)}`
+
+      const head = await fetch(url, { method: "HEAD", headers: auth })
+      expect(head.status).toBe(200)
+      expect(head.headers.get("content-type")).toBe("video/mp4")
+      expect(head.headers.get("content-length")).toBe(String(payload.length))
+      const version = head.headers.get("x-rudder-file-version")!
+
+      const range = await fetch(url, { headers: { ...auth, range: "bytes=16-63", "if-match": `"${version}"` } })
+      expect(range.status).toBe(206)
+      expect(range.headers.get("content-range")).toBe(`bytes 16-63/${payload.length}`)
+      expect(new Uint8Array(await range.arrayBuffer())).toEqual(payload.subarray(16, 64))
+
+      const full = await fetch(url, { headers: auth })
+      expect(full.status).toBe(200)
+      expect(new Uint8Array(await full.arrayBuffer())).toEqual(payload)
+
+      expect((await fetch(url, { headers: { ...auth, "if-match": `"${"0".repeat(64)}"` } })).status).toBe(412)
+      expect((await fetch(`${origin}/v1/fs/file?path=${encodeURIComponent(external)}`, { headers: auth })).status).toBe(400)
+      expect((await fetch(`${origin}/v1/fs/file?path=${encodeURIComponent(join(external, "missing.mp4"))}`, { headers: auth })).status).toBe(404)
+
+      for (const blocked of [extLink, extHard, extHidden, "/etc/hosts", "/tmp/../etc/hosts", "../escape.mp4", "link-out.mp4"]) {
+        expect((await fetch(`${origin}/v1/fs/file?path=${encodeURIComponent(blocked)}`, { headers: auth })).status).toBe(403)
+      }
+    } finally {
+      started.server.stop(true)
+      store.close()
+    }
   })
 })

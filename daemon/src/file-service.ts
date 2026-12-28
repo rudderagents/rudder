@@ -11,7 +11,7 @@ import { createCipheriv, createDecipheriv, createHash } from "node:crypto"
 import { type BigIntStats, constants } from "node:fs"
 import { copyFile, type FileHandle, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { basename, dirname, extname, isAbsolute, join, posix, relative, win32 } from "node:path"
+import { basename, dirname, extname, isAbsolute, join, relative } from "node:path"
 import { ATTACHMENT_LIMIT_BYTES, type LocatedAttachment, type PlainFileAccess, fileVersion, findAttachment, openPlainFile, readPlainFile, readPlainWindow } from "./attachments"
 import { attachBinaryPayload } from "./binary-frame"
 import { jpegOrientation, sniffImage, verifiedMediaMagic } from "./image-bytes"
@@ -21,7 +21,20 @@ import { formatSliceResult, sliceWindow } from "./relay-attachment"
 import { absolutePath, isPictureName, PICTURE_LIMIT_BYTES, picturePlacesInReply, readReply, type ReadReply, replyPictureForMention, touchedPicturePlaces } from "./reply-files"
 import { isUncPath, isWindows, refusesExternalPicture, windowsPathProblem } from "./platform"
 import { isWorkerPoolEnabled, sharedCpuPool } from "./worker-pool"
-import { assertNotProtected, hasHiddenSegment, openRegular, realpathDeepAsync, resolveSafeAsync, warmProtectedRoots, WORKSPACE_ROOT } from "./workspace"
+import {
+  assertNotProtected,
+  hasHiddenSegment,
+  hasPathHiddenSegment,
+  isSensitiveUserLibraryPath,
+  isSystemSensitivePath,
+  openRegular,
+  realpathDeepAsync,
+  resolveFsFileAsync,
+  warmProtectedRoots,
+  WORKSPACE_ROOT,
+} from "./workspace"
+
+export { isSensitiveUserLibraryPath } from "./workspace"
 
 export const FILE_LIMIT_BYTES = ATTACHMENT_LIMIT_BYTES
 export const THUMB_MAX_EDGE = 360
@@ -200,7 +213,7 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw fail(`${basename(input)} is outside the session folder`, "forbidden")
   const hidden = !options.allowHidden && (hasHiddenSegment(rel) || hasHiddenSegment(relative(cwd, candidate)))
   assertNotProtected([candidate, real])
-  const access: PlainFileAccess = { root: { path: root, identity: await lstat(root) }, check: hidden ? (handle) => requireVerifiedMedia(handle, basename(real)) : undefined }
+  const access: PlainFileAccess = { root: { path: root, identity: await lstat(root, { bigint: true }) }, check: hidden ? (handle) => requireVerifiedMedia(handle, basename(real)) : undefined }
   const handle = await openPlainFile(real, undefined, false, access).catch((error: NodeJS.ErrnoException) => {
     if (hidden && error.code === "not_file") throw copyError(phoneCopy.hiddenPath(), { code: "forbidden" })
     throw error
@@ -209,55 +222,9 @@ async function checkedLocation(cwd: string, input: string, options: LocationOpti
   return { path: real, access }
 }
 
-const POSIX_SENSITIVE_ROOTS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/System", "/proc", "/sys", "/dev"]
-const WINDOWS_SENSITIVE_USER_DIRS = [
-  "\\google\\chrome\\user data",
-  "\\microsoft\\edge\\user data",
-  "\\bravesoftware",
-  "\\mozilla\\firefox\\profiles",
-  "\\1password",
-]
-
-function hasPathHiddenSegment(path: string): boolean {
-  return path.split(/[\\/]+/).some((segment) => segment.startsWith(".") && segment !== "." && segment !== "..")
-}
-
-function isSystemSensitivePath(path: string, windows: boolean): boolean {
-  if (windows) {
-    const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase().replace(/^[a-z]:/, "")
-    return unified === "\\windows\\system32\\config"
-      || unified.startsWith("\\windows\\system32\\config\\")
-      || unified === "\\windows\\ntds"
-      || unified.startsWith("\\windows\\ntds\\")
-  }
-  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "") || "/"
-  const fold = process.platform === "darwin"
-  const candidate = fold ? normalized.toLowerCase() : normalized
-  for (const root of POSIX_SENSITIVE_ROOTS) {
-    const target = fold ? root.toLowerCase() : root
-    if (candidate === target || candidate.startsWith(`${target}/`)) return true
-  }
-  return false
-}
-
 function isSensitivePath(path: string, windows: boolean, cwd?: string): boolean {
   return isSystemSensitivePath(path, windows)
     || (!(cwd && isSensitiveUserLibraryPath(cwd, windows)) && isSensitiveUserLibraryPath(path, windows))
-}
-
-export function isSensitiveUserLibraryPath(path: string, windows: boolean): boolean {
-  if (windows) {
-    const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase()
-    return WINDOWS_SENSITIVE_USER_DIRS.some((segment) => unified.includes(`${segment}\\`) || unified.endsWith(segment))
-  }
-  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "") || "/"
-  const fold = process.platform === "darwin"
-  const candidate = fold ? normalized.toLowerCase() : normalized
-  const rawLibRoot = posix.normalize(join(homedir(), "Library").replace(/\\/g, "/")).replace(/\/+$/, "")
-  const libRoot = fold ? rawLibRoot.toLowerCase() : rawLibRoot
-  const icloudRoot = `${libRoot}/${fold ? "mobile documents" : "Mobile Documents"}`
-  if (candidate === icloudRoot || candidate.startsWith(`${icloudRoot}/`)) return false
-  return candidate === libRoot || candidate.startsWith(`${libRoot}/`)
 }
 
 async function requireVerifiedMedia(handle: FileHandle, name: string): Promise<void> {
@@ -306,7 +273,7 @@ export async function locateReplyPicture(cwd: string, input: string, options: { 
     assertNotProtected([input, path])
     if (isSensitivePath(path, windows, cwd)) throw fail(`${name} is outside the session folder`, "forbidden")
     const parent = dirname(path)
-    anchor = { path: parent, identity: await lstat(parent) }
+    anchor = { path: parent, identity: await lstat(parent, { bigint: true }) }
   } catch (error) {
     const missing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
     if (missing) throw fail(`${name} not found`, "not_found")
@@ -362,7 +329,7 @@ export async function locateExternalFile(cwd: string, input: string, options: { 
       throw fail(`${name} is outside the session folder`, "forbidden")
     }
     const parent = dirname(path)
-    anchor = { path: parent, identity: await lstat(parent) }
+    anchor = { path: parent, identity: await lstat(parent, { bigint: true }) }
   } catch (error) {
     const missing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
     if (missing) throw fail(`${name} not found`, "not_found")
@@ -1049,8 +1016,8 @@ export class FileService {
       const rootStat = await lstat(rootPath, { bigint: true }).catch(() => null)
       const expected = located.access.root.identity
       if (!rootStat?.isDirectory()
-        || rootStat.dev !== BigInt(expected.dev)
-        || rootStat.ino !== BigInt(expected.ino)) {
+        || rootStat.dev !== expected.dev
+        || rootStat.ino !== expected.ino) {
         throw fail("file changed while preparing preview; retry", "file_changed")
       }
       chain.push(`${rootStat.dev}:${rootStat.ino}`)
@@ -1632,35 +1599,39 @@ export type OpenedLanFile = {
 }
 
 /**
- * Opens a regular workspace file for LAN-only HTTP Range streaming (`/v1/fs/file`).
- * Enforces the exact same confinement rules as `readWorkspaceFile`: no escapes, no hidden segments, no protected roots.
+ * Opens a regular workspace or verified external local file for LAN-only HTTP Range streaming (`/v1/fs/file`).
+ * Uses `resolveFsFileAsync`: relative/in-workspace paths keep `resolveSafeAsync` confinement, while explicit absolute
+ * external paths reject protected, sensitive, hidden, symlinked, non-regular, and hard-linked targets.
  */
 export async function openWorkspaceLanFile(inputPath: string, root = WORKSPACE_ROOT): Promise<OpenedLanFile> {
   if (!inputPath || inputPath.includes("\0")) throw fail("path required", "invalid")
-  const abs = await resolveSafeAsync(inputPath, root)
   const mapFsError = (error: NodeJS.ErrnoException): never => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") {
       throw fail(`${basename(inputPath)} not found`, "not_found")
     }
+    if (error.code === "EACCES" || error.code === "EPERM") {
+      throw fail(`${basename(inputPath)} permission denied`, "forbidden")
+    }
     throw error
   }
-  const [real, realRoot] = await Promise.all([realpath(abs), realpath(root)]).catch(mapFsError)
-  const checked = await resolveSafeAsync(real, realRoot)
-  const info = await stat(checked).catch(mapFsError)
-  if (info.isDirectory()) throw fail("is a directory", "invalid")
-  if (!info.isFile()) throw fail("not a regular file", "forbidden")
-  const handle = await openRegular(checked, info, realRoot).catch(mapFsError)
+  const resolved = await resolveFsFileAsync(inputPath, root, undefined, { nonRegularCode: "forbidden" }).catch(mapFsError)
+  const handle = await openRegular(resolved.real, resolved.info, resolved.confineRoot, resolved.confineRootIdentity, {
+    singleLink: resolved.singleLink,
+  }).catch(mapFsError)
   try {
     const opened = await handle.stat({ bigint: true })
-    if (!opened.isFile() || opened.dev !== BigInt(info.dev) || opened.ino !== BigInt(info.ino)) {
+    if (!opened.isFile() || opened.dev !== resolved.info.dev || opened.ino !== resolved.info.ino) {
       throw fail("file changed", "file_changed")
+    }
+    if (resolved.singleLink && opened.nlink !== 1n) {
+      throw fail("file has other names", "forbidden")
     }
     if (opened.size > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw fail("file exceeds safe streaming size", "too_large")
     }
     const version = fileVersion(opened)
-    const mediaType = mediaTypeOf(checked)
-    const name = basename(checked)
+    const mediaType = mediaTypeOf(resolved.real)
+    const name = basename(resolved.real)
     const isUnchanged = async () => {
       try {
         const current = await handle.stat({ bigint: true })

@@ -10,9 +10,9 @@
 
 <h1 align="center">Rudder</h1>
 
-<p align="center"><b>编码 Agent，Mac 与 iPhone 随处接力</b></p>
+<p align="center"><b>100% 原生 SwiftUI 打造的编码 Agent 驾驶舱 —— 从 Mac 到 Apple Watch。</b></p>
 
-<p align="center">端到端加密 · 账号可选 · 不追踪</p>
+<p align="center">告别 Electron 内存暴涨 · 局域网与 Tailscale 直连不靠云端 · 账号可选 · 端到端加密</p>
 
 <p align="center">
   <a href="LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square"></a>
@@ -40,6 +40,12 @@
 Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继续操控电脑里的编码 Agent。本仓库存放开源的电脑端组件——`rudder` 守护进程、Rust 启动器，以及各端共用的通信协议。
 
 各编码 Agent 仍通过你已在电脑上安装的官方命令行工具运行，按各自设置连接模型服务商。会话记录保存在电脑本地；你在手机上查看的对话和文件会经加密传输。
+
+### 为什么坚持原生？
+
+- **100% 原生 SwiftUI & AppKit**：Mac 三栏工作区、iPhone、iPad 与 Apple Watch 秒开秒恢复，告别 Electron 内存暴涨与 WebView 切后台重连转圈。
+- **局域网与 Tailscale 直连零云依赖**：本地证书指纹配对无需账号、无需云端签发令牌，即使云端中继故障，直连链路依然在线。
+- **Apple Watch 与锁屏 Face ID 审批**：在手腕和锁屏直接批准命令、回答 Agent 提问，并支持按住语音回复与 3 秒撤回确认。
 
 ## 下载客户端
 

@@ -1,9 +1,9 @@
-import { constants, type Dirent, type Stats } from "node:fs"
+import { type BigIntStats, constants, type Dirent } from "node:fs"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { homedir } from "node:os"
 import { type FileHandle, lstat, open, readdir, realpath, stat } from "node:fs/promises"
-import { basename, dirname, join, relative, resolve } from "node:path"
-import { openConfinedFile } from "./confined-file"
+import { basename, dirname, join, posix, relative, resolve, win32 } from "node:path"
+import { openConfinedFile, type StatIdentity } from "./confined-file"
 import { copyError, phoneCopy } from "./phone-copy"
 import { defaultDataDir, isWindows, isUncPath, NATIVE_PATH_HOST, type PathHost, pathFor, windowsPathProblem } from "./platform"
 import { sharedGitQueue } from "./worker-pool"
@@ -110,6 +110,177 @@ export function isProtectedPath(path: string, host: PathHost = NATIVE_PATH_HOST)
 /** Throws `forbidden` when either spelling of a path lands in `protectedRoots`. */
 export function assertNotProtected(paths: string[], host: PathHost = NATIVE_PATH_HOST): void {
   if (paths.some((path) => isProtectedPath(path, host))) throw protectedPath()
+}
+
+const POSIX_SENSITIVE_ROOTS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/System", "/proc", "/sys", "/dev"]
+const WINDOWS_SENSITIVE_USER_DIRS = [
+  "\\google\\chrome\\user data",
+  "\\microsoft\\edge\\user data",
+  "\\bravesoftware",
+  "\\mozilla\\firefox\\profiles",
+  "\\1password",
+]
+
+export function hasPathHiddenSegment(path: string): boolean {
+  return path.split(/[\\/]+/).some((segment) => segment.startsWith(".") && segment !== "." && segment !== "..")
+}
+
+export function isSystemSensitivePath(path: string, windows: boolean): boolean {
+  if (windows) {
+    const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase().replace(/^[a-z]:/, "")
+    return unified === "\\windows\\system32\\config"
+      || unified.startsWith("\\windows\\system32\\config\\")
+      || unified === "\\windows\\ntds"
+      || unified.startsWith("\\windows\\ntds\\")
+  }
+  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "") || "/"
+  const fold = process.platform === "darwin"
+  const candidate = fold ? normalized.toLowerCase() : normalized
+  for (const root of POSIX_SENSITIVE_ROOTS) {
+    const target = fold ? root.toLowerCase() : root
+    if (candidate === target || candidate.startsWith(`${target}/`)) return true
+  }
+  return false
+}
+
+export function isSensitiveUserLibraryPath(path: string, windows: boolean): boolean {
+  if (windows) {
+    const unified = win32.normalize(path.replace(/\//g, "\\")).toLowerCase()
+    return WINDOWS_SENSITIVE_USER_DIRS.some((segment) => unified.includes(`${segment}\\`) || unified.endsWith(segment))
+  }
+  const normalized = posix.normalize(path.replace(/\\/g, "/")).replace(/\/+$/, "") || "/"
+  const fold = process.platform === "darwin"
+  const candidate = fold ? normalized.toLowerCase() : normalized
+  const rawLibRoot = posix.normalize(join(homedir(), "Library").replace(/\\/g, "/")).replace(/\/+$/, "")
+  const libRoot = fold ? rawLibRoot.toLowerCase() : rawLibRoot
+  const icloudRoot = `${libRoot}/${fold ? "mobile documents" : "Mobile Documents"}`
+  if (candidate === icloudRoot || candidate.startsWith(`${icloudRoot}/`)) return false
+  return candidate === libRoot || candidate.startsWith(`${libRoot}/`)
+}
+
+function assertExternalPathAllowed(rawPath: string, normalized: string, windows: boolean, host: PathHost): void {
+  if (windows && (isUncPath(rawPath) || windowsPathProblem(rawPath) || isUncPath(normalized) || windowsPathProblem(normalized))) {
+    throw outsideWorkspace()
+  }
+  if (!windows && normalized === "/") throw outsideWorkspace()
+  assertNotProtected([rawPath, normalized], host)
+  if (isSystemSensitivePath(normalized, windows) || isSensitiveUserLibraryPath(normalized, windows)) {
+    throw outsideWorkspace()
+  }
+  if (hasPathHiddenSegment(rawPath) || hasPathHiddenSegment(normalized)) throw hiddenPath()
+}
+
+async function classifyFsPath(input: string, root: string, host: PathHost) {
+  if (input.includes("\0")) throw Object.assign(new Error("path required"), { code: "invalid" })
+  const trimmed = input.trim()
+  const resolvedRoot = host.path.resolve(root)
+  if (!trimmed || !host.path.isAbsolute(trimmed)) {
+    return { external: false as const, input, root: resolvedRoot }
+  }
+  if (host.windows && (isUncPath(trimmed) || windowsPathProblem(trimmed))) {
+    throw outsideWorkspace()
+  }
+  const candidate = host.path.resolve(trimmed)
+  if (!escapes(resolvedRoot, candidate, host)) {
+    return { external: false as const, input, root: resolvedRoot }
+  }
+  const realRoot = await realpathDeepAsync(resolvedRoot, host)
+  if (!escapes(realRoot, candidate, host)) {
+    return { external: false as const, input: candidate, root: realRoot }
+  }
+  return { external: true as const, raw: trimmed, candidate }
+}
+
+function isDirentUnknown(entry: Dirent): boolean {
+  return !entry.isFile() && !entry.isDirectory() && !entry.isSymbolicLink()
+    && !entry.isBlockDevice() && !entry.isCharacterDevice() && !entry.isFIFO() && !entry.isSocket()
+}
+
+async function assertExternalParentAllowed(candidate: string, windows: boolean, host: PathHost): Promise<void> {
+  const candidateParent = host.path.dirname(candidate)
+  if (candidateParent === candidate) return
+  const resolvedParent = await realpathDeepAsync(candidateParent, host).catch((error) => {
+    const code = (error as { code?: string }).code
+    if (code === "forbidden") throw error
+    if (code === "ELOOP" || code === "EACCES" || code === "EPERM") throw outsideWorkspace()
+    throw error
+  })
+  const resolvedCandidate = host.path.join(resolvedParent, host.path.basename(candidate))
+  assertExternalPathAllowed(resolvedCandidate, host.path.resolve(resolvedCandidate), windows, host)
+}
+
+export type ResolvedFsFile = {
+  path: string
+  real: string
+  confineRoot: string
+  confineRootIdentity?: BigIntStats
+  info: BigIntStats
+  external: boolean
+  singleLink: boolean
+}
+
+/**
+ * Resolves a file for `fs.read` or `/v1/fs/file`. Relative and in-workspace paths keep strict `resolveSafeAsync`
+ * confinement; explicit absolute external local paths are allowed unless protected, sensitive, hidden, symlinked,
+ * non-regular, or hard-linked.
+ */
+export async function resolveFsFileAsync(
+  input: string,
+  root = WORKSPACE_ROOT,
+  host: PathHost = NATIVE_PATH_HOST,
+  options?: { nonRegularCode?: "invalid" | "forbidden" },
+): Promise<ResolvedFsFile> {
+  const nonRegularCode = options?.nonRegularCode ?? "invalid"
+  const classified = await classifyFsPath(input, root, host)
+  if (!classified.external) {
+    const abs = await resolveSafeAsync(classified.input, classified.root, host)
+    const [real, realRoot] = await Promise.all([realpath(abs), realpath(classified.root)])
+    const checked = await resolveSafeAsync(real, realRoot, host)
+    const info = await stat(checked, { bigint: true })
+    if (info.isDirectory()) throw Object.assign(new Error("is a directory"), { code: "invalid" })
+    if (!info.isFile()) throw Object.assign(new Error("not a regular file"), { code: nonRegularCode })
+    return { path: abs, real: checked, confineRoot: realRoot, info, external: false, singleLink: false }
+  }
+  const windows = host.windows
+  await warmProtectedRoots(host)
+  assertExternalPathAllowed(classified.raw, classified.candidate, windows, host)
+  await assertExternalParentAllowed(classified.candidate, windows, host)
+  const linkStat = await lstat(classified.candidate, { bigint: true })
+  if (linkStat.isSymbolicLink()) throw outsideWorkspace()
+  const real = await realpath(classified.candidate)
+  assertExternalPathAllowed(classified.raw, host.path.resolve(real), windows, host)
+  if (linkStat.isDirectory()) throw Object.assign(new Error("is a directory"), { code: "invalid" })
+  if (!linkStat.isFile()) throw Object.assign(new Error("not a regular file"), { code: nonRegularCode })
+  if (linkStat.nlink !== 1n) throw Object.assign(new Error("file has other names"), { code: "forbidden" })
+  const parent = host.path.dirname(real)
+  const parentIdentity = await lstat(parent, { bigint: true })
+  return { path: real, real, confineRoot: parent, confineRootIdentity: parentIdentity, info: linkStat, external: true, singleLink: true }
+}
+
+/**
+ * Resolves a directory for `fs.list` or `fs.search`. Relative and in-workspace paths keep strict `resolveSafeAsync`
+ * confinement; explicit absolute external local directories are allowed under the same external guards.
+ */
+export async function resolveFsDirectoryAsync(
+  input: string,
+  root = WORKSPACE_ROOT,
+  host: PathHost = NATIVE_PATH_HOST,
+): Promise<{ path: string; external: boolean; root: string | null }> {
+  const classified = await classifyFsPath(input, root, host)
+  if (!classified.external) {
+    const abs = await resolveSafeAsync(classified.input, classified.root, host)
+    return { path: abs, external: false, root: classified.root }
+  }
+  const windows = host.windows
+  await warmProtectedRoots(host)
+  assertExternalPathAllowed(classified.raw, classified.candidate, windows, host)
+  await assertExternalParentAllowed(classified.candidate, windows, host)
+  const linkStat = await lstat(classified.candidate, { bigint: true })
+  if (linkStat.isSymbolicLink()) throw outsideWorkspace()
+  const real = await realpath(classified.candidate)
+  assertExternalPathAllowed(classified.raw, host.path.resolve(real), windows, host)
+  if (!linkStat.isDirectory()) throw Object.assign(new Error("not a directory"), { code: "invalid" })
+  return { path: real, external: true, root: null }
 }
 
 /** Any segment of a root-relative path starting with `.`: `.ssh/id_ed25519`, `proj/.env`, `.git/config`. */
@@ -277,49 +448,90 @@ export function resetExistsWithin(): void {
 const LIST_LIMIT = 200
 
 export async function listDir(path: string, root = WORKSPACE_ROOT) {
-  const abs = await resolveSafeAsync(path, root)
+  const resolved = await resolveFsDirectoryAsync(path, root)
+  const abs = resolved.path
+  const windows = isWindows()
   const entries = await readdir(abs, { withFileTypes: true })
-  const visible = entries.filter((entry) => !entry.name.startsWith(".") && !isProtectedPath(join(abs, entry.name)))
+  const visible = entries.filter((entry) => {
+    if (entry.name.startsWith(".")) return false
+    const full = join(abs, entry.name)
+    if (isProtectedPath(full)) return false
+    if (resolved.external && (entry.isSymbolicLink() || isSystemSensitivePath(full, windows) || isSensitiveUserLibraryPath(full, windows))) {
+      return false
+    }
+    return true
+  })
+  const prepared = await Promise.all(
+    visible.map(async (entry) => {
+      const full = join(abs, entry.name)
+      if (resolved.external && isDirentUnknown(entry)) {
+        try {
+          const info = await lstat(full)
+          if (info.isSymbolicLink()) return null
+          return { name: entry.name, path: full, directory: info.isDirectory(), size: info.size as number | undefined }
+        } catch {
+          return null
+        }
+      }
+      return { name: entry.name, path: full, directory: entry.isDirectory(), size: undefined as number | undefined }
+    }),
+  )
+  const kept = prepared.filter((entry): entry is NonNullable<typeof entry> => entry !== null)
   // Sort before the cut so the first page is the same folders-first order the phone shows, not readdir order.
-  visible.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
-  const items = await Promise.all(
-    visible
-      .slice(0, LIST_LIMIT)
-      .map(async (entry) => {
-        const full = join(abs, entry.name)
+  kept.sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name))
+  const items = (
+    await Promise.all(
+      kept.slice(0, LIST_LIMIT).map(async (entry) => {
+        if (resolved.external) {
+          if (entry.size !== undefined) {
+            return { name: entry.name, path: entry.path, directory: entry.directory, size: entry.size }
+          }
+          try {
+            const info = await lstat(entry.path)
+            if (info.isSymbolicLink()) return null
+            return { name: entry.name, path: entry.path, directory: info.isDirectory(), size: info.size }
+          } catch {
+            return { name: entry.name, path: entry.path, directory: entry.directory, size: 0 }
+          }
+        }
         let size = 0
         try {
-          const info = await stat(full)
+          const info = await stat(entry.path)
           size = info.size
         } catch {
           size = 0
         }
-        return {
-          name: entry.name,
-          path: full,
-          directory: entry.isDirectory(),
-          size,
-        }
+        return { name: entry.name, path: entry.path, directory: entry.directory, size }
       }),
-  )
+    )
+  ).filter((item): item is NonNullable<typeof item> => item !== null)
+  let parent: string | null
+  if (!resolved.external) {
+    parent = abs === resolved.root ? null : dirname(abs)
+  } else {
+    const candidateParent = dirname(abs)
+    parent =
+      candidateParent === abs
+      || (!windows && candidateParent === "/")
+      || isProtectedPath(candidateParent)
+      || isSystemSensitivePath(candidateParent, windows)
+      || isSensitiveUserLibraryPath(candidateParent, windows)
+      || hasPathHiddenSegment(candidateParent)
+        ? null
+        : candidateParent
+  }
   return {
     path: abs,
-    parent: abs === resolve(root) ? null : dirname(abs),
+    parent,
     entries: items,
-    truncated: visible.length > LIST_LIMIT,
+    truncated: kept.length > LIST_LIMIT,
   }
 }
 
 // Reads at most limit + 1 bytes; `bytes` is the size on disk. FIFOs and devices are refused before open.
 export async function readWorkspaceFile(path: string, limit = 32_000, root = WORKSPACE_ROOT) {
-  const abs = await resolveSafeAsync(path, root)
-  // In-root symlinks stay readable: the real path is opened, and O_NOFOLLOW refuses it if it turns into a link.
-  const [real, realRoot] = await Promise.all([realpath(abs), realpath(root)])
-  const checked = await resolveSafeAsync(real, realRoot)
-  const info = await stat(checked)
-  if (info.isDirectory()) throw Object.assign(new Error("is a directory"), { code: "invalid" })
-  if (!info.isFile()) throw Object.assign(new Error("not a regular file"), { code: "invalid" })
-  const handle = await openRegular(checked, info, realRoot)
+  const resolved = await resolveFsFileAsync(path, root)
+  const handle = await openRegular(resolved.real, resolved.info, resolved.confineRoot, resolved.confineRootIdentity, { singleLink: resolved.singleLink })
   let buf: Buffer
   try {
     const chunk = Buffer.alloc(limit + 1)
@@ -328,26 +540,36 @@ export async function readWorkspaceFile(path: string, limit = 32_000, root = WOR
   } finally {
     await handle.close()
   }
-  const truncated = buf.byteLength > limit || info.size > limit
+  const truncated = buf.byteLength > limit || resolved.info.size > BigInt(limit)
   // Same heuristic as git: a NUL byte in the first 8000 bytes means binary.
   const binary = buf.subarray(0, 8000).includes(0)
-  return { path: abs, text: binary ? "" : buf.subarray(0, limit).toString("utf8"), truncated, bytes: Math.max(info.size, buf.byteLength), binary }
+  return { path: resolved.path, text: binary ? "" : buf.subarray(0, limit).toString("utf8"), truncated, bytes: Math.max(Number(resolved.info.size), buf.byteLength), binary }
 }
 
 /**
  * Opens `path` only if it is still the regular file `expected` described. O_NONBLOCK keeps a FIFO swapped in after the
  * stat from blocking the open forever; the fstat then rejects it, or anything else with a different dev/ino.
  */
-export async function openRegular(path: string, expected: Stats, root?: string): Promise<FileHandle> {
+export async function openRegular(
+  path: string,
+  expected: StatIdentity,
+  root?: string,
+  expectedRoot?: StatIdentity,
+  options?: { singleLink?: boolean },
+): Promise<FileHandle> {
   const changed = () => Object.assign(new Error("file changed while opening"), { code: "invalid" })
-  const opening = root ? openConfinedFile(root, path, expected) : open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  const opening = root ? openConfinedFile(root, path, expected, expectedRoot) : open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   const handle = await opening.catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ELOOP") throw changed()
     throw error
   })
   try {
-    const opened = await handle.stat()
+    const big = typeof expected.ino === "bigint"
+    const opened: StatIdentity = big ? await handle.stat({ bigint: true }) : await handle.stat()
     if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino) throw changed()
+    if (options?.singleLink && opened.nlink !== (big ? 1n : 1)) {
+      throw Object.assign(new Error("file has other names"), { code: "forbidden" })
+    }
     return handle
   } catch (error) {
     await handle.close()
@@ -985,7 +1207,9 @@ export async function searchFiles(
   now: () => number = Date.now,
 ) {
   const needle = query.trim().toLowerCase()
-  const start = await resolveSafeAsync(root, workspace)
+  const resolved = await resolveFsDirectoryAsync(root, workspace)
+  const start = resolved.path
+  const windows = isWindows()
   if (!needle) return { query: needle, path: start, entries: [] as SearchEntry[], truncated: false }
   const entries: SearchEntry[] = []
   const deadline = now() + budgetMs
@@ -1010,16 +1234,35 @@ export async function searchFiles(
       if (entry.name.startsWith(".") || SEARCH_SKIP.has(entry.name)) continue
       const path = join(dir, entry.name)
       if (isProtectedPath(path)) continue
-      if (entry.name.toLowerCase().includes(needle)) {
-        let size = 0
-        try {
-          size = (await stat(path)).size
-        } catch {
-          size = 0
-        }
-        entries.push({ name: entry.name, path, directory: entry.isDirectory(), size })
+      if (resolved.external && (entry.isSymbolicLink() || isSystemSensitivePath(path, windows) || isSensitiveUserLibraryPath(path, windows))) {
+        continue
       }
-      if (entry.isDirectory()) await walk(path, depth + 1)
+      let isDir = entry.isDirectory()
+      let knownInfo: Awaited<ReturnType<typeof lstat>> | null = null
+      if (resolved.external && isDirentUnknown(entry)) {
+        knownInfo = await lstat(path).catch(() => null)
+        if (!knownInfo || knownInfo.isSymbolicLink()) continue
+        isDir = knownInfo.isDirectory()
+      }
+      if (entry.name.toLowerCase().includes(needle)) {
+        if (resolved.external) {
+          let info = knownInfo
+          if (!info) {
+            info = await lstat(path).catch(() => null)
+          }
+          if (info?.isSymbolicLink()) continue
+          entries.push({ name: entry.name, path, directory: info ? info.isDirectory() : isDir, size: info?.size ?? 0 })
+        } else {
+          let size = 0
+          try {
+            size = (await stat(path)).size
+          } catch {
+            size = 0
+          }
+          entries.push({ name: entry.name, path, directory: isDir, size })
+        }
+      }
+      if (isDir) await walk(path, depth + 1)
     }
   }
 

@@ -1223,8 +1223,8 @@ export class Store {
     return this.turns.getSend(identity)
   }
 
-  deleteSend(identity: SendIdentity): void {
-    this.turns.deleteSend(identity)
+  deleteUncertainSend(identity: SendIdentity): boolean {
+    return this.turns.deleteUncertainSend(identity)
   }
 
   beginRecoveryDelivery(sessionId: string, clientMessageId: string, turnId: string): boolean {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { type BigIntStats, type Stats, constants } from "node:fs"
+import { type BigIntStats, constants } from "node:fs"
 import { type FileHandle, lstat, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { noLinks, openConfinedFile, withLinuxDirectory } from "./confined-file"
@@ -149,7 +149,7 @@ export async function findAttachment(cwd: string, sessionId: string, id: string,
   const canonical = await realpath(cwd).catch(absentAttachment)
   if (!canonical) return null
   const dir = attachmentDir(canonical, sessionId)
-  const identity = await lstat(dir).catch(absentAttachment)
+  const identity = await lstat(dir, { bigint: true }).catch(absentAttachment)
   if (!identity?.isDirectory() || await realpath(dir).catch(absentAttachment) !== dir) return null
   const access = { root: { path: dir, identity } }
   const entries = await readdir(dir).catch(absentAttachment)
@@ -206,7 +206,7 @@ function fileError(message: string, code: string): Error {
  * whose real path is inside while the same file is reachable from anywhere. Error codes: not_found, not_file,
  * outside, too_large.
  */
-export type PlainFileAccess = { root?: { path: string; identity: Stats }; check?: (handle: FileHandle) => Promise<void> }
+export type PlainFileAccess = { root?: { path: string; identity: BigIntStats }; check?: (handle: FileHandle) => Promise<void> }
 
 export async function readPlainFile(path: string, limit: number, roots?: string[], singleLink = false,
   access?: PlainFileAccess): Promise<Uint8Array> {
@@ -282,7 +282,7 @@ function changedFile(): Error {
 
 export async function openPlainFile(path: string, roots?: string[], singleLink = false,
   access?: PlainFileAccess) {
-  const info = await lstat(path).catch(absentAttachment)
+  const info = await lstat(path, { bigint: true }).catch(absentAttachment)
   if (!info) throw fileError(`${basename(path)} not found`, "not_found")
   if (!info.isFile()) throw fileError(`${basename(path)} is not a plain file`, "not_file")
   const real = await realpath(path)
@@ -300,11 +300,11 @@ export async function openPlainFile(path: string, roots?: string[], singleLink =
     throw error
   })
   try {
-    const opened = await handle.stat()
+    const opened = await handle.stat({ bigint: true })
     if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev) throw fileError(`${basename(path)} changed while opening`, "not_file")
-    if (singleLink && opened.nlink !== 1) throw fileError(`${basename(path)} has other names`, "not_file")
+    if (singleLink && opened.nlink !== 1n) throw fileError(`${basename(path)} has other names`, "not_file")
     if (access?.check) {
-      const checked = fileVersion(await handle.stat({ bigint: true }))
+      const checked = fileVersion(opened)
       await access.check(handle)
       if (fileVersion(await handle.stat({ bigint: true })) !== checked) throw changedFile()
     }

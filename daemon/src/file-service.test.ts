@@ -1171,7 +1171,7 @@ describe("stat and the preview cache stop redoing whole-file work", () => {
         const backslashLocated = {
           path: backslashPath,
           name: "video.mp4",
-          access: { root: { path: realRoot, identity: await fsp.lstat(realRoot) } },
+          access: { root: { path: realRoot, identity: await fsp.lstat(realRoot, { bigint: true }) } },
         }
         const handle = await fsp.open(backslashPath, "r")
         try {
