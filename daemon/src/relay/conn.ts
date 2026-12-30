@@ -31,8 +31,6 @@ export type ClientData = {
   binaryFrames?: boolean
   /** The phone negotiated `muxLanes` over a relay connection (`priority-queue.ts`). */
   muxLanes?: boolean
-  /** True when a direct socket's peer IP is loopback, RFC 1918, link-local, or non-Tailscale IPv6 ULA. */
-  lan?: boolean
 }
 
 /** What a relay connection needs from the server. */

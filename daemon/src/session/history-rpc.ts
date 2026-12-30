@@ -898,7 +898,7 @@ export function searchSession(this: SessionServiceHost, sessionId: string, param
   })
 }
 
-/** Opens a verified original file handle for LAN HTTP Range streaming (`GET`/`HEAD /v1/sessions/:id/file`). */
+/** Opens a verified original file handle for direct-connection HTTP Range streaming (`GET`/`HEAD /v1/sessions/:id/file`). */
 export async function openLanFile(this: SessionServiceHost, sessionId: string, params: Record<string, unknown>) {
   return this.fileCall({ ...params, sessionId }, (located) => this.files.openStream(located), { unlimited: true })
 }

@@ -22,7 +22,7 @@ export const PUSH_GATEWAY =
   process.env.RUDDER_PUSH_GATEWAY === "off" ? null : process.env.RUDDER_PUSH_GATEWAY || DEFAULT_PUSH_GATEWAY
 export const DB_PATH = process.env.RUDDER_DB ?? join(DATA_DIR, "rudder.sqlite")
 export const PROTOCOL_NAME = "rudder"
-export const RELEASE_VERSION = "1.1.0"
+export const RELEASE_VERSION = "1.1.1"
 /**
  * `RUDDER_TEST_VERSION` lets the update acceptance script (scripts/update-acceptance.ts) make one binary report the version a
  * fake Homebrew upgrade "installed". Test only: it is read once here and honoured only with RUDDER_TLS=0, the dev/test switch.

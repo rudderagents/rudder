@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { request as httpRequest } from "node:http"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { createFakeAdapter } from "./adapter/fake"
-import { isLanRemoteAddress, startServer } from "./server"
+import { startServer } from "./server"
 import { Store } from "./store"
 
 const tempDirs: string[] = []
@@ -14,7 +15,41 @@ function makeTempDir(prefix: string): string {
   return realpathSync(dir)
 }
 
-async function setupServer(workspace: string) {
+function sendHttp(
+  port: number,
+  path: string,
+  options: { method?: string; headers?: Record<string, string> } = {},
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port, path, method: options.method ?? "GET", headers: options.headers },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on("data", (chunk: Buffer) => chunks.push(chunk))
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }))
+        res.on("error", reject)
+      },
+    )
+    req.on("error", reject)
+    req.end()
+  })
+}
+
+function openHttpStream(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; res: import("node:http").IncomingMessage }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, path, method: "GET", headers }, (res) => {
+      resolve({ status: res.statusCode ?? 0, headers: res.headers, res })
+    })
+    req.on("error", reject)
+    req.end()
+  })
+}
+
+async function setupServer(workspace: string, extra?: { tailnetName?: () => string | null }) {
   const store = new Store(":memory:")
   const started = startServer({
     store,
@@ -25,6 +60,7 @@ async function setupServer(workspace: string) {
     localSocket: null,
     tls: null,
     advertise: null,
+    tailnetName: extra?.tailnetName,
   })
   const origin = `http://127.0.0.1:${started.server.port}`
   const pairRes = await fetch(`${origin}/v1/pair`, {
@@ -46,7 +82,7 @@ afterEach(() => {
   }
 })
 
-describe("LAN HTTP Range file streaming endpoint", () => {
+describe("direct HTTP Range file streaming endpoint", () => {
   test("HEAD, full GET, single-range 206, suffix range, multi-chunk stream, and 416", async () => {
     const workspace = makeTempDir("rudder-http-range-ws-")
     const data = new Uint8Array(1_200_000)
@@ -179,7 +215,7 @@ describe("LAN HTTP Range file streaming endpoint", () => {
     }
   })
 
-  test("enforces auth, watch denial, path confinement, and non-LAN helper", async () => {
+  test("enforces auth, watch denial, and path confinement", async () => {
     const workspace = makeTempDir("rudder-http-range-sec-")
     const outside = makeTempDir("rudder-http-range-outside-")
     const secretFile = join(outside, "secret.txt")
@@ -230,12 +266,6 @@ describe("LAN HTTP Range file streaming endpoint", () => {
         expect([bad, res.status]).toEqual([bad, 403])
         expect(res.headers.get("x-rudder-file-route")).toBe("1")
       }
-
-      // LAN IP classification: Tailscale CGNAT and public IPs are denied.
-      expect(isLanRemoteAddress("127.0.0.1")).toBe(true)
-      expect(isLanRemoteAddress("192.168.1.42")).toBe(true)
-      expect(isLanRemoteAddress("100.64.0.1")).toBe(false)
-      expect(isLanRemoteAddress("8.8.8.8")).toBe(false)
     } finally {
       started.server.stop(true)
       store.close()
@@ -424,10 +454,139 @@ describe("LAN HTTP Range file streaming endpoint", () => {
     }
   })
 
-  test("workspace /v1/fs/file refuses non-LAN remote addresses with 403 lan_required", () => {
-    // Also verify helper rejects public IP addresses used by /v1/fs/file handler.
-    expect(isLanRemoteAddress("203.0.113.10")).toBe(false)
-    expect(isLanRemoteAddress("127.0.0.1")).toBe(true)
+  test("direct /v1/sessions/:id/file and /v1/fs/file allow tailnet Host while keeping hostGuard, auth, watch, path, and revocation checks", async () => {
+    const workspace = makeTempDir("rudder-direct-tailnet-ws-")
+    const outside = makeTempDir("rudder-direct-tailnet-outside-")
+    const data = new Uint8Array(4 * 1024 * 1024)
+    for (let i = 0; i < data.length; i += 1) data[i] = (i * 13 + 7) & 0xff
+    writeFileSync(join(workspace, "clip.mp4"), data)
+    writeFileSync(join(outside, "secret.mp4"), "top-secret")
+
+    const tailnetHost = "mac-studio.tailxxxx.ts.net"
+    const { store, started, sessionKey, sessionId } = await setupServer(workspace, {
+      tailnetName: () => tailnetHost,
+    })
+    const port = started.server.port!
+    const requestIpSpy = spyOn(started.server, "requestIP").mockReturnValue({
+      address: "100.64.0.1",
+      family: "IPv4",
+      port: 54321,
+    })
+    try {
+      const watchKey = "v".repeat(48)
+      store.putDevice({
+        id: "watch-tailnet-1",
+        session_key: watchKey,
+        name: "Watch",
+        created_at: Date.now(),
+        push_token: null,
+        kind: "watch",
+      })
+      const routes = [
+        `/v1/sessions/${encodeURIComponent(sessionId)}/file`,
+        "/v1/fs/file",
+      ] as const
+      const tailnetHeaders = { host: tailnetHost, authorization: `Bearer ${sessionKey}` }
+
+      for (const route of routes) {
+        const filePath = `${route}?path=${encodeURIComponent("clip.mp4")}`
+        const head = await sendHttp(port, filePath, { method: "HEAD", headers: tailnetHeaders })
+        expect([route, "HEAD", head.status]).toEqual([route, "HEAD", 200])
+        expect(head.headers["x-rudder-file-route"]).toBe("1")
+        expect(head.headers["content-length"]).toBe(String(data.length))
+
+        const full = await sendHttp(port, filePath, { headers: tailnetHeaders })
+        expect([route, "GET", full.status]).toEqual([route, "GET", 200])
+        expect(full.headers["x-rudder-file-route"]).toBe("1")
+        expect(full.body.byteLength).toBe(data.length)
+
+        const range = await sendHttp(port, filePath, {
+          headers: { ...tailnetHeaders, range: "bytes=16-63" },
+        })
+        expect([route, "RANGE", range.status]).toEqual([route, "RANGE", 206])
+        expect(range.headers["x-rudder-file-route"]).toBe("1")
+        expect(range.headers["content-range"]).toBe(`bytes 16-63/${data.length}`)
+        expect(new Uint8Array(range.body)).toEqual(data.subarray(16, 64))
+
+        // hostGuard rejects unknown Host with 403.
+        const badHost = await sendHttp(port, filePath, {
+          headers: { host: "evil.example", authorization: `Bearer ${sessionKey}` },
+        })
+        expect([route, "badHost", badHost.status]).toEqual([route, "badHost", 403])
+
+        // Missing or invalid Bearer token returns 401.
+        const noAuth = await sendHttp(port, filePath, { headers: { host: tailnetHost } })
+        expect([route, "noAuth", noAuth.status]).toEqual([route, "noAuth", 401])
+        const badAuth = await sendHttp(port, filePath, {
+          headers: { host: tailnetHost, authorization: "Bearer invalid-key" },
+        })
+        expect([route, "badAuth", badAuth.status]).toEqual([route, "badAuth", 401])
+
+        // Watch key is forbidden with 403.
+        const watchRes = await sendHttp(port, filePath, {
+          headers: { host: tailnetHost, authorization: `Bearer ${watchKey}` },
+        })
+        expect([route, "watch", watchRes.status]).toEqual([route, "watch", 403])
+
+        // Path traversal is forbidden with 403.
+        const escapeRes = await sendHttp(port, `${route}?path=${encodeURIComponent(`../${basename(outside)}/secret.mp4`)}`, {
+          headers: tailnetHeaders,
+        })
+        expect([route, "escape", escapeRes.status]).toEqual([route, "escape", 403])
+      }
+
+      // Revoking a device mid-stream aborts active streams on both routes.
+      for (const route of routes) {
+        const pairRes = await fetch(`http://127.0.0.1:${port}/v1/pair`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: started.pairLink().token, name: `Revoke-${route}` }),
+        })
+        const { sessionKey: streamKey } = (await pairRes.json()) as { sessionKey: string }
+        const device = store.deviceByKey(streamKey)!
+        const { status, res } = await openHttpStream(port, `${route}?path=${encodeURIComponent("clip.mp4")}`, {
+          host: tailnetHost,
+          authorization: `Bearer ${streamKey}`,
+        })
+        expect([route, "streamStatus", status]).toEqual([route, "streamStatus", 200])
+
+        let received = 0
+        let failed = false
+        let revoked = false
+        let revokePromise: Promise<unknown> | null = null
+        await new Promise<void>((resolve) => {
+          res.on("data", (chunk: Buffer) => {
+            received += chunk.byteLength
+            if (!revoked) {
+              revoked = true
+              res.pause()
+              revokePromise = started.service
+                .invoke("device.revoke", { id: device.id }, `rev-${route}`, { deviceKey: streamKey })
+                .finally(() => {
+                  res.resume()
+                })
+            }
+          })
+          res.on("error", () => {
+            failed = true
+            resolve()
+          })
+          res.on("close", () => resolve())
+          res.on("end", () => resolve())
+        })
+        expect(revoked).toBe(true)
+        await revokePromise
+        expect(failed || received < data.byteLength).toBe(true)
+        const afterRevoke = await sendHttp(port, `${route}?path=${encodeURIComponent("clip.mp4")}`, {
+          headers: { host: tailnetHost, authorization: `Bearer ${streamKey}` },
+        })
+        expect([route, "afterRevoke", afterRevoke.status]).toEqual([route, "afterRevoke", 401])
+      }
+    } finally {
+      requestIpSpy.mockRestore()
+      started.server.stop(true)
+      store.close()
+    }
   })
 
   test("workspace /v1/fs/file streams verified external files and blocks unsafe external paths", async () => {

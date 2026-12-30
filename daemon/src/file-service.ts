@@ -796,7 +796,7 @@ export class FileService {
     })
   }
 
-  /** Opens a verified plain file handle for LAN-only HTTP Range streaming without loading it into RAM. */
+  /** Opens a verified plain file handle for direct-connection HTTP Range streaming without loading it into RAM. */
   async openStream(located: Located): Promise<{
     handle: FileHandle
     size: number
@@ -1599,7 +1599,7 @@ export type OpenedLanFile = {
 }
 
 /**
- * Opens a regular workspace or verified external local file for LAN-only HTTP Range streaming (`/v1/fs/file`).
+ * Opens a regular workspace or verified external local file for direct-connection HTTP Range streaming (`/v1/fs/file`).
  * Uses `resolveFsFileAsync`: relative/in-workspace paths keep `resolveSafeAsync` confinement, while explicit absolute
  * external paths reject protected, sensitive, hidden, symlinked, non-regular, and hard-linked targets.
  */

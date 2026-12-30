@@ -11,6 +11,9 @@ describe("test-only version switches", () => {
     expect(appVersion({ RUDDER_TLS: "0", RUDDER_TEST_VERSION: "2.0.0" }, "9.9.9")).toBe("2.0.0")
     expect(appVersion({ RUDDER_TEST_VERSION: "2.0.0" }, undefined)).toBe(RELEASE_VERSION)
   })
+  test("release version is bumped past 1.1.0", () => {
+    expect(RELEASE_VERSION).toBe("1.1.1")
+  })
   test("crash switch matches only its own version", () => {
     expect(crashOnStartRequested({ RUDDER_TLS: "0", RUDDER_TEST_CRASH_ON_START: "1.3.0" }, "1.3.0")).toBe(true)
     expect(crashOnStartRequested({ RUDDER_TLS: "0", RUDDER_TEST_CRASH_ON_START: "1.3.0" }, "1.2.0")).toBe(false)

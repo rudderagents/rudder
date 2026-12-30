@@ -61,45 +61,6 @@ import { warmProtectedRoots } from "./workspace"
 import { decodeBinaryFrame, encodeBinaryFrame, isBinaryFrame, takeBinaryPayload } from "./binary-frame"
 import { type HostCandidate, advertisedHost, helloHosts, hostCandidates, linkHosts, type TlsMaterial } from "./tls"
 
-export function isLanRemoteAddress(address: string | null | undefined): boolean {
-  if (!address) return false
-  const trimmed = address.trim()
-  if (!trimmed) return false
-  const zoneCut = trimmed.indexOf("%")
-  const noZone = zoneCut >= 0 ? trimmed.slice(0, zoneCut) : trimmed
-  const lower = noZone.toLowerCase()
-  const ipv4Candidate = lower.startsWith("::ffff:") ? lower.slice(7) : lower
-  const octets = ipv4Candidate.split(".")
-  if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
-    const nums = octets.map((part) => Number(part))
-    if (nums.some((n) => n < 0 || n > 255)) return false
-    const [a, b] = nums as [number, number, number, number]
-    if (a === 127 || a === 10) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 192 && b === 168) return true
-    if (a === 169 && b === 254) return true
-    // Tailscale CGNAT (100.64.0.0/10) and all public IPv4 addresses are not LAN.
-    return false
-  }
-  if (lower === "::1") return true
-  if (!lower.includes(":")) return false
-  const firstSep = lower.indexOf(":")
-  const firstRaw = firstSep >= 0 ? lower.slice(0, firstSep) : lower
-  if (!/^[0-9a-f]{1,4}$/.test(firstRaw)) return false
-  const first = Number.parseInt(firstRaw, 16)
-  // Link-local fe80::/10.
-  if (first >= 0xfe80 && first <= 0xfebf) return true
-  // ULA fc00::/7, excluding Tailscale's fd7a:115c:a1e0::/48 range.
-  if (first >= 0xfc00 && first <= 0xfdff) {
-    const parts = lower.split(":")
-    const h1 = parts[1] && /^[0-9a-f]{1,4}$/.test(parts[1]) ? Number.parseInt(parts[1], 16) : -1
-    const h2 = parts[2] && /^[0-9a-f]{1,4}$/.test(parts[2]) ? Number.parseInt(parts[2], 16) : -1
-    if (first === 0xfd7a && h1 === 0x115c && h2 === 0xa1e0) return false
-    return true
-  }
-  return false
-}
-
 export type ServerOptions = {
   store: Store
   /** This computer joined a Rudder account (`rudder login`): poll its mailbox for join requests and its device list (`fetch` fakes the service in tests). */
@@ -1040,11 +1001,10 @@ export function startServer(options: ServerOptions) {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return new Response(null, { status: 405, headers: { ...LAN_FILE_ROUTE_HEADER, allow: "GET, HEAD" } })
         }
-        const isLan = isLanRemoteAddress(serverRef.requestIP(request)?.address)
         return fileHttp(
           request,
           (access, deviceKey) =>
-            handleLanFile(request, lanFile[1]!, url.searchParams, isLan, service, access, {
+            handleLanFile(request, lanFile[1]!, url.searchParams, service, access, {
               setTimeout: (seconds) => serverRef.timeout(request, seconds),
               registerStream: (abort) => registerDeviceStream(deviceKey, abort),
             }),
@@ -1055,11 +1015,10 @@ export function startServer(options: ServerOptions) {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return new Response(null, { status: 405, headers: { ...LAN_FILE_ROUTE_HEADER, allow: "GET, HEAD" } })
         }
-        const isLan = isLanRemoteAddress(serverRef.requestIP(request)?.address)
         return fileHttp(
           request,
           (access, deviceKey) =>
-            handleWorkspaceLanFile(request, url.searchParams, isLan, options.workspaceRoot, access, {
+            handleWorkspaceLanFile(request, url.searchParams, options.workspaceRoot, access, {
               setTimeout: (seconds) => serverRef.timeout(request, seconds),
               registerStream: (abort) => registerDeviceStream(deviceKey, abort),
             }),
@@ -1092,7 +1051,6 @@ export function startServer(options: ServerOptions) {
             tier: null,
             pairing: false,
             chunked: request.headers.get("x-rudder-chunks") === "1",
-            lan: isLanRemoteAddress(serverRef.requestIP(request)?.address),
           },
         })
         if (!upgraded) return new Response("upgrade failed", { status: 500 })
@@ -2029,7 +1987,7 @@ export function startServer(options: ServerOptions) {
     if (!stillPaired()) return
     if (frame.method.startsWith("file.") || frame.method.startsWith("attachment.") || frame.method === "turn.preview" || frame.method === "preview.fetch" || frame.method === "preview.fetch.chunk") {
       const preferBinary = Boolean(conn.data.binaryFrames)
-      const lan = conn.data.via === "direct" && conn.data.lan === true
+      const lan = conn.data.via === "direct"
       const result = await withFileAccess(deviceKey, (fileAccess) =>
         service.invoke(frame.method!, params, frame.id, {
           deviceKey,
@@ -2822,18 +2780,14 @@ function lanFileErrorResponse(error: unknown): Response {
   }
 }
 
-/** `GET`/`HEAD /v1/fs/file?path=...`: LAN-only authenticated HTTP Range streaming for workspace files. */
+/** `GET`/`HEAD /v1/fs/file?path=...`: direct-connection authenticated HTTP Range streaming for workspace files. */
 async function handleWorkspaceLanFile(
   request: Request,
   query: URLSearchParams,
-  isLan: boolean,
   workspaceRoot: string | undefined,
   access: FileAccess,
   streamHooks: { setTimeout: (seconds: number) => void; registerStream: (abort: () => void) => () => void },
 ): Promise<Response> {
-  if (!isLan) {
-    return lanFileJson({ error: "LAN connection required", code: "lan_required" }, 403)
-  }
   streamHooks.setTimeout(120)
   const path = query.get("path")
   if (!path) {
@@ -2848,19 +2802,15 @@ async function handleWorkspaceLanFile(
   return streamOpenedLanFile(request, opened, access, streamHooks)
 }
 
-/** `GET`/`HEAD /v1/sessions/:id/file`: LAN-only authenticated HTTP Range streaming for large files and videos. */
+/** `GET`/`HEAD /v1/sessions/:id/file`: direct-connection authenticated HTTP Range streaming for large files and videos. */
 async function handleLanFile(
   request: Request,
   rawSessionId: string,
   query: URLSearchParams,
-  isLan: boolean,
   service: SessionService,
   access: FileAccess,
   streamHooks: { setTimeout: (seconds: number) => void; registerStream: (abort: () => void) => () => void },
 ): Promise<Response> {
-  if (!isLan) {
-    return lanFileJson({ error: "LAN connection required", code: "lan_required" }, 403)
-  }
   streamHooks.setTimeout(120)
   const [sessionId] = decodeSegments(rawSessionId) ?? []
   if (sessionId === undefined) {

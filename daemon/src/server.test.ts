@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, truncateSync, unlinkSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { generateKeyPairSync } from "node:crypto"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -16,7 +16,7 @@ import { Reassembler } from "./relay/frame"
 import { identityFrom } from "./relay/identity"
 import { eventFrame, invokeFrame, type Frame } from "./protocol"
 import { PushNotifier } from "./push"
-import { isLanRemoteAddress, startServer } from "./server"
+import { startServer } from "./server"
 import * as wsSend from "./ws-send"
 import { Store } from "./store"
 import { ensureTlsMaterial } from "./tls"
@@ -2220,33 +2220,119 @@ describe("task D4: pairing window & introduction token lifecycle", () => {
       store.db.close()
     }
   })
+})
 
-  test("isLanRemoteAddress recognizes loopback, RFC 1918, link-local, and non-Tailscale ULA while rejecting Tailscale and public IPs", () => {
-    for (const addr of [
-      "127.0.0.1",
-      "192.168.1.5",
-      "10.0.0.2",
-      "172.20.0.5",
-      "::ffff:192.168.1.5",
-      "::1",
-      "fe80::1%en0",
-      "fd12:3456::1",
-    ]) {
-      expect(isLanRemoteAddress(addr)).toBe(true)
-    }
-    for (const addr of [
-      "100.64.0.1",
-      "100.100.100.100",
-      "::ffff:100.64.0.1",
-      "fd7a:115c:a1e0::1",
-      "FD7A:115C:A1E0:0000::1",
-      "8.8.8.8",
-      "2001:db8::1",
-      null,
-      undefined,
-      "",
-    ]) {
-      expect(isLanRemoteAddress(addr)).toBe(false)
+describe("direct vs relay file RPC limits", () => {
+  test("file RPC unlimited flag follows conn.data.via === direct rather than client IP", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-ws-unlimited-"))
+    const workspace = join(dir, "ws")
+    const external = join(dir, "ext")
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(external, { recursive: true })
+    const over50Mb = 52 * 1024 * 1024
+    const png1x1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "base64")
+    const bigPng = join(external, "big.png")
+    writeFileSync(bigPng, png1x1)
+    truncateSync(bigPng, over50Mb)
+    const bigVideo = join(workspace, "big.mp4")
+    writeFileSync(bigVideo, Buffer.alloc(64))
+    truncateSync(bigVideo, over50Mb)
+
+    const store = new Store(":memory:")
+    const fakeRelay = startFakeRelay()
+    const relayId = identityFrom(generateKeyPairSync("ed25519").privateKey)
+    const tailnetHost = "mac-studio.tailxxxx.ts.net"
+    const started = startServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      adapter: createFakeAdapter(),
+      workspaceRoot: workspace,
+      localSocket: null,
+      tls: null,
+      advertise: null,
+      tailnetName: () => tailnetHost,
+      relay: { bases: [fakeRelay.url], identity: relayId, minBackoffMs: 10, maxBackoffMs: 50 },
+    })
+    const requestIpSpy = spyOn(started.server, "requestIP").mockReturnValue({
+      address: "100.64.0.1",
+      family: "IPv4",
+      port: 54321,
+    })
+    let directWs: WebSocket | null = null
+    let relayClient: ReturnType<typeof relayPhone> | null = null
+    try {
+      const deadline = Date.now() + 3000
+      while (!started.relayLinks().every((link) => link.state === "connected")) {
+        if (Date.now() > deadline) throw new Error("timed out waiting for relay link")
+        await Bun.sleep(5)
+      }
+      const created = await started.service.invoke("session.create", { title: "unlimited-test" }, "c1")
+      const sessionId = (created.result as { session: { id: string } }).session.id
+      store.patchSession(sessionId, { cwd: workspace })
+
+      const paired = pairDevice(store, "TailnetClient")
+      const port = started.server.port!
+      directWs = new WebSocket(`ws://127.0.0.1:${port}/v1/ws`, {
+        headers: {
+          host: tailnetHost,
+          authorization: `Bearer ${paired.sessionKey}`,
+        },
+      } as never)
+      await new Promise<void>((resolve, reject) => {
+        directWs!.addEventListener("open", () => resolve())
+        directWs!.addEventListener("error", () => reject(new Error("direct ws error")))
+      })
+      const waiting = new Map<string, (frame: Record<string, unknown>) => void>()
+      directWs.addEventListener("message", (event) => {
+        const frame = JSON.parse(String(event.data)) as Record<string, unknown>
+        const id = String(frame.id)
+        const resolve = waiting.get(id)
+        if (resolve) {
+          waiting.delete(id)
+          resolve(frame)
+        }
+      })
+      const callDirect = (method: string, params: Record<string, unknown>) => {
+        const id = crypto.randomUUID()
+        return new Promise<Record<string, unknown>>((resolve) => {
+          waiting.set(id, resolve)
+          directWs!.send(JSON.stringify(invokeFrame(id, method, params)))
+        })
+      }
+
+      // Direct WS with Tailscale Host and CGNAT peer IP gets unlimited = true.
+      const directStat = await callDirect("file.stat", { sessionId, path: bigPng })
+      expect(directStat.type).toBe("result")
+      expect((directStat.result as { size?: number }).size).toBe(over50Mb)
+      const directGet = await callDirect("file.get", { sessionId, path: "big.mp4", offset: 0, length: 16 })
+      expect(directGet.type).toBe("result")
+
+      // Relay WS keeps unlimited = false for the exact same >50 MB files.
+      const relayPaired = pairDevice(store, "RelayClient")
+      relayClient = relayPhone({
+        relayUrl: fakeRelay.url,
+        slotId: relayId.slotId,
+        deviceId: relayPaired.deviceId,
+        sessionKey: relayPaired.sessionKey,
+      })
+      await relayClient.ready
+      const relayStat = await relayClient.call("file.stat", { sessionId, path: bigPng })
+      expect(relayStat.type).toBe("error")
+      expect((relayStat.error as { code?: string }).code).toBe("too_large")
+      const relayGet = await relayClient.call("file.get", { sessionId, path: "big.mp4", offset: 0, length: 16 })
+      expect(relayGet.type).toBe("error")
+      expect((relayGet.error as { code?: string }).code).toBe("too_large")
+    } finally {
+      directWs?.close()
+      relayClient?.close()
+      requestIpSpy.mockRestore()
+      started.stopRelay()
+      started.server.stop(true)
+      await started.service.shutdown()
+      fakeRelay.stop()
+      store.db.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
