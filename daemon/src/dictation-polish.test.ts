@@ -3,7 +3,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
 import { createFakeAdapter } from "./adapter/fake"
-import { DictationPolishService, type FetchLike, isLocalBaseUrl, normalizeBaseUrl, redactApiKey } from "./dictation-polish"
+import { DictationPolishService, type FetchLike, isLocalBaseUrl, isRestrictedRemotePolishBaseUrl, normalizeBaseUrl, redactApiKey } from "./dictation-polish"
+import { pairDevice, selfPair } from "./pair"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
 import { Store } from "./store"
@@ -398,4 +399,53 @@ test("loopback providers on different ports receive only their own credential", 
   } finally {
     for (const server of servers) server.stop(true)
   }
+})
+
+test("blocks self/sensitive loopback ports, redacts upstream error bodies, and gates remote private endpoints", async () => {
+  const service = new DictationPolishService({
+    dataDir: null,
+    selfPorts: new Set([7749]),
+    fetchImpl: async () => new Response("secret internal banner", { status: 500 }),
+  })
+  await expect(service.setConfig({ baseUrl: "http://127.0.0.1:7749/v1" })).rejects.toThrow(/rudderd/)
+  await expect(service.setConfig({ baseUrl: "http://localhost.:7749/v1" })).rejects.toThrow(/rudderd/)
+  await expect(service.setConfig({ baseUrl: "http://[::ffff:127.0.0.1]:7749/v1" })).rejects.toThrow(/rudderd/)
+  await expect(service.listModels({ baseUrl: "http://127.0.0.1:6379/v1" })).rejects.toThrow(/restricted local port/)
+  await expect(service.testConnection({ baseUrl: "http://127.0.0.1:9222/v1", model: "m" })).rejects.toThrow(/restricted local port/)
+
+  const failed = await service.listModels({ baseUrl: "http://127.0.0.1:11434/v1" })
+  expect(failed.ok).toBe(false)
+  expect(failed.detail).toBeUndefined()
+
+  expect(isLocalBaseUrl("http://localhost.:7749/v1")).toBe(true)
+  expect(isLocalBaseUrl("http://[::ffff:127.0.0.1]:7749/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("http://localhost.:7749/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("http://[::ffff:127.0.0.1]:7749/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("http://[::ffff:192.168.1.5]/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("http://127.0.0.1:11434/v1")).toBe(false)
+  expect(isRestrictedRemotePolishBaseUrl("http://127.0.0.1:1234/v1")).toBe(false)
+  expect(isRestrictedRemotePolishBaseUrl("http://127.0.0.1:8080/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("https://192.168.1.5/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("https://100.64.0.1/v1")).toBe(true)
+  expect(isRestrictedRemotePolishBaseUrl("https://api.openai.com/v1")).toBe(false)
+
+  const store = new Store(":memory:")
+  const phone = pairDevice(store, "iPhone")
+  const mac = selfPair(store, "Mac")
+  const rpc = new SessionService(store, createFakeAdapter(), () => {}, {
+    dictationPolishDir: null,
+    dictationPolishFetch: async () => jsonResponse({ data: [] }),
+    previewSelfPorts: new Set([7749]),
+  })
+  const deniedSet = await rpc.invoke("dictation.polish.set", { baseUrl: "https://192.168.1.10/v1" }, "p1", { deviceKey: phone.sessionKey })
+  expect(deniedSet).toMatchObject({ type: "error", error: { code: "forbidden" } })
+  const deniedModels = await rpc.invoke("dictation.polish.models", { baseUrl: "http://127.0.0.1:8080/v1" }, "p2", { deviceKey: phone.sessionKey })
+  expect(deniedModels).toMatchObject({ type: "error", error: { code: "forbidden" } })
+  const deniedTest = await rpc.invoke("dictation.polish.test", { baseUrl: "http://127.0.0.1:8080/v1", model: "m" }, "p3", { deviceKey: phone.sessionKey })
+  expect(deniedTest).toMatchObject({ type: "error", error: { code: "forbidden" } })
+
+  const allowedMac = await rpc.invoke("dictation.polish.models", { baseUrl: "http://127.0.0.1:8080/v1" }, "m1", { deviceKey: mac.sessionKey })
+  expect(allowedMac.type).toBe("result")
+  const allowedPhoneOllama = await rpc.invoke("dictation.polish.models", { baseUrl: "http://127.0.0.1:11434/v1" }, "p4", { deviceKey: phone.sessionKey })
+  expect(allowedPhoneOllama.type).toBe("result")
 })

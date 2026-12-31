@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { access, chmod, lstat, mkdir, readdir, rename, rm, statfs } from "node:fs/promises"
 import { constants } from "node:fs"
 import { open } from "node:fs/promises"
-import { join } from "node:path"
+import { join, win32 } from "node:path"
 import type { TerminalLocale } from "../../qr"
 import { installChannel, upgradeCommand } from "../../update-check"
 import { expectedTeamId, WINDOWS_PUBLISHER_THUMBPRINTS } from "../keys"
@@ -186,8 +186,10 @@ export function createLauncherChannel(ctx: ChannelContext, store: RuntimeStore, 
       return
     }
     if (platform === "win32" && WINDOWS_PUBLISHER_THUMBPRINTS.length > 0) {
+      const systemRoot = ctx.env.SystemRoot || ctx.env.WINDIR || "C:\\Windows"
+      const powershell = win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
       const script = "$s = Get-AuthenticodeSignature -LiteralPath $env:RUDDER_VERIFY_PATH; if ($s.Status -ne 'Valid') { exit 1 }; Write-Output $s.SignerCertificate.Thumbprint"
-      const out = await ctx.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], {
+      const out = await ctx.spawn([powershell, "-NoProfile", "-NonInteractive", "-Command", script], {
         env: { ...env, RUDDER_VERIFY_PATH: bin },
         timeoutMs: SIGN_TIMEOUT_MS,
         signal,

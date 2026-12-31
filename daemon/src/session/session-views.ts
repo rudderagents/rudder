@@ -28,7 +28,7 @@ import {
   lastTurnPublic,
   turnPublic,
 } from "../store"
-import { SKILLS, WORKSPACE_ROOT } from "../workspace"
+import { SKILLS } from "../workspace"
 import { sessionResolved } from "./effective-settings"
 
 export async function hello(this: SessionServiceHost, deviceKey?: string) {
@@ -90,7 +90,7 @@ export function machine(this: SessionServiceHost) {
   const identity = this.hooks.machineIdentity?.()
   return {
     name: this.machineName(),
-    cwd: WORKSPACE_ROOT,
+    cwd: this.workspaceRoot(),
     home: homedir(),
     platform: this.hooks.platform ?? process.platform,
     ...(identity?.model ? { model: identity.model } : {}),

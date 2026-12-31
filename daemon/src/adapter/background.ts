@@ -1,4 +1,3 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs"
 import { open } from "node:fs/promises"
 import type { AgentEvent, BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus } from "./types"
 
@@ -162,31 +161,6 @@ export async function subagentResultAsync(path: string): Promise<string | undefi
       tail = buffer.subarray(0, bytesRead).toString("utf8")
     } finally {
       await handle.close()
-    }
-  } catch {
-    return undefined
-  }
-  return parseSubagentResult(tail, size)
-}
-
-/**
- * A finished subagent's last words. Claude Code's task_notification `output_file` for an Agent is the subagent's own
- * transcript (JSONL): its last assistant text is the result the parent agent reads. Only the tail is read.
- */
-export function subagentResult(path: string): string | undefined {
-  if (!path) return undefined
-  let tail: string
-  let size = 0
-  try {
-    const fd = openSync(path, "r")
-    try {
-      size = fstatSync(fd).size
-      const length = Math.min(size, SUBAGENT_TAIL_BYTES)
-      const buffer = Buffer.allocUnsafe(length)
-      const bytesRead = readSync(fd, buffer, 0, length, size - length)
-      tail = buffer.subarray(0, bytesRead).toString("utf8")
-    } finally {
-      closeSync(fd)
     }
   } catch {
     return undefined

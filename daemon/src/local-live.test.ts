@@ -96,6 +96,7 @@ test("pairingClosesTheWindow", async () => {
   expect(opened?.body).toMatchObject({ open: true, opener: "terminal" })
   const paired = await fetch(`http://127.0.0.1:${port}/v1/pair`, {
     method: "POST",
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({ token: currentPairingToken(store).token, name: "iPhone" }),
   })
   expect(paired.status).toBe(200)

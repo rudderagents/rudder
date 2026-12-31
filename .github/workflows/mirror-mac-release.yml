@@ -68,14 +68,14 @@ jobs:
           printf '%s  %s\n' "$EXPECTED_SHA256" "$ASSET_NAME" > SHA256SUMS
           sha256sum -c SHA256SUMS
 
-          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -n 1)"
+          release_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -n 1)"
           if [ -z "$release_id" ]; then
             echo "Release with tag '$TAG' not found in $GITHUB_REPOSITORY" >&2
             exit 1
           fi
           echo "Found release id $release_id for tag $TAG"
 
-          asset_ids="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" --jq ".[] | select(.name==\"$ASSET_NAME\" or .name==\"SHA256SUMS\") | .id")"
+          asset_ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" --jq ".[] | select(.name==\"$ASSET_NAME\" or .name==\"SHA256SUMS\") | .id")"
           for id in $asset_ids; do
             echo "Deleting existing asset $id"
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"

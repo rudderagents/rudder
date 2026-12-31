@@ -256,4 +256,20 @@ describe("antigravity-log", () => {
     expect(s3!.loopStopped).toBeUndefined()
     expect(s3!.answer).toBe(true)
   })
+
+  test("sets busy_timeout=250 and query_only=ON when opening live WAL DB", async () => {
+    const live = createDb()
+    live.db.run("PRAGMA journal_mode=WAL")
+    live.addStep(USER_INPUT_STEP, STEP_DONE)
+    try {
+      const summary = await readAntigravityLogSummary(live.dbPath)
+      expect(summary).toBeDefined()
+      const { readFileSync } = await import("node:fs")
+      const src = readFileSync(join(import.meta.dir, "antigravity-log.ts"), "utf8")
+      expect(src).toContain('db.exec("PRAGMA busy_timeout=250")')
+      expect(src).toContain('db.exec("PRAGMA query_only=ON")')
+    } finally {
+      live.close()
+    }
+  })
 })

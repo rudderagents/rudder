@@ -15,7 +15,7 @@ import type { PairEvent } from "./pair-events"
 import { PairEventPrinter, pairBanner, runningLine, terminalLocale } from "./qr"
 import { RelayDirectory } from "./relay/directory"
 import { loadRelayIdentity } from "./relay/identity"
-import { readRelayMode, writeRelayMode } from "./relay/mode"
+import { applyRelayRuntimeMode, readRelayMode, writeRelayMode } from "./relay/mode"
 import type { RelayLinkState } from "./relay/link"
 import { flushRelayStates, writeRelayState } from "./relay/state"
 import { startServer } from "./server"
@@ -183,7 +183,10 @@ applyRelayMode = (mode) => {
     relayDirectory?.stop()
     relayDirectory = null
     relayIdentity = null
-    started.setRelay(null)
+    applyRelayRuntimeMode("off", started, {
+      onState: () => {},
+      onUpgradeRequired: () => {},
+    })
     relayStates.clear()
     saveRelayState()
     return { mode, bases: [] }
@@ -198,15 +201,14 @@ applyRelayMode = (mode) => {
     })
     relayDirectory.start()
   }
-  const nextBases = relayDirectory.bases
-  started.setRelay({
-    bases: nextBases,
-    discovered: true,
+  const nextBases = applyRelayRuntimeMode("on", started, {
     identity,
+    bases: relayDirectory.bases,
     onState: (base, state) => {
       relayStates.set(base, { state, since: Date.now() })
       saveRelayState()
     },
+    onUpgradeRequired: () => onRelayUpgradeRequired(),
   })
   saveRelayState()
   console.log(`rudderd: relay on, slot ${identity.slotId} via ${nextBases.join(", ")}`)

@@ -156,7 +156,7 @@ describe("upload, send, delete", () => {
     origin = `http://127.0.0.1:${started.server.port}`
     const info = started.pairLink()
     const paired = (await (
-      await fetch(`${origin}/v1/pair`, { method: "POST", body: JSON.stringify({ token: info.token, name: "t" }) })
+      await fetch(`${origin}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: info.token, name: "t" }) })
     ).json()) as { sessionKey: string }
     key = paired.sessionKey
   })

@@ -603,3 +603,64 @@ test("replacingAnExpiredAttemptSaysExpired", async () => {
     b.stop()
   }
 })
+
+test("rejects cross-origin, non-JSON pairing POSTs and malformed bracketed Host headers", async () => {
+  const b = boot(false)
+  try {
+    b.started.pairWindow.open("terminal")
+    const origin = `http://127.0.0.1:${b.started.server.port}`
+
+    for (const route of ["/v1/pair", "/v1/pair/code/start", "/v1/pair/code/cancel"]) {
+      const withOrigin = await fetch(`${origin}${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://evil.example" },
+        body: JSON.stringify({ deviceName: "attacker" }),
+      })
+      expect(withOrigin.status).toBe(403)
+
+      const withCrossSite = await fetch(`${origin}${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "sec-fetch-site": "cross-site" },
+        body: JSON.stringify({ deviceName: "attacker" }),
+      })
+      expect(withCrossSite.status).toBe(403)
+
+      const withSameSite = await fetch(`${origin}${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "sec-fetch-site": "same-site" },
+        body: JSON.stringify({ deviceName: "attacker" }),
+      })
+      expect(withSameSite.status).toBe(403)
+
+      const textPlain = await fetch(`${origin}${route}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ deviceName: "attacker" }),
+      })
+      expect(textPlain.status).toBe(415)
+    }
+
+    // Raw TCP check: Bun's fetch may normalize Host headers, so verify hostOnly directly on the socket.
+    const badHostStatus = await new Promise<string>((resolve, reject) => {
+      Bun.connect({
+        hostname: "127.0.0.1",
+        port: b.started.server.port!,
+        socket: {
+          open(socket) {
+            socket.write("GET /health HTTP/1.1\r\nHost: [::1]evil.example\r\nConnection: close\r\n\r\n")
+          },
+          data(_socket, chunk) {
+            const firstLine = Buffer.from(chunk).toString("utf8").split("\r\n")[0] ?? ""
+            resolve(firstLine)
+          },
+          error(_socket, err) {
+            reject(err)
+          },
+        },
+      }).catch(reject)
+    })
+    expect(badHostStatus).toContain("403")
+  } finally {
+    b.stop()
+  }
+})

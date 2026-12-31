@@ -175,6 +175,10 @@ export async function readAntigravityLogSummary(
     let db: Database | undefined
     try {
       db = new Database(target, { readonly: true })
+      if (target === dbPath) {
+        db.exec("PRAGMA busy_timeout=250")
+        db.exec("PRAGMA query_only=ON")
+      }
       if (!db.query("SELECT 1 FROM pragma_table_info('steps') WHERE name = 'status'").get()) return undefined
       const lastRow = db.query("SELECT max(idx) AS idx FROM steps").get() as { idx?: unknown } | null
       const last = asFiniteNumber(lastRow?.idx) ?? -1

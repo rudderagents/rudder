@@ -6,7 +6,9 @@ import { describe, expect, test } from "bun:test"
 import { FAKE_SPEC } from "./adapter/fake"
 import type { AdapterRegistry } from "./adapter"
 import type { AgentAdapter, AgentModel, EffectiveReport } from "./adapter/types"
-import type { Frame } from "./protocol"
+import { pairDevice } from "./pair"
+import { invokeFrame, type Frame } from "./protocol"
+import { startServer } from "./server"
 import { SessionService } from "./session-service"
 import {
   type EffectiveDefault,
@@ -327,6 +329,50 @@ describe("models.list effective", () => {
     const h = harness(adapterWith())
     const hello = await h.service.invoke("hello", {}, "h")
     expect((hello.result as { features: string[] }).features).toContain("effectiveSettings")
+  })
+
+  test("server.ts WebSocket hello preserves effectiveSettings and compaction without enabling unrequested wire features", async () => {
+    const store = new Store(":memory:")
+    const paired = pairDevice(store, "iPhone")
+    const started = startServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      tls: null,
+      adapter: adapterWith(),
+    })
+    const ws = new WebSocket(`ws://127.0.0.1:${started.server.port}/v1/ws`, {
+      headers: { authorization: `Bearer ${paired.sessionKey}` },
+    } as never)
+    try {
+      const reply = await new Promise<Frame>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("hello timed out")), 5_000)
+        ws.addEventListener("open", () => {
+          ws.send(JSON.stringify(invokeFrame("h-ws", "hello", { features: ["open"] })))
+        })
+        ws.addEventListener("message", (event) => {
+          const frame = JSON.parse(String(event.data)) as Frame
+          if (frame.id === "h-ws") {
+            clearTimeout(timer)
+            resolve(frame)
+          }
+        })
+        ws.addEventListener("error", () => {
+          clearTimeout(timer)
+          reject(new Error("ws error"))
+        })
+      })
+      const features = (reply.result as { features: string[] }).features
+      expect(features).toContain("effectiveSettings")
+      expect(features).toContain("compaction")
+      expect(features).toContain("open")
+      expect(features).not.toContain("deflate")
+      expect(features).not.toContain("delta")
+      expect(features).not.toContain("muxLanes")
+    } finally {
+      ws.close()
+      started.server.stop(true)
+    }
   })
 })
 

@@ -949,6 +949,8 @@ export function startServer(options: ServerOptions) {
         return Response.json({ ok: true, version: APP_VERSION, protocol: PROTOCOL_VERSION, protocolMin: PROTOCOL_MIN, features: ["watch"], cards: { answerSpec: 1, replyCard: 1 } })
       }
       if (url.pathname === "/v1/pair" && request.method === "POST") {
+        const rejected = rejectCrossOriginOrNonJson(request)
+        if (rejected) return rejected
         return handlePair(request, store, pairingRotated, memberIfReadable, (name, via) => {
           if (via === "qr") {
             pairLobby.events.emit({ kind: "paired", device: printableName(name, "iPhone") })
@@ -972,6 +974,8 @@ export function startServer(options: ServerOptions) {
       }
       const codeRoute = /^\/v1\/pair\/code\/(start|exchange|finish|cancel)$/.exec(url.pathname)
       if (codeRoute && request.method === "POST") {
+        const rejected = rejectCrossOriginOrNonJson(request)
+        if (rejected) return rejected
         return handleCodeRoute(codeRoute[1] as CodeRoute, request)
       }
       const upload = /^\/v1\/sessions\/([^/]+)\/attachments$/.exec(url.pathname)
@@ -1807,12 +1811,17 @@ export function startServer(options: ServerOptions) {
       if (!stillPaired()) return
       if (result.type === "result") {
         const body = result.result as Record<string, unknown>
+        // Preserve service capability flags (e.g. effectiveSettings, compaction) alongside negotiated hub features;
+        // opt-in wire features (deflate, delta, muxLanes) only come from resume.result.features.
+        const bodyFeatures = Array.isArray(body.features) ? body.features.filter((f): f is string => typeof f === "string") : []
+        const hubFeatures = Array.isArray(resume.result.features) ? resume.result.features : []
         result.result = {
           ...body,
           hosts: currentHosts(),
           relay: relayInfo(ownId, conn),
           ...(joined ? { accountMemberId: joined.memberId } : {}),
           ...resume.result,
+          features: [...new Set([...bodyFeatures, ...hubFeatures])],
           protocol: PROTOCOL_VERSION,
           protocolMin: PROTOCOL_MIN,
           ...(service.directorySync ? { directoryEpoch: store.directoryEpoch(), projectionEpoch: service.projectionEpoch } : {}),
@@ -2589,6 +2598,21 @@ function codeFailure(failure: CodeFailure): Response {
   return Response.json({ error: failure.error, ...(failure.attemptsLeft !== undefined ? { attemptsLeft: failure.attemptsLeft } : {}) }, { status: failure.status })
 }
 
+function rejectCrossOriginOrNonJson(request: Request): Response | null {
+  if (request.headers.get("origin") !== null) {
+    return Response.json({ error: "cross-origin pairing request forbidden" }, { status: 403 })
+  }
+  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase()
+  if (fetchSite === "cross-site" || fetchSite === "same-site") {
+    return Response.json({ error: "cross-origin pairing request forbidden" }, { status: 403 })
+  }
+  const contentType = request.headers.get("content-type")?.trim().toLowerCase() ?? ""
+  if (!contentType.startsWith("application/json")) {
+    return Response.json({ error: "content-type must be application/json" }, { status: 415 })
+  }
+  return null
+}
+
 /** A JSON object body of at most `PAIR_BODY_LIMIT` bytes, or the response that refuses it. */
 async function readPairBody(request: Request): Promise<Record<string, unknown> | Response> {
   const tooBig = () => Response.json({ error: "pair request too large" }, { status: 413 })
@@ -3117,7 +3141,10 @@ function hostGuard(bindHost: string, publicHost: () => string, tailnetName: () =
 
 function hostOnly(header: string): string {
   const value = header.trim().toLowerCase()
-  if (value.startsWith("[")) return value.slice(1, value.indexOf("]") === -1 ? undefined : value.indexOf("]"))
+  if (value.startsWith("[")) {
+    const match = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value)
+    return match ? match[1]! : ""
+  }
   const colon = value.lastIndexOf(":")
   // One colon is host:port; more is a bare IPv6 address.
   return colon !== -1 && value.indexOf(":") === colon ? value.slice(0, colon) : value

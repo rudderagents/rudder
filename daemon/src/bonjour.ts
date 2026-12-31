@@ -31,7 +31,7 @@ export function instanceName(name: string): string {
 export function bonjourCommand(
   platform: NodeJS.Platform,
   ad: BonjourAd,
-  which: (bin: string) => string | null = (bin) => Bun.which(bin),
+  which: (bin: string) => string | null = (bin) => Bun.which(bin), // hotpath-lint: allow(no-sync-fs-hotpath) pairing-window-only avahi binary lookup on Linux
 ): string[] | null {
   const name = instanceName(ad.name)
   const txt = ["v=1", `w=${ad.txtId}`]

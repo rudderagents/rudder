@@ -1233,7 +1233,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     spec: options.spec,
     tracksGenerationSubmission: true,
     async detect() {
-      if (!Bun.which(command)) return unavailable(phoneCopy.commandMissing(command))
+      if (!resolvedBinaryCached(command)) return unavailable(phoneCopy.commandMissing(command))
       const found = { available: true }
       // A probe that fails or times out proves nothing: the agent stays available and a turn says why.
       const account = await fetchAccount().catch(() => undefined)
@@ -1344,7 +1344,7 @@ export function createClaudeAdapter(options: ClaudeAdapterOptions): AgentAdapter
     // The account's own windows from get_usage; a CLI without it falls back to the last rate_limit_event, with
     // empty windows until a turn on this computer reported one (the phone writes 「还没有数据」).
     async limits(opts?: QuotaReadOptions): Promise<AgentQuota | undefined> {
-      if (!Bun.which(command)) return undefined
+      if (!resolvedBinaryCached(command)) return undefined
       const result = await readUsage(opts?.force === true, opts?.noSpawn === true)
       if (result.kind === "ok") return result.value
       const current = nowFn()

@@ -22,7 +22,7 @@ import {
   removeAttachments,
   saveAttachment,
 } from "../attachments"
-import { resolveSafeAsync, WORKSPACE_ROOT } from "../workspace"
+import { resolveSafeAsync } from "../workspace"
 import { mapConcurrent } from "../worker-pool"
 import { forgetTurnPreviewCacheForSession } from "./history-rpc"
 import { clearActivityTimers } from "./activity"
@@ -242,7 +242,7 @@ export async function createSession(this: SessionServiceHost, params: Record<str
   }
   const agent = typeof params.agent === "string" && params.agent ? params.agent : "claude"
   if (!this.adapters.get(agent)) throw Object.assign(new Error(`unknown agent ${agent}`), { code: "invalid" })
-  const cwd = typeof params.cwd === "string" && params.cwd.trim() ? await resolveSafeAsync(params.cwd) : WORKSPACE_ROOT
+  const cwd = typeof params.cwd === "string" && params.cwd.trim() ? await resolveSafeAsync(params.cwd, this.workspaceRoot()) : this.workspaceRoot()
   // r48: a folder that is gone (the phone pre-fills the last one) is refused here, not at the first turn.
   if (!(await isDirectory(cwd))) throw Object.assign(new Error(`folder not found: ${cwd}`), { code: "not_found" })
   const draftKey = params.modelDraftId === undefined ? undefined : this.modelDraftKey(params.modelDraftId, deviceKey, agent, cwd)
@@ -836,7 +836,7 @@ export async function restoreRemovedTurns(this: SessionServiceHost, session: Ses
     .turnIdsFromSeq(session.id, seq)
     .map((turnId) => this.store.getTurnChanges(turnId))
     .filter((row): row is TurnChanges => row !== null)
-  const cwd = session.cwd || WORKSPACE_ROOT
+  const cwd = session.cwd || this.workspaceRoot()
   const existing = this.store.getFileRestore(session.id)
   const target = { operation, generation: session.generation ?? 0, seq, cwd }
   const incomplete = (id: string, cause?: unknown) => Object.assign(
@@ -848,7 +848,7 @@ export async function restoreRemovedTurns(this: SessionServiceHost, session: Ses
   }
   let progress = existing ?? { id: crypto.randomUUID(), ...target, applied: [], next: null }
   try {
-    const outcome = await restoreOwnedPaths(cwd, changes, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, (path, phase) => {
+    const outcome = await restoreOwnedPaths(cwd, changes, this.workspaceRoot(), (path, phase) => {
       const updated = phase === "before" ? { ...progress, next: path } : {
         ...progress, next: null, applied: [...new Set([...progress.applied, path])],
       }
@@ -898,7 +898,7 @@ export async function warm(this: SessionServiceHost, session: SessionRow) {
   if (!session.native_id && (session.carry_seq ?? 0) > 0) return
   let cwd: string
   try {
-    cwd = session.cwd ? await resolveSafeAsync(session.cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT) : WORKSPACE_ROOT
+    cwd = session.cwd ? await resolveSafeAsync(session.cwd, this.workspaceRoot()) : this.workspaceRoot()
   } catch {
     return
   }

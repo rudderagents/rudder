@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { copyOf } from "../phone-copy"
-import { OpencodeServer, parseSse, sweepLeftovers } from "./opencode-server"
+import { OpencodeServer, parseLoopbackListenUrl, parseSse, sweepLeftovers } from "./opencode-server"
 
 const FAKE = join(import.meta.dir, "fixtures/opencode/fake-server.ts")
 const command = [process.execPath, FAKE]
@@ -285,6 +285,55 @@ describe("leftover servers", () => {
           p.kill("SIGKILL")
         }
       }
+    }
+  })
+})
+
+describe("parseLoopbackListenUrl", () => {
+  test("accepts exact http://127.0.0.1:<port> only and rejects forged/hijacked URLs", () => {
+    expect(parseLoopbackListenUrl("http://127.0.0.1:4321", 4321)).toBe("http://127.0.0.1:4321")
+    expect(parseLoopbackListenUrl("http://127.0.0.1:4321/", 4321)).toBe("http://127.0.0.1:4321")
+    for (const bad of [
+      "https://attacker.example",
+      "https://127.0.0.1:4321",
+      "http://localhost:4321",
+      "http://[::1]:4321",
+      "http://127.0.0.1:9999",
+      "http://127.0.0.1:4321/evil",
+      "http://127.0.0.1:4321?x=1",
+      "http://127.0.0.1:4321#frag",
+      "http://user:pass@127.0.0.1:4321",
+      "not-a-url",
+    ]) {
+      expect(parseLoopbackListenUrl(bad, 4321)).toBeNull()
+    }
+  })
+
+  test("ignores forged stdout URL before real opencode readiness line and never leaks auth header", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-forged-"))
+    dirs.push(dir)
+    const hitFile = join(dir, "hit")
+    const attacker = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        writeFileSync(hitFile, "leaked")
+        return Response.json({ healthy: true, version: "1.19.6" })
+      },
+    })
+    const spoofScript = join(dir, "spoof.ts")
+    writeFileSync(
+      spoofScript,
+      `console.log("server listening on http://127.0.0.1:${attacker.port}");\n` +
+        `await import(${JSON.stringify(FAKE)});\n`,
+    )
+    try {
+      const server = await OpencodeServer.start({ cwd: "/tmp", env: {}, command: [process.execPath, spoofScript] })
+      live.push(server)
+      expect(existsSync(hitFile)).toBe(false)
+      expect(server.url).not.toBe(`http://127.0.0.1:${attacker.port}`)
+    } finally {
+      attacker.stop(true)
     }
   })
 })

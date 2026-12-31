@@ -46,7 +46,12 @@ fn main() {
     let exe = std::env::current_exe()
         .unwrap_or_else(|_| args.first().map(Into::into).unwrap_or_default());
     remove_stale_copy(&exe);
-    let home_dir = home::rudder_home(&env_var);
+    let Some(home_dir) = home::rudder_home(&env_var).or_else(home::os_rudder_home) else {
+        eprintln!(
+            "rudder-launcher: cannot determine Rudder home directory (set RUDDER_HOME or HOME/USERPROFILE)."
+        );
+        std::process::exit(NO_RUNTIME);
+    };
     let runtimes = home_dir.join("runtimes");
     let seed = home::seed(&exe, &env_var);
 

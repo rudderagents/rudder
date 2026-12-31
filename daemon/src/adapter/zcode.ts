@@ -28,7 +28,7 @@ import {
   type ToolKind,
   type ToolStatus,
 } from "./types"
-import { binaryFingerprint, binaryStampCached, resolvedBinary } from "./version"
+import { binaryFingerprint, binaryStampCached, resolvedBinary, resolvedBinaryCached } from "./version"
 
 const COMMANDS_CACHE_MS = 5 * 60_000
 const COMMANDS_CACHE_MAX = 64
@@ -976,7 +976,7 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
     tracksGenerationSubmission: true,
     runtimePolicy: options.runtimePolicy,
     async detect() {
-      if (!Bun.which(command[0])) return { available: false, reason: `Command not installed: ${command[0]}` }
+      if (!resolvedBinaryCached(command[0])) return { available: false, reason: `Command not installed: ${command[0]}` }
       try {
         if (!(await catalog()).length) return { available: false, reason: "ZCode is not signed in. Run zcode login or configure a model provider." }
         return { available: true }
@@ -995,7 +995,7 @@ export function createZCodeAdapter(options: Options): AgentAdapter {
     catalogDefaultSource: "agent",
     externalReadInWorkspace: true,
     async listExternal({ since, limit, cwd, signal, background }) {
-      if (!Bun.which(command[0])) throw new HandoffUnsupported("not_installed", `${command[0]} is not installed`)
+      if (!resolvedBinaryCached(command[0])) throw new HandoffUnsupported("not_installed", `${command[0]} is not installed`)
       if (background) return []
       const conn = new ZCodeConnection(command, homedir(), { requestTimeoutMs })
       conn.onTimeout = (err) => {

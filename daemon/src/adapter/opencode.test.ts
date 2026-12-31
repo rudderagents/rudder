@@ -1024,9 +1024,11 @@ describe("opencode catalog resilience", () => {
       `import { readFileSync, writeFileSync } from "node:fs";
 const stateFile = ${JSON.stringify(stateFile)};
 const hitsFile = ${JSON.stringify(providerHitsFile)};
+const portArg = process.argv.find((a) => a.startsWith("--port="));
+const requestedPort = portArg ? Number(portArg.slice("--port=".length)) : 0;
 const server = Bun.serve({
   hostname: "127.0.0.1",
-  port: 0,
+  port: requestedPort,
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/global/health") return Response.json({ healthy: true, version: "1.14.19" });
@@ -1112,9 +1114,11 @@ const enc = new TextEncoder();
 const emit = (type: string, properties: unknown) => {
   sseController?.enqueue(enc.encode("data: " + JSON.stringify({ type, properties }) + "\\n\\n"));
 };
+const portArg = process.argv.find((a) => a.startsWith("--port="));
+const requestedPort = portArg ? Number(portArg.slice("--port=".length)) : 0;
 const server = Bun.serve({
   hostname: "127.0.0.1",
-  port: 0,
+  port: requestedPort,
   async fetch(req) {
     const url = new URL(req.url);
     const bodyText = req.method === "POST" || req.method === "PATCH" ? await req.text() : "";

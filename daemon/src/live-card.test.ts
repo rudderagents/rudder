@@ -3122,7 +3122,9 @@ describe("Phase A liveness watchdog, foreground sync probe, and transient ECONNR
       }
       const cardA = internal.cards.get(SESSION_KEY)!
       cardA.abort?.abort()
-      void card.end("android:act-1")
+      void card.end("android:act-1", "other-device-key")
+      expect(cardA.fsm.phase).not.toBe("ending")
+      void card.end("android:act-1", SESSION_KEY)
       expect(cardA.fsm.phase).toBe("ending")
 
       // Phone reopens an Android Live Card on the same shared push token before fetch #1 unwinds.

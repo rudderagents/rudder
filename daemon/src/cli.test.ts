@@ -303,7 +303,7 @@ function bootLocal(machine = "Test Mac") {
 }
 
 async function pairPhone(origin: string, token: string, name: string) {
-  const response = await fetch(`${origin}/v1/pair`, { method: "POST", body: JSON.stringify({ token, name }) })
+  const response = await fetch(`${origin}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, name }) })
   return (await response.json()) as { deviceId: string; sessionKey: string }
 }
 

@@ -19,7 +19,7 @@ import {
   sanitizeProcessHealth,
   summarizeSessionAgentDiagnostics,
 } from "../diagnostics-log"
-import type { DictationPolishFormat, DictationPolishPatch } from "../dictation-polish"
+import { type DictationPolishFormat, type DictationPolishPatch, isRestrictedRemotePolishBaseUrl } from "../dictation-polish"
 import type { Actor } from "../watch/api"
 import { SELF_DEVICE_KIND } from "../pair"
 import { eventFrame } from "../protocol"
@@ -33,7 +33,6 @@ import {
   resolveSafeAsync,
   searchFiles,
   SKILLS,
-  WORKSPACE_ROOT,
 } from "../workspace"
 import { gitWorktreeCreate, gitWorktreeList, gitWorktreeRemove } from "../git-worktree"
 import {
@@ -56,7 +55,7 @@ export async function dispatchRpc(
 ): Promise<unknown> {
   context.fileAccess?.check()
   const budget = { id: requestId, bytes: context.frameBytes ?? MAX_FRAME_BYTES }
-  const workspaceRoot = this.hooks.workspaceRoot ?? WORKSPACE_ROOT
+  const workspaceRoot = this.workspaceRoot()
   switch (method) {
     case "hello":
       return this.hello(context.deviceKey)
@@ -391,7 +390,7 @@ export async function dispatchRpc(
     case "fs.search":
       return searchFiles(String(params.query ?? ""), String(params.path ?? "."), undefined, workspaceRoot)
     case "git.status":
-      return gitStatus(String(params.cwd ?? params.path ?? "."), this.hooks.workspaceRoot ?? WORKSPACE_ROOT)
+      return gitStatus(String(params.cwd ?? params.path ?? "."), workspaceRoot)
     case "turn.changes":
       return this.turnChanges(String(params.sessionId ?? ""), String(params.turnId ?? ""), params.summaryOnly === true, params.offset, budget, params.provisional === true)
     case "turn.diff":
@@ -408,14 +407,14 @@ export async function dispatchRpc(
       return buildTurnGuideTour(changes, {
         live: params.live === true,
         locale: typeof params.locale === "string" ? params.locale : undefined,
-        workspaceRoot: this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot: workspaceRoot,
       })
     }
     case "git.diff":
       return gitDiff(
         String(params.cwd ?? params.path ?? "."),
         typeof params.file === "string" && params.file ? params.file : undefined,
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.stage":
       return gitStage(
@@ -425,7 +424,7 @@ export async function dispatchRpc(
           all: params.all === true,
           staged: params.staged !== false,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.commitMessage":
       return gitSuggestCommit(
@@ -434,7 +433,7 @@ export async function dispatchRpc(
           regenerate: params.regenerate === true,
           styleSeed: typeof params.styleSeed === "number" && Number.isFinite(params.styleSeed) ? Math.trunc(params.styleSeed) : undefined,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.commit":
       return gitCommit(
@@ -445,7 +444,7 @@ export async function dispatchRpc(
           stageAll: params.stageAll === true,
           allowDefaultBranch: params.allowDefaultBranch === true,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.push":
       return gitPush(
@@ -455,7 +454,7 @@ export async function dispatchRpc(
           setUpstream: params.setUpstream === true,
           allowDefaultBranch: params.allowDefaultBranch === true,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.branch.switch":
       return gitBranchSwitch(
@@ -463,7 +462,7 @@ export async function dispatchRpc(
           cwd: String(params.cwd ?? params.path ?? "."),
           branch: typeof params.branch === "string" ? params.branch : "",
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.pr.checks":
       return gitPrChecks(
@@ -471,7 +470,7 @@ export async function dispatchRpc(
           cwd: String(params.cwd ?? params.path ?? "."),
           branch: typeof params.branch === "string" ? params.branch : undefined,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
         this.hooks.gitPrRunner,
       )
     case "git.pr.create":
@@ -484,7 +483,7 @@ export async function dispatchRpc(
           draft: params.draft === true,
           pushIfNeeded: params.pushIfNeeded !== false,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
         this.hooks.gitPrRunner,
       )
     case "git.guideTour":
@@ -493,10 +492,10 @@ export async function dispatchRpc(
           cwd: String(params.cwd ?? params.path ?? "."),
           locale: typeof params.locale === "string" ? params.locale : undefined,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.worktree.list":
-      return gitWorktreeList(String(params.cwd ?? params.path ?? "."), this.hooks.workspaceRoot ?? WORKSPACE_ROOT)
+      return gitWorktreeList(String(params.cwd ?? params.path ?? "."), workspaceRoot)
     case "git.worktree.create":
       return gitWorktreeCreate(
         {
@@ -506,7 +505,7 @@ export async function dispatchRpc(
           baseBranch: typeof params.baseBranch === "string" ? params.baseBranch : undefined,
           path: typeof params.path === "string" ? params.path : undefined,
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "git.worktree.remove":
       return gitWorktreeRemove(
@@ -514,7 +513,7 @@ export async function dispatchRpc(
           cwd: String(params.cwd ?? "."),
           path: typeof params.path === "string" ? params.path : "",
         },
-        this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot,
       )
     case "skills.list":
       return { skills: SKILLS }
@@ -523,7 +522,7 @@ export async function dispatchRpc(
       if (!session) throw Object.assign(new Error("session not found"), { code: "not_found" })
       const adapter = this.adapters.get(session.agent)
       if (!adapter?.diagnostics) throw Object.assign(new Error("native diagnostics are not supported by this agent"), { code: "unsupported" })
-      const snapshot = await adapter.diagnostics(session.cwd || WORKSPACE_ROOT, session.native_id ?? undefined)
+      const snapshot = await adapter.diagnostics(session.cwd || workspaceRoot, session.native_id ?? undefined)
       const processHealth = collectProcessHealth([adapter], this.adapters.lifecycleLog, session.agent)
       return {
         diagnostics: {
@@ -559,7 +558,7 @@ export async function dispatchRpc(
         ? await summarizeSessionAgentDiagnostics(
             this.adapters.get(session.agent),
             session.agent,
-            session.cwd || WORKSPACE_ROOT,
+            session.cwd || workspaceRoot,
             session.permission_mode,
             session.native_id ?? undefined,
             this.hooks.diagnostics?.probeTimeoutMs ?? 3000,
@@ -596,6 +595,12 @@ export async function dispatchRpc(
     case "dictation.polish.get":
       return { config: this.dictationPolish.getConfig() }
     case "dictation.polish.set": {
+      if (typeof params.baseUrl === "string" && params.baseUrl.trim() && isRestrictedRemotePolishBaseUrl(params.baseUrl)) {
+        const caller = context.deviceKey ? this.store.deviceByKey(context.deviceKey) : null
+        if (caller && caller.kind !== SELF_DEVICE_KIND) {
+          throw Object.assign(new Error("only this computer may target local or private endpoints"), { code: "forbidden" })
+        }
+      }
       const patch: DictationPolishPatch = {
         ...(params.enabled !== undefined ? { enabled: params.enabled === true } : {}),
         ...(params.includeProjectTerms !== undefined ? { includeProjectTerms: params.includeProjectTerms === true } : {}),
@@ -610,12 +615,24 @@ export async function dispatchRpc(
       return { config }
     }
     case "dictation.polish.models":
+      if (typeof params.baseUrl === "string" && params.baseUrl.trim() && isRestrictedRemotePolishBaseUrl(params.baseUrl)) {
+        const caller = context.deviceKey ? this.store.deviceByKey(context.deviceKey) : null
+        if (caller && caller.kind !== SELF_DEVICE_KIND) {
+          throw Object.assign(new Error("only this computer may target local or private endpoints"), { code: "forbidden" })
+        }
+      }
       return this.dictationPolish.listModels({
         ...(params.apiFormat !== undefined ? { apiFormat: params.apiFormat as DictationPolishFormat } : {}),
         ...(typeof params.baseUrl === "string" ? { baseUrl: params.baseUrl } : {}),
         ...(typeof params.apiKey === "string" ? { apiKey: params.apiKey } : {}),
       })
     case "dictation.polish.test":
+      if (typeof params.baseUrl === "string" && params.baseUrl.trim() && isRestrictedRemotePolishBaseUrl(params.baseUrl)) {
+        const caller = context.deviceKey ? this.store.deviceByKey(context.deviceKey) : null
+        if (caller && caller.kind !== SELF_DEVICE_KIND) {
+          throw Object.assign(new Error("only this computer may target local or private endpoints"), { code: "forbidden" })
+        }
+      }
       return this.dictationPolish.testConnection({
         ...(params.apiFormat !== undefined ? { apiFormat: params.apiFormat as DictationPolishFormat } : {}),
         ...(typeof params.baseUrl === "string" ? { baseUrl: params.baseUrl } : {}),
@@ -812,8 +829,9 @@ export async function dispatchRpc(
     case "liveActivity.end": {
       const activityId = String(params.activityId ?? "")
       if (!this.hooks.card && !this.hooks.live) throw Object.assign(new Error("live activities are off"), { code: "failed" })
-      if (this.hooks.card) await this.hooks.card.end(activityId)
-      if (this.hooks.live) return this.hooks.live.end(activityId)
+      const deviceKey = context.deviceKey ?? ""
+      if (this.hooks.card) await this.hooks.card.end(activityId, deviceKey)
+      if (this.hooks.live) return this.hooks.live.end(activityId, deviceKey)
       return { ok: true }
     }
     case "handoff.list":

@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square"></a>
-  <a href="https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0"><img alt="Mac App：macOS 14+" src="https://img.shields.io/badge/Mac%20App-macOS%2014%2B-111111?style=flat-square"></a>
+  <a href="https://rudderagents.com/mac/Rudder.dmg"><img alt="Mac App：macOS 14+" src="https://img.shields.io/badge/Mac%20App-macOS%2014%2B-111111?style=flat-square"></a>
   <a href="https://apps.apple.com/app/id6827806916"><img alt="iPhone：App Store" src="https://img.shields.io/badge/iPhone-App%20Store-0d96f6?style=flat-square"></a>
   <a href="#下载客户端"><img alt="Homebrew：rudderagents/tap" src="https://img.shields.io/badge/homebrew-rudderagents%2Ftap-f9d094?style=flat-square"></a>
   <a href="https://rudderagents.com/zh/"><img alt="官网：rudderagents.com" src="https://img.shields.io/badge/website-rudderagents.com-3ee0a6?style=flat-square"></a>
@@ -71,11 +71,11 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
     </td>
     <td align="center" valign="top">
       <br>
-      <a href="https://github.com/rudderagents/rudder/releases/download/mac-v1.0.0/Rudder-1.0.0-mac.dmg">
-        <img alt="下载 Rudder for Mac 1.0.0 (.dmg)" src="https://img.shields.io/badge/下载-Rudder--1.0.0--mac.dmg-3ee0a6?style=for-the-badge&logo=apple&logoColor=111111">
+      <a href="https://rudderagents.com/mac/Rudder.dmg">
+        <img alt="下载 Rudder for Mac (.dmg)" src="https://img.shields.io/badge/下载-Rudder.dmg-3ee0a6?style=for-the-badge&logo=apple&logoColor=111111">
       </a>
       <br><br>
-      <sub>镜像：<a href="https://rudderagents.com/mac/Rudder.dmg">官网直链下载</a> · <a href="https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0">版本说明</a></sub>
+      <sub>官网直链下载 · <a href="https://github.com/rudderagents/rudder/releases">版本说明</a></sub>
       <br><br>
       <code>brew install --cask rudderagents/tap/rudder</code>
       <br><br>
@@ -84,18 +84,19 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
     <td align="center" valign="top">
       <br>
       <b>Android</b><br>
-      <sub>即将上线</sub>
+      <a href="https://play.google.com/store/apps/details?id=com.zysuccess.rudder">Google Play</a><br>
+      <sub>Android 10+ · 局域网与 Tailscale 直连免费</sub>
       <br><br>
-      <b>仅命令行 Mac（Homebrew）</b><br>
+      <b>命令行端（Homebrew · macOS 与 Linux）</b><br>
       <code>brew install rudderagents/tap/rudder</code><br>
-      <sub>仅适用 macOS · Linux / Windows 见下文</sub>
+      <sub>macOS 13+ 与 Linux x64 / arm64 · Windows 见下文</sub>
       <br><br>
       <sub><a href="#命令行安装与使用">查看命令行安装与使用 →</a></sub>
     </td>
   </tr>
 </table>
 
-> **仓库范围。** 本仓库仅以 [Apache License 2.0](#许可证) 开源电脑端守护进程（`daemon/`）、启动器（`crates/rudder-launcher/`）和协议定义（`daemon/src/protocol.ts`、`protocol/swift/`，即 Swift 包 `RudderProtocol`）。**Mac 版 Rudder**（免费闭源客户端，经 Apple Developer ID 签名与公证，为方便下载附挂于 Release [`mac-v1.0.0`](https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0)）、**iPhone / Apple Watch** App、**Android** App、中继服务和推送网关单独分发。守护进程发起的全部外连见 [NETWORK.md](NETWORK.md)。
+> **仓库范围。** 本仓库仅以 [Apache License 2.0](#许可证) 开源电脑端守护进程（`daemon/`）、启动器（`crates/rudder-launcher/`）和协议定义（`daemon/src/protocol.ts`、`protocol/swift/`，即 Swift 包 `RudderProtocol`）。**Mac 版 Rudder**（免费闭源客户端，经 Apple Developer ID 签名与公证，可从 [`rudderagents.com/mac/Rudder.dmg`](https://rudderagents.com/mac/Rudder.dmg) 或 [GitHub Releases](https://github.com/rudderagents/rudder/releases) 下载）、**iPhone / Apple Watch** App、**Android** App、中继服务和推送网关单独分发。守护进程发起的全部外连见 [NETWORK.md](NETWORK.md)。
 >
 > **免费与 Pro。** 局域网和 Tailscale 直连免费，支持最多 3 台电脑、同时运行 3 个会话。**Rudder Pro** 提供端到端加密出门中继，离开电脑也能查看进度、回复 Agent、批准操作，省去自行配置远程网络的步骤，并支持最多 10 台电脑、更多同时运行的会话及更多主题与图标。
 
@@ -185,7 +186,7 @@ Rudder 让你在原生 **Mac** 工作区和 **iPhone** 上运行、审阅并继�
   rudder
   ```
   适用于 macOS 13（Ventura）或更高版本。Homebrew 会为 Apple 芯片或 Intel 处理器选择对应的已签名、公证的安装包。
-- **Linux**：目前公开的 Homebrew 安装包仅适用于 macOS；请在[发布文件列表](https://github.com/rudderagents/homebrew-tap/releases)中查看是否有 Linux x64 / arm64 安装包，或从本仓库构建。从源码或二进制启动时，保持运行终端或用自行配置的服务管理器托管。
+- **Linux**：可通过 Homebrew 安装（`brew install rudderagents/tap/rudder`，支持 Linux x64 / arm64），也可在[发布文件列表](https://github.com/rudderagents/homebrew-tap/releases)下载对应压缩包或从本仓库构建。从源码或二进制启动时，保持运行终端或用自行配置的服务管理器托管。
 - **Windows**：Windows x64 和 arm64 安装包（启动器 `rudder.exe` 与种子运行时 `runtime\rudder.exe`）直接在本公开仓库的 GitHub Actions（`.github/workflows/windows.yml`）中构建。正式签名的 Windows 发布包将在 SignPath Foundation 审核通过后上线（详见[代码签名政策](#代码签名政策)）。安装后，可使用 `rudder install`、`rudder status` 和 `rudder uninstall` 管理登录时启动的计划任务。
 
 ### 常用命令

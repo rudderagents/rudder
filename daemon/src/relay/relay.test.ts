@@ -17,6 +17,7 @@ import { type FakeRelay, type RelayPhone, relayPhone, startFakeRelay } from "./f
 import { base32, identityFrom, type RelayIdentity, slotIdFor } from "./identity"
 import { CONFIRM_MS, RelayConn } from "./conn"
 import { RelayLink } from "./link"
+import { applyRelayRuntimeMode } from "./mode"
 import { startNetWatch } from "./net-watch"
 import { decodeMux, encodeMux, MuxType, parseClose, RelayClose } from "./mux"
 import { CHUNK_BYTES, MAX_FRAME_BYTES, Reassembler, SecureChannel } from "./frame"
@@ -1436,5 +1437,48 @@ describe("relay hotpath optimizations", () => {
     expect(() => r.push(Buffer.alloc(0))).toThrow(/flag byte/)
     expect(() => r.push(Buffer.concat([Buffer.from([0x01]), Buffer.alloc(MAX_FRAME_BYTES + 1)]))).toThrow(/over/)
     expect(CHUNK_BYTES).toBe(65_000)
+  })
+
+  test("applyRelayRuntimeMode syncs allowedBlobBases and wires onUpgradeRequired on toggle", () => {
+    const events: string[] = []
+    let lastRelay: { bases: string[]; onUpgradeRequired: () => void } | null = null
+    let allowedBases: string[] = ["wss://stale.example"]
+    let upgrades = 0
+    const target = {
+      setRelay: (relay: { bases: string[]; onUpgradeRequired: () => void } | null) => {
+        events.push(relay ? "setRelay:on" : "setRelay:off")
+        lastRelay = relay
+      },
+      setAllowedBlobBases: (bases: string[]) => {
+        events.push(`blob:${bases.join(",")}`)
+        allowedBases = bases
+      },
+    }
+
+    const off = applyRelayRuntimeMode("off", target, {
+      onState: () => {},
+      onUpgradeRequired: () => { upgrades += 1 },
+    })
+    expect(off).toEqual([])
+    expect(lastRelay).toBeNull()
+    expect(allowedBases).toEqual([])
+
+    const on = applyRelayRuntimeMode("on", target, {
+      identity: identity(),
+      bases: ["wss://relay1.example", "wss://relay2.example"],
+      onState: () => {},
+      onUpgradeRequired: () => { upgrades += 1 },
+    })
+    expect(on).toEqual(["wss://relay1.example", "wss://relay2.example"])
+    expect(allowedBases).toEqual(["wss://relay1.example", "wss://relay2.example"])
+    expect(lastRelay).not.toBeNull()
+    lastRelay!.onUpgradeRequired()
+    expect(upgrades).toBe(1)
+    expect(events).toEqual([
+      "setRelay:off",
+      "blob:",
+      "blob:wss://relay1.example,wss://relay2.example",
+      "setRelay:on",
+    ])
   })
 })

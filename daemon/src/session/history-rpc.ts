@@ -125,7 +125,7 @@ export function resetTurnPreviewCacheForTests() {
 }
 import { sniffImage } from "../image-bytes"
 import { isWorkerPoolEnabled, sharedCpuPool } from "../worker-pool"
-import { resolveSafeAsync, writableLexically, WORKSPACE_ROOT } from "../workspace"
+import { resolveSafeAsync, writableLexically } from "../workspace"
 import { snapshotImage } from "../turn-changes"
 
 /**
@@ -674,8 +674,8 @@ export function messageBodies(this: SessionServiceHost, sessionId: string, ids: 
  * under `.rudder/`) are unaffected.
  */
 export async function fileRoot(this: SessionServiceHost, session: SessionRow): Promise<string> {
-  if (!session.cwd) return WORKSPACE_ROOT
-  return resolveSafeAsync(session.cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT)
+  if (!session.cwd) return this.workspaceRoot()
+  return resolveSafeAsync(session.cwd, this.workspaceRoot())
 }
 
 const MAX_WRITABLE_CACHE_ENTRIES = 256
@@ -690,7 +690,7 @@ export function writableFolder(this: SessionServiceHost, cwd: string): Promise<b
   }
   const running = this.writableChecks.get(cwd)
   if (running) return running
-  const root = this.hooks.workspaceRoot ?? WORKSPACE_ROOT
+  const root = this.workspaceRoot()
   let timer: ReturnType<typeof setTimeout> | undefined
   const verdict = cwd
     ? Promise.race([
@@ -721,11 +721,12 @@ export function writableNow(this: SessionServiceHost, cwd: string, cache = this.
   const known = cache.get(cwd)
   if (!known || at - known.at >= 30_000) void this.writableFolder(cwd)
   if (known) return known.ok
-  return writableLexically(cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT)
+  return writableLexically(cwd, this.workspaceRoot())
 }
 
 export function attachmentRoots(this: SessionServiceHost, session: { cwd?: string | null; id: string }): string[] {
-  return [...new Set([session.cwd || WORKSPACE_ROOT, ...this.store.attachmentRoots(session.id).map((cwd) => cwd || WORKSPACE_ROOT)])]
+  const root = this.workspaceRoot()
+  return [...new Set([session.cwd || root, ...this.store.attachmentRoots(session.id).map((cwd) => cwd || root)])]
 }
 
 export async function savedAttachment(this: SessionServiceHost, session: SessionRow, id: string, options?: { withSize?: boolean }): Promise<{ attachment: LocatedAttachment; cwd: string } | null> {
@@ -921,11 +922,11 @@ export async function readTurnPreview(this: SessionServiceHost, sessionId: strin
   if (running?.turnId === turnId) {
     const provisional = await this.provisionalChanges(sessionId, running).catch(() => undefined)
     signal?.throwIfAborted()
-    if (provisional) return snapshotImage(provisional, path, side, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, signal)
+    if (provisional) return snapshotImage(provisional, path, side, this.workspaceRoot(), signal)
   }
   await this.turnSettled(sessionId, turnId)
   signal?.throwIfAborted()
   const changes = this.store.getTurnChanges(turnId)
   if (!changes || changes.sessionId !== sessionId) return null
-  return snapshotImage(changes, path, side, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, signal)
+  return snapshotImage(changes, path, side, this.workspaceRoot(), signal)
 }

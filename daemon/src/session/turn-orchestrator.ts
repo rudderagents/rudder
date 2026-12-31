@@ -78,7 +78,7 @@ import { extractReplyCard } from "../cards/reply-choice-extractor"
 import { collectTurnImages, TurnImageScan } from "../turn-images"
 import { imagePreview } from "../image-preview"
 import { mapConcurrent } from "../worker-pool"
-import { resolveSafe, WORKSPACE_ROOT } from "../workspace"
+import { resolveSafe } from "../workspace"
 import {
   canonicalPath,
   changesPublic,
@@ -229,9 +229,9 @@ export async function generate(this: SessionServiceHost, sessionId: string, text
       // No folder means the workspace root itself.
       // Stays synchronous: the turn's start (state, steer, stop) is ordered around this check, and the awaited form lets a
       // steer or stop land before the agent is running (agent-events steer tests).
-      cwd = session.cwd ? resolveSafe(session.cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT) : WORKSPACE_ROOT
+      cwd = session.cwd ? resolveSafe(session.cwd, this.workspaceRoot()) : this.workspaceRoot()
     } catch (error) {
-      const copy = phoneCopy.cwdUnavailable(session.cwd || WORKSPACE_ROOT, copyOf(error) ?? (error instanceof Error ? error.message : String(error)))
+      const copy = phoneCopy.cwdUnavailable(session.cwd || this.workspaceRoot(), copyOf(error) ?? (error instanceof Error ? error.message : String(error)))
       failure = copy.text
       failureCopy = copy
       this.appendError(sessionId, failure, undefined, copy)
@@ -751,7 +751,7 @@ export function trackTool(this: SessionServiceHost, sessionId: string, event: Ex
 
 /** The paths a turn's tools named, with the window of the tool that named it. Declined tools wrote nothing. */
 export function claimsOf(this: SessionServiceHost, sessionId: string, track: TurnToolTrack, now: number): ToolClaim[] {
-  return collectToolClaims(sessionId, track, now, WORKSPACE_ROOT)
+  return collectToolClaims(sessionId, track, now, this.workspaceRoot())
 }
 
 /** What `ownFiles` needs to cut a turn's diff to the files its tools account for, read as the turn ends. */
@@ -775,7 +775,7 @@ export async function toolOwnership(this: SessionServiceHost, sessionId: string,
   }
   for (const [otherId, other] of this.turnTools) {
     if (otherId === sessionId || other.startedAt > endedAt) continue
-    if (before && !pathsOverlap(other.cwd ?? WORKSPACE_ROOT, before.top)) continue
+    if (before && !pathsOverlap(other.cwd ?? this.workspaceRoot(), before.top)) continue
     for (const window of writeStatsOf(other, before?.top).windows) {
       // Only closed windows contribute tight slack suppression so an unrelated long-running shell command
       // cannot swallow a concurrent fast writer's file when event delivery lags past 50 ms.
@@ -830,7 +830,7 @@ export function keepToolClaims(this: SessionServiceHost, sessionId: string, trac
   this.toolClaims = [...this.toolClaims, ...own].filter((claim) => claim.end >= floor)
   const addedWrites: WriteWindowClaim[] = writeStatsOf(track, track.repoTop ?? track.cwd).windows.map((window) => ({
     sessionId,
-    cwd: track.repoTop ?? track.cwd ?? WORKSPACE_ROOT,
+    cwd: track.repoTop ?? track.cwd ?? this.workspaceRoot(),
     start: window.start,
     end: window.end ?? endedAt,
   }))
@@ -846,7 +846,7 @@ export function keepToolClaims(this: SessionServiceHost, sessionId: string, trac
  * crash before the rows commit leaves nothing behind. Failures are logged and give no rows: the text still imports.
  */
 export async function replyImages(this: SessionServiceHost, sessionId: string, cwd: string, rows: ImportedRow[]): Promise<ReplyImages> {
-  const root = cwd || WORKSPACE_ROOT
+  const root = cwd || this.workspaceRoot()
   const images = new Map<string, ImportedRow[]>()
   const staged: string[] = []
   const discard = async () => {
@@ -1070,7 +1070,7 @@ export async function countTurnChanges(this: SessionServiceHost, input: {
         else byPath.set(diff.path, [diff])
       }
     }
-    const root = input.cwd ?? WORKSPACE_ROOT
+    const root = input.cwd ?? this.workspaceRoot()
     const summary = await summarizeToolDiffs(byPath, root)
     if (summary.files.length > 0) {
       const diffs: Record<string, ToolDiff[]> = {}
@@ -1079,7 +1079,7 @@ export async function countTurnChanges(this: SessionServiceHost, input: {
       changes = { turnId, sessionId, source: "tools", root, startedAt, endedAt, files: summary.files, approx: changed === null || summary.approx, diffs, edits }
     }
   }
-  if (!changes && changed === null) return { turnId, sessionId, startedAt, endedAt, source: "tools", root: input.cwd ?? WORKSPACE_ROOT,
+  if (!changes && changed === null) return { turnId, sessionId, startedAt, endedAt, source: "tools", root: input.cwd ?? this.workspaceRoot(),
     files: [], approx: true, snapshotUnavailable: true }
   return changes
 }
@@ -1187,7 +1187,7 @@ export function provisionalChanges(
       const before = running.snapshot && !running.late() ? await running.snapshot : null
       if (isStale()) return undefined
       const take = this.hooks.snapshotTree ?? snapshotTree
-      const after = before && running.cwd ? await take(running.cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) }) : null
+      const after = before && running.cwd ? await take(running.cwd, this.workspaceRoot(), { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) }) : null
       if (isStale()) return undefined
       const endedAt = Date.now()
       const ownership = before && after ? await this.toolOwnership(sessionId, running.track, endedAt, Promise.resolve(before)) : undefined
@@ -1280,7 +1280,7 @@ export async function turnSettled(this: SessionServiceHost, sessionId: string, t
 export function queueSnapshot(this: SessionServiceHost, cwd: string): Promise<TurnSnapshot | null> {
   const take = this.hooks.snapshotTree ?? snapshotTree
   const signal = AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS)
-  const run = () => signal.aborted ? null : take(cwd, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, { signal })
+  const run = () => signal.aborted ? null : take(cwd, this.workspaceRoot(), { signal })
   const prior = this.snapshotQueue.get(cwd)
   // Started at once when nothing is ahead: a turn's start snapshot races the agent's first write.
   const next = prior ? prior.then(run, run) : Promise.resolve(run())
@@ -1319,7 +1319,7 @@ export async function turnChanges(this: SessionServiceHost, sessionId: string, t
     })
     const all = changes?.files ?? []
     const metadata = {
-      turnId, sessionId, root: changes?.root ?? running.cwd ?? this.hooks.workspaceRoot ?? WORKSPACE_ROOT, running: true,
+      turnId, sessionId, root: changes?.root ?? running.cwd ?? this.workspaceRoot(), running: true,
       startedAt: running.startedAt, endedAt: changes?.endedAt ?? Date.now(), approx: changes?.approx ?? false, edits: 0,
       totals: changesTotals(all),
     }
@@ -1357,7 +1357,7 @@ export async function turnDiff(this: SessionServiceHost, sessionId: string, turn
       return undefined
     })
     if (changes) {
-      return { ...(await snapshotPatch(changes, path, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, live)), running: true as const }
+      return { ...(await snapshotPatch(changes, path, this.workspaceRoot(), live)), running: true as const }
     }
     if (this.runningTurns.get(sessionId)?.turnId === turnId) {
       throw Object.assign(new Error("turn has no changes"), { code: "not_found" })
@@ -1366,7 +1366,7 @@ export async function turnDiff(this: SessionServiceHost, sessionId: string, turn
   await this.turnSettled(sessionId, turnId)
   const changes = this.store.getTurnChanges(turnId)
   if (!changes || changes.sessionId !== sessionId) throw Object.assign(new Error("turn has no changes"), { code: "not_found" })
-  return snapshotPatch(changes, path, this.hooks.workspaceRoot ?? WORKSPACE_ROOT, live)
+  return snapshotPatch(changes, path, this.workspaceRoot(), live)
 }
 
 /**
@@ -1757,7 +1757,7 @@ export async function writeAgentImage(this: SessionServiceHost, sessionId: strin
   if (existing?.kind === "image" && existing.session_id === sessionId) return
   const session = this.store.getSession(sessionId)
   if (!session || (identity && !this.executionIsCurrent(identity))) return
-  const cwd = session.cwd || WORKSPACE_ROOT
+  const cwd = session.cwd || this.workspaceRoot()
   const obsolete = new Error("turn was replaced before its image was published")
   const check = () => {
     if (identity && !this.executionIsCurrent(identity)) throw obsolete

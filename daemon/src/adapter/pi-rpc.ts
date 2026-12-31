@@ -3,8 +3,7 @@
 // with `streamingBehavior: "steer"` that pi folds into the running agent run. Tool approval comes from Rudder's
 // extension (pi-approval-extension.ts) as `extension_ui_request` confirm. Native id = the session file path.
 // Contract: t3code provider-pi adapter; recordings in fixtures/pi-rpc/recorded (pi 1.5.2).
-import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
-import { existsSync } from "node:fs"
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { isAbsolute, join, resolve, sep } from "node:path"
 import { ancestorDirs, COMMAND_LIMITS, directoryStamp } from "../commands"
@@ -193,7 +192,8 @@ class PiSession {
   async open(ctx: AdapterContext) {
     // startTurn has checked it: an absolute path, and an existing file is under pi's sessions folder.
     const resume = ctx.nativeId
-    if (resume && !existsSync(resume)) {
+    const resumeExists = resume ? await access(resume).then(() => true, () => false) : false
+    if (resume && !resumeExists) {
       if (ctx.requireNativeSession) throw new Error(`pi session ${resume} no longer exists on this computer`)
     } else if (resume) {
       const switched = await this.rpc.request("switch_session", { sessionPath: resume })
@@ -690,9 +690,16 @@ export function createPiAdapter(options: Options): AgentAdapter {
       dir = await extensionDir
     }
     const path = join(dir, "approval-extension.mjs")
-    if (!existsSync(path)) {
+    const expected = piApprovalExtensionSource()
+    let current: string | null = null
+    try {
+      current = await readFile(path, "utf8")
+    } catch {
+      current = null
+    }
+    if (current !== expected) {
       const tmp = join(dir, `.approval-extension.${process.pid}.${crypto.randomUUID()}.tmp`)
-      await writeFile(tmp, piApprovalExtensionSource(), { mode: 0o600 })
+      await writeFile(tmp, expected, { mode: 0o600 })
       try {
         await rename(tmp, path)
       } catch (error) {
@@ -1014,7 +1021,7 @@ export function createPiAdapter(options: Options): AgentAdapter {
     spec,
     tracksGenerationSubmission: true,
     async detect() {
-      if (!Bun.which(command[0] ?? "pi")) return { available: false, reason: `Command not installed: ${command[0]}` }
+      if (!resolvedBinaryCached(command[0] ?? "pi")) return { available: false, reason: `Command not installed: ${command[0]}` }
       try {
         if (!(await listModels()).length) return { available: false, reason: "pi has no model it can use. Run pi on the computer and sign in or set an API key." }
         return { available: true }
@@ -1063,7 +1070,7 @@ export function createPiAdapter(options: Options): AgentAdapter {
       return [...sessions.values()].some((session) => !session.closing && !session.draining && !session.poisoned)
     },
     async listExternal({ since, limit, cwd }) {
-      if (!Bun.which(command[0] ?? "pi")) throw new HandoffUnsupported("not_installed", `${command[0]} is not installed`)
+      if (!resolvedBinaryCached(command[0] ?? "pi")) throw new HandoffUnsupported("not_installed", `${command[0]} is not installed`)
       const root = sessionsRoot()
       const requested = cwd ? await realpath(cwd) : undefined
       const files: { path: string; updatedAt: number }[] = []

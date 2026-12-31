@@ -9,28 +9,48 @@ fn non_empty(env: Env, key: &str) -> Option<String> {
     env(key).filter(|v| !v.is_empty())
 }
 
+fn platform_home_suffix() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["AppData", "Local", "Rudder"]
+    } else {
+        &["Library", "Application Support", "Rudder"]
+    }
+}
+
+fn join_suffix(base: PathBuf, suffix: &[&str]) -> PathBuf {
+    suffix.iter().fold(base, |acc, part| acc.join(part))
+}
+
 /// Same rule as rudderd/src/config.ts and platform/index.ts.
-pub fn rudder_home(env: Env) -> PathBuf {
+/// Returns `None` instead of fabricating a relative path under cwd when no home env var is set.
+pub fn rudder_home(env: Env) -> Option<PathBuf> {
     if let Some(home) = non_empty(env, "RUDDER_HOME") {
-        return PathBuf::from(home);
+        return Some(PathBuf::from(home));
     }
     if cfg!(windows) {
         if let Some(local) = non_empty(env, "LOCALAPPDATA")
             && Path::new(&local).is_absolute()
         {
-            return PathBuf::from(local).join("Rudder");
+            return Some(PathBuf::from(local).join("Rudder"));
         }
-        let profile = non_empty(env, "USERPROFILE").unwrap_or_default();
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Local")
-            .join("Rudder");
+        let profile = non_empty(env, "USERPROFILE")?;
+        if !Path::new(&profile).is_absolute() {
+            return None;
+        }
+        return Some(join_suffix(PathBuf::from(profile), platform_home_suffix()));
     }
-    let home = non_empty(env, "HOME").unwrap_or_default();
-    PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("Rudder")
+    let home = non_empty(env, "HOME")?;
+    if !Path::new(&home).is_absolute() {
+        return None;
+    }
+    Some(join_suffix(PathBuf::from(home), platform_home_suffix()))
+}
+
+/// OS fallback for stripped environments (uses `SHGetKnownFolderPath` on Windows).
+pub fn os_rudder_home() -> Option<PathBuf> {
+    std::env::home_dir()
+        .filter(|p| p.is_absolute())
+        .map(|p| join_suffix(p, platform_home_suffix()))
 }
 
 fn version_file(seed_path: &Path) -> PathBuf {
@@ -101,28 +121,33 @@ mod tests {
     fn rudder_home_env_first_then_platform_default() {
         assert_eq!(
             rudder_home(&env_of(&[("RUDDER_HOME", "/x/y")])),
-            PathBuf::from("/x/y")
+            Some(PathBuf::from("/x/y"))
         );
+        assert_eq!(rudder_home(&env_of(&[])), None);
         if cfg!(windows) {
             let e = env_of(&[("LOCALAPPDATA", r"C:\Users\a\AppData\Local")]);
             assert_eq!(
                 rudder_home(&e),
-                PathBuf::from(r"C:\Users\a\AppData\Local").join("Rudder")
+                Some(PathBuf::from(r"C:\Users\a\AppData\Local").join("Rudder"))
             );
             let e = env_of(&[("LOCALAPPDATA", "relative"), ("USERPROFILE", r"C:\Users\a")]);
             assert_eq!(
                 rudder_home(&e),
-                PathBuf::from(r"C:\Users\a")
-                    .join("AppData")
-                    .join("Local")
-                    .join("Rudder")
+                Some(
+                    PathBuf::from(r"C:\Users\a")
+                        .join("AppData")
+                        .join("Local")
+                        .join("Rudder")
+                )
             );
+            assert_eq!(rudder_home(&env_of(&[("USERPROFILE", "relative")])), None);
         } else {
             let e = env_of(&[("HOME", "/Users/a")]);
             assert_eq!(
                 rudder_home(&e),
-                PathBuf::from("/Users/a/Library/Application Support/Rudder")
+                Some(PathBuf::from("/Users/a/Library/Application Support/Rudder"))
             );
+            assert_eq!(rudder_home(&env_of(&[("HOME", "relative")])), None);
         }
     }
 

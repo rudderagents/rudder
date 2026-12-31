@@ -777,3 +777,34 @@ for await (const chunk of Bun.stdin.stream()) {
   await adapter.listCommands!(proj)
   expect(Number(readFileSync(countFile, "utf8"))).toBe(afterCap + 1)
 })
+
+test("refreshes stale approval-extension.mjs whenever embedded source differs", async () => {
+  const tempHome = mkdtempSync(join(tmpdir(), "rudder-pi-ext-"))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "rudder-pi-cwd-")))
+  const log = join(cwd, "log")
+  writeFileSync(log, "")
+  try {
+    const extDir = join(tempHome, "pi")
+    const extPath = join(extDir, "approval-extension.mjs")
+    mkdirSync(extDir, { recursive: true, mode: 0o700 })
+    writeFileSync(extPath, "// stale extension\n")
+    const script = [
+      `import { createPiAdapter } from ${JSON.stringify(join(import.meta.dir, "pi-rpc.ts"))};`,
+      `import { piApprovalExtensionSource } from ${JSON.stringify(join(import.meta.dir, "pi-approval-extension.ts"))};`,
+      `import { readFileSync } from "node:fs";`,
+      `const adapter = createPiAdapter({ spec: ${JSON.stringify(spec)}, command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(FAKE)}, ${JSON.stringify(log)}] });`,
+      `await adapter.reply("hi", { sessionId: "s1", cwd: ${JSON.stringify(cwd)}, permissionMode: "ask", signal: new AbortController().signal, emit() {}, askPermission: async () => null, askQuestion: async () => null });`,
+      `await adapter.dispose?.();`,
+      `if (readFileSync(${JSON.stringify(extPath)}, "utf8") !== piApprovalExtensionSource()) process.exit(2);`,
+    ].join("\n")
+    const proc = Bun.spawnSync([process.execPath, "-e", script], {
+      env: { ...process.env, RUDDER_HOME: tempHome, PI_CODING_AGENT_DIR: join(cwd, "agent") },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(proc.exitCode, proc.stderr.toString()).toBe(0)
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})

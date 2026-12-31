@@ -7,7 +7,7 @@
 import type { PairEvents } from "./pair-events"
 import { isPairOpener, type PairWindow } from "./pair-window"
 import type { Server } from "bun"
-import { chmodSync, lstatSync, unlinkSync } from "node:fs"
+import { chmodSync, lstatSync, type Stats, unlinkSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { approvalRequired, writeApprovalRequired } from "./account/approval"
 import { readBodyCapped } from "./body"
@@ -171,14 +171,14 @@ export async function refuseIfDaemonRunning(dataDir: string): Promise<void> {
 
 /** Removes a dead socket left by a crashed daemon; anything else at the path is an error, never deleted. */
 function clearStaleSocket(path: string) {
-  let stat: ReturnType<typeof lstatSync>
+  let stat: Stats
   try {
-    stat = lstatSync(path)
+    stat = lstatSync(path) // hotpath-lint: allow(no-sync-fs-hotpath) startup-only stale socket cleanup before serving
   } catch {
     return
   }
   if (!stat.isSocket()) throw new Error(`${path} exists and is not a socket; move it away so rudder can listen there`)
-  unlinkSync(path)
+  unlinkSync(path) // hotpath-lint: allow(no-sync-fs-hotpath) startup-only stale socket cleanup before serving
 }
 
 async function readOptionalJsonObject(request: Request): Promise<Record<string, unknown> | Response> {
@@ -406,14 +406,14 @@ export function startLocalControl(options: LocalControlOptions): { path: string;
   } finally {
     process.umask(umask)
   }
-  chmodSync(path, 0o600)
+  chmodSync(path, 0o600) // hotpath-lint: allow(no-sync-fs-hotpath) startup-only socket permission pin
   return {
     path,
     server,
     stop: () => {
       server.stop(true)
       try {
-        unlinkSync(path)
+        unlinkSync(path) // hotpath-lint: allow(no-sync-fs-hotpath) shutdown-only socket cleanup
       } catch {
         // Already gone.
       }
@@ -429,18 +429,18 @@ export { LocalChannelError }
  */
 export function checkLocalSocket(path: string, uid = process.getuid?.() ?? 0): boolean {
   const dir = dirname(path)
-  let dirStat: ReturnType<typeof lstatSync>
+  let dirStat: Stats
   try {
-    dirStat = lstatSync(dir)
+    dirStat = lstatSync(dir) // hotpath-lint: allow(no-sync-fs-hotpath) CLI-client local socket ownership check
   } catch {
     return false
   }
   if (!dirStat.isDirectory() || dirStat.uid !== uid || (dirStat.mode & 0o077) !== 0) {
     throw new LocalChannelError(`refusing ${dir}: it must be a directory, must belong to you (uid ${uid}) and not be writable by others or group/world accessible`)
   }
-  let stat: ReturnType<typeof lstatSync>
+  let stat: Stats
   try {
-    stat = lstatSync(path)
+    stat = lstatSync(path) // hotpath-lint: allow(no-sync-fs-hotpath) CLI-client local socket ownership check
   } catch {
     return false
   }
@@ -497,7 +497,7 @@ async function windowsRequest(
   timeoutMs: number,
 ): Promise<LocalAnswer | null> {
   try {
-    lstatSync(path)
+    lstatSync(path) // hotpath-lint: allow(no-sync-fs-hotpath) CLI-client Windows token file presence check
   } catch {
     return null
   }

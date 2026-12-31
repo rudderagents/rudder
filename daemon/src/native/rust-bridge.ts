@@ -176,7 +176,7 @@ function dylibFilename(): string {
 
 function execDirPath(): string {
   try {
-    return dirname(realpathSync(process.execPath))
+    return dirname(realpathSync(process.execPath)) // hotpath-lint: allow(no-sync-fs-hotpath) one-time native library discovery cached per process
   } catch {
     return dirname(process.execPath)
   }
@@ -184,7 +184,7 @@ function execDirPath(): string {
 
 function isRegularFile(path: string): boolean {
   try {
-    return existsSync(path) && statSync(path).isFile()
+    return existsSync(path) && statSync(path).isFile() // hotpath-lint: allow(no-sync-fs-hotpath) one-time native library discovery cached per process
   } catch {
     return false
   }
@@ -196,7 +196,7 @@ function candidateLibraryPaths(): string[] {
   const filename = dylibFilename()
   const repoNative = resolve(import.meta.dir, "../../native", filename)
   const execSibling = join(execDirPath(), filename)
-  const inRepoCheckout = existsSync(resolve(import.meta.dir, "../../../crates"))
+  const inRepoCheckout = existsSync(resolve(import.meta.dir, "../../../crates")) // hotpath-lint: allow(no-sync-fs-hotpath) one-time native library discovery cached per process
   const ordered = inRepoCheckout ? [repoNative, execSibling] : [execSibling, repoNative]
   return ordered.filter((candidate, idx) => ordered.indexOf(candidate) === idx)
 }

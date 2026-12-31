@@ -383,7 +383,7 @@ export class CpuWorkerPool {
     const resolved = resolveWorkerPath(options)
     this.workerPath = resolved.path
     this.customWorker = resolved.custom
-    this.hasWorkerFile = existsSync(this.workerPath)
+    this.hasWorkerFile = existsSync(this.workerPath) // hotpath-lint: allow(no-sync-fs-hotpath) one-time worker script check in CpuWorkerPool constructor
     this.compiledWorkerMode = !this.customWorker && !this.hasWorkerFile && isCompiledBunBinary(import.meta.url, Bun.main)
   }
 

@@ -37,7 +37,6 @@ import {
 } from "../store"
 import { protocolReplyCard, replyCardInteraction, type ReplyCard } from "../cards/reply-card"
 import { scopeCovers, scopeFor } from "../allow-scope"
-import { WORKSPACE_ROOT } from "../workspace"
 
 export function findRule(this: SessionServiceHost, id: string): SessionRule {
   const rule = this.rules.find((entry) => entry.id === id)
@@ -659,7 +658,7 @@ export async function ruleAllows(this: SessionServiceHost, sessionId: string, re
 }
 
 export function sessionCwd(this: SessionServiceHost, sessionId: string): string {
-  return this.store.getSession(sessionId)?.cwd || WORKSPACE_ROOT
+  return this.store.getSession(sessionId)?.cwd || this.workspaceRoot()
 }
 
 /** Loosening the mode mid-turn also lets through what this session is already waiting on. */

@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { inflateRawSync } from "node:zlib"
 import { describe, expect, test } from "bun:test"
 import { singleAdapterRegistry } from "./adapter"
@@ -571,17 +571,18 @@ describe("relay performance budgets", () => {
           created_at: ts++,
         })
       }
+      const repoRoot = resolve(import.meta.dir, "..", "..")
       store.insertMessage({
         id: `edit-${i}`,
         session_id: session.id,
         kind: "tool",
         role: "assistant",
-        text: `edit: File Documents/Project/rudder-workspace/rudder/${longPath}`,
+        text: `edit: File ${longPath}`,
         payload: JSON.stringify({
           id: `tool-edit-${i}`,
           tool: "edit",
           title: `Edit ${longPath}`,
-          detail: `/Users/zysuccess/Documents/Project/rudder-workspace/rudder/${longPath}`,
+          detail: join(repoRoot, longPath),
           kind: "edit",
           status: i % 15 === 0 ? "failed" : "completed",
           output: i % 15 === 0 ? "compile error\n" + "e".repeat(1024) : "updated",

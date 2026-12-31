@@ -46,7 +46,7 @@ export function answerProof(token: string, nonce: string, status: number): strin
 export function readChannelFile(path: string): ChannelFile | null {
   let raw: unknown
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"))
+    raw = JSON.parse(readFileSync(path, "utf8")) // hotpath-lint: allow(no-sync-fs-hotpath) startup/shutdown or CLI-only token channel file I/O
   } catch {
     return null
   }
@@ -113,12 +113,12 @@ export function startTokenChannel(options: TokenChannelOptions): { path: string;
   })
   const tmp = `${options.path}.tmp`
   try {
-    rmSync(tmp, { force: true })
-    writeFileSync(tmp, `${JSON.stringify({ port: server.port ?? 0, pid: process.pid, token } satisfies ChannelFile)}\n`, { mode: 0o600 })
+    rmSync(tmp, { force: true }) // hotpath-lint: allow(no-sync-fs-hotpath) startup/shutdown or CLI-only token channel file I/O
+    writeFileSync(tmp, `${JSON.stringify({ port: server.port ?? 0, pid: process.pid, token } satisfies ChannelFile)}\n`, { mode: 0o600 }) // hotpath-lint: allow(no-sync-fs-hotpath) startup/shutdown or CLI-only token channel file I/O
     options.protect?.(tmp)
-    renameSync(tmp, options.path)
+    renameSync(tmp, options.path) // hotpath-lint: allow(no-sync-fs-hotpath) startup/shutdown or CLI-only token channel file I/O
   } catch (error) {
-    rmSync(tmp, { force: true })
+    rmSync(tmp, { force: true }) // hotpath-lint: allow(no-sync-fs-hotpath) startup/shutdown or CLI-only token channel file I/O
     server.stop(true)
     throw error
   }
@@ -128,7 +128,7 @@ export function startTokenChannel(options: TokenChannelOptions): { path: string;
     stop: () => {
       server.stop(true)
       // Only our own file: a newer daemon may already have written its own.
-      if (readChannelFile(options.path)?.token === token) rmSync(options.path, { force: true })
+      if (readChannelFile(options.path)?.token === token) rmSync(options.path, { force: true }) // hotpath-lint: allow(no-sync-fs-hotpath) startup/shutdown or CLI-only token channel file I/O
     },
   }
 }

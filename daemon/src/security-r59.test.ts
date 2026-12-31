@@ -153,7 +153,7 @@ describe("r59 unauthenticated surface", () => {
       const response = await fetch(`${origin}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: big })
       expect(response.status).toBe(413)
       // A normal wrong-token request is still a plain 401.
-      const wrong = await fetch(`${origin}/v1/pair`, { method: "POST", body: JSON.stringify({ token: "x", name: "n" }) })
+      const wrong = await fetch(`${origin}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: "x", name: "n" }) })
       expect(wrong.status).toBe(401)
     } finally {
       started.server.stop(true)
@@ -214,7 +214,7 @@ describe("r59 unauthenticated surface", () => {
           else controller.enqueue(chunk)
         },
       })
-      const response = await fetch(`${origin}/v1/pair`, { method: "POST", body, duplex: "half" } as RequestInit).catch(() => null)
+      const response = await fetch(`${origin}/v1/pair`, { method: "POST", headers: { "content-type": "application/json" }, body, duplex: "half" } as RequestInit).catch(() => null)
       if (response) expect(response.status).toBe(413)
       // 10 MB offered; the server stops after the first few chunks instead of buffering it all.
       expect(pulled).toBeLessThan(total / 4)

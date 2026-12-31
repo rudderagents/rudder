@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Database } from "bun:sqlite"
@@ -1174,5 +1174,35 @@ test("claimDeviceIdentity clears conflicting phone rows across envs while preser
     expect(store.deviceById("watch-inv")?.invited_by).toBe("new-phone")
   } finally {
     store.close()
+  }
+})
+
+test("store.ts migrations stay additive-only outside the legacy pending_session_purges rebuild", () => {
+  const source = readFileSync(join(import.meta.dir, "store.ts"), "utf8")
+  const destructive = /\b(?:DROP\s+TABLE|DROP\s+COLUMN|RENAME\s+TO)\b/gi
+  const matches = source.match(destructive) ?? []
+  // Only the shipped schema_epoch=0 pending_session_purges rebuild is allowlisted.
+  expect(matches.map((m) => m.toUpperCase().replace(/\s+/g, " "))).toEqual(["DROP TABLE", "RENAME TO"])
+  expect(source).toContain("DROP TABLE pending_session_purges;")
+  expect(source).toContain("ALTER TABLE pending_session_purges_v2 RENAME TO pending_session_purges;")
+})
+
+test("directoryReadView enables busy_timeout=2000 and query_only=ON", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rudder-dir-view-"))
+  const store = new Store(join(dir, "rudder.sqlite"))
+  try {
+    const view = store.directoryReadView()
+    try {
+      const source = readFileSync(join(import.meta.dir, "store", "sessions.ts"), "utf8")
+      const block = source.slice(source.indexOf("directoryReadView()"), source.indexOf('reader.exec("BEGIN")') + 25)
+      expect(block).toContain('reader.exec("PRAGMA busy_timeout=2000")')
+      expect(block).toContain('reader.exec("PRAGMA query_only=ON")')
+      expect(view.epoch.length).toBeGreaterThan(0)
+    } finally {
+      view.close()
+    }
+  } finally {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

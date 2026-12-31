@@ -123,24 +123,44 @@ pub(crate) fn seed_schema_epoch(seed_path: &Path) -> u64 {
     0
 }
 
-/// Where a rollback would land: `previous` when its binary is usable, else the seed (D7).
-fn rollback_target(runtimes: &Path, bad: &str, seed: Option<&Seed>) -> Option<(Choice, u64)> {
+enum RollbackLookup {
+    Target(Choice),
+    IncompatibleEpoch,
+    None,
+}
+
+/// Where a rollback would land: `previous` when usable and schema-compatible, else compatible `seed` (D7).
+fn rollback_target(
+    runtimes: &Path,
+    bad: &str,
+    seed: Option<&Seed>,
+    required_epoch: u64,
+) -> RollbackLookup {
+    let mut saw_incompatible = false;
     if let Some(prev) = read_pointer(runtimes, "previous")
         && prev != bad
         && let Some(path) = runtime_binary(runtimes, &prev)
     {
-        let epoch = runtime_schema_epoch(runtimes, &prev);
-        return Some((
-            Choice {
+        if runtime_schema_epoch(runtimes, &prev) >= required_epoch {
+            return RollbackLookup::Target(Choice {
                 path,
                 version: prev,
                 source: Source::Current,
-            },
-            epoch,
-        ));
+            });
+        }
+        saw_incompatible = true;
     }
-    seed.filter(|s| s.version != bad && valid_version(&s.version))
-        .map(|s| (s.to_choice(), seed_schema_epoch(&s.path)))
+    if let Some(s) = seed.filter(|s| s.version != bad && valid_version(&s.version)) {
+        if seed_schema_epoch(&s.path) >= required_epoch {
+            return RollbackLookup::Target(s.to_choice());
+        }
+        saw_incompatible = true;
+    }
+    if saw_incompatible {
+        RollbackLookup::IncompatibleEpoch
+    } else {
+        RollbackLookup::None
+    }
 }
 
 pub fn on_service_start(
@@ -159,13 +179,16 @@ pub fn on_service_start(
         .filter(|t| *t <= now_ms && now_ms - *t < WINDOW_MS)
         .collect();
 
-    if starts.len() >= ROLLBACK_AT
-        && let Some((target, epoch)) = rollback_target(runtimes, &choice.version, seed)
-    {
-        if epoch >= db_epoch(home) {
-            return roll_back(runtimes, choice, target, now_ms);
+    if starts.len() >= ROLLBACK_AT {
+        match rollback_target(runtimes, &choice.version, seed, db_epoch(home)) {
+            RollbackLookup::Target(target) => {
+                return roll_back(runtimes, choice, target, now_ms);
+            }
+            RollbackLookup::IncompatibleEpoch => {
+                warn("rollback skipped: database schema is newer than available rollback runtimes");
+            }
+            RollbackLookup::None => {}
         }
-        warn("rollback skipped: database schema is newer than the previous runtime");
     }
     starts.push(now_ms);
     write_boots(runtimes, &choice.version, &starts);
@@ -350,6 +373,37 @@ mod tests {
             }
         }
         assert!(!e.rt.join("1.3.0/.bad").exists());
+    }
+
+    #[test]
+    fn incompatible_previous_falls_through_to_compatible_seed() {
+        let e = setup("prev-old-seed-ok", "1.3.0", Some("1.1.0"));
+        install_runtime(&e.rt, "1.1.0");
+        fs::write(
+            e.rt.join("1.1.0/runtime.json"),
+            "{\"version\":\"1.1.0\",\"schemaEpoch\":1}",
+        )
+        .unwrap();
+        let seed = seed_at(&e.root, "1.2.0");
+        fs::write(
+            seed.path.parent().unwrap().join("runtime.json"),
+            "{\"version\":\"1.2.0\",\"schemaEpoch\":2}",
+        )
+        .unwrap();
+        fs::create_dir_all(e.root.join("update")).unwrap();
+        fs::write(e.root.join("update/db-epoch"), "2\n").unwrap();
+
+        let t = 1_000_000;
+        assert!(matches!(start(&e, Some(&seed), t), Decision::Run(_)));
+        assert!(matches!(start(&e, Some(&seed), t + 1000), Decision::Run(_)));
+        match start(&e, Some(&seed), t + 2000) {
+            Decision::RolledBack { bad, to } => {
+                assert_eq!(bad, "1.3.0");
+                assert_eq!(to.source, Source::Seed);
+                assert_eq!(to.version, "1.2.0");
+            }
+            other => panic!("expected rollback to compatible seed, got {other:?}"),
+        }
     }
 
     #[test]

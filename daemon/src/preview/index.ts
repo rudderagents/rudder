@@ -167,6 +167,7 @@ export type ValidatedPreviewTarget = {
 type PreviewErrorCode =
   | "preview_disabled"
   | "preview_port_disabled"
+  | "preview_port_read_only"
   | "preview_forbidden_host"
   | "preview_invalid_port"
   | "preview_invalid_path"
@@ -232,7 +233,7 @@ export function validatePreviewTarget(
   selfPorts: ReadonlySet<number> = new Set([DAEMON_PORT]),
 ): ValidatedPreviewTarget {
   const scheme = normalizeScheme(input.scheme)
-  const rawHost = (input.host ?? "127.0.0.1").trim().toLowerCase()
+  const rawHost = (input.host ?? "localhost").trim().toLowerCase()
   if (!ALLOWED_LOOPBACK_HOSTS.has(rawHost)) {
     throw previewError("preview_forbidden_host", `preview host must be loopback, got ${rawHost || "(empty)"}`)
   }
@@ -308,7 +309,11 @@ function rewriteLoopbackRequestHeader(value: string, target: ValidatedPreviewTar
   }
 }
 
-function sanitizeHeaders(raw: Record<string, string> | undefined, target: ValidatedPreviewTarget): Headers {
+function sanitizeHeaders(
+  raw: Record<string, string> | undefined,
+  target: ValidatedPreviewTarget,
+  allowOriginHeaders: boolean,
+): Headers {
   const headers = new Headers()
   if (!raw) return headers
   for (const [k, v] of Object.entries(raw)) {
@@ -316,8 +321,10 @@ function sanitizeHeaders(raw: Record<string, string> | undefined, target: Valida
     if (HOP_BY_HOP_HEADERS.has(lower)) continue
     if (/[\r\n]/.test(k) || /[\r\n]/.test(v)) continue
     if (lower === "origin") {
+      if (!allowOriginHeaders) continue
       headers.set("origin", rewriteLoopbackRequestHeader(v, target, false))
     } else if (lower === "referer") {
+      if (!allowOriginHeaders) continue
       headers.set("referer", rewriteLoopbackRequestHeader(v, target, true))
     } else {
       headers.set(k, v)
@@ -802,13 +809,14 @@ export class PreviewService {
     return changed
   }
 
-  private scheduleBackgroundProbe(sessionId: string, port: number, scheme: PreviewScheme, path: string): void {
+  private scheduleBackgroundProbe(sessionId: string, port: number, scheme: PreviewScheme): void {
     if (this.disposed || isSensitiveLoopbackPort(port)) return
     if (this.pendingProbeTimers.has(port)) return
     const timer = setTimeout(() => {
       this.pendingProbeTimers.delete(port)
       if (this.disposed || !this.isEnabled()) return
-      void this.probeLoopbackWeb(port, scheme, path).then((result) => {
+      // Never auto-probe untrusted paths, query strings, or redirects extracted from agent/tool output.
+      void this.probeLoopbackWeb(port, scheme, "/", { followRedirects: false }).then((result) => {
         if (this.disposed) return
         if (result.isWeb) {
           this.broadcast(eventFrame("preview.ports.updated", { sessionId, enabled: this.isEnabled(), port }))
@@ -904,7 +912,7 @@ export class PreviewService {
     for (const item of urls) {
       this.upsertDetectedCandidate(sessionId, item, now)
       if (this.isPortShared(item.port, true)) {
-        this.scheduleBackgroundProbe(sessionId, item.port, item.scheme, item.path)
+        this.scheduleBackgroundProbe(sessionId, item.port, item.scheme)
       }
     }
     if (pruned) {
@@ -916,11 +924,12 @@ export class PreviewService {
     port: number,
     scheme: PreviewScheme = "http",
     path = "/",
-    options: { force?: boolean; allowExplicit?: boolean; listening?: Map<number, string> } = {},
+    options: { force?: boolean; allowExplicit?: boolean; followRedirects?: boolean; listening?: Map<number, string> } = {},
   ): Promise<ProbeResult> {
     const selfPorts = this.readSelfPorts()
     const target = validatePreviewTarget({ scheme, port, path }, selfPorts)
-    const cacheKey = `${target.scheme}:${target.port}:${target.path}`
+    const followRedirects = options.followRedirects !== false
+    const cacheKey = `${target.scheme}:${target.port}:${target.path}:${followRedirects ? "r" : "nr"}`
     const now = Date.now()
     if (!options.force) {
       const cached = this.probeCache.get(cacheKey)
@@ -970,7 +979,7 @@ export class PreviewService {
           const rawLocation = response.headers.get("location")
           await cancelBodySafely(response.body)
           let followed = false
-          if (rawLocation) {
+          if (followRedirects && rawLocation) {
             const sanitized = sanitizePreviewLocation(rawLocation, current.upstreamURL, (p) => p === target.port)
             if (sanitized) {
               const nextUrl = new URL(sanitized, current.upstreamURL)
@@ -1094,15 +1103,22 @@ export class PreviewService {
     )
     if (activeCandidates.length === 0) return { enabled: true, targets: [] }
 
+    const allowedPorts = this.getAllowedPorts()
     const listening = await this.discoverListeningCached(Boolean(options.refresh))
     const probed = await Promise.all(
-      activeCandidates.map(async (candidate) => ({
-        candidate,
-        probe: await this.probeLoopbackWeb(candidate.port, candidate.scheme, candidate.path, {
-          force: options.refresh,
-          listening,
-        }),
-      })),
+      activeCandidates.map(async (candidate) => {
+        const explicitlyAllowed = allowedPorts.has(candidate.port)
+        // Probe only "/" without redirect following for unapproved auto-detected ports.
+        const probePath = explicitlyAllowed ? candidate.path : "/"
+        return {
+          candidate,
+          probe: await this.probeLoopbackWeb(candidate.port, candidate.scheme, probePath, {
+            force: options.refresh,
+            followRedirects: explicitlyAllowed,
+            listening,
+          }),
+        }
+      }),
     )
 
     const targets: VerifiedPreviewTarget[] = []
@@ -1262,7 +1278,14 @@ export class PreviewService {
       throw previewError("invalid", `preview request body exceeds ${PREVIEW_MAX_REQUEST_BYTES} bytes`)
     }
     const method = (input.method ?? "GET").trim().toUpperCase()
-    const headers = sanitizeHeaders(input.headers, target)
+    const explicitlyAllowed = this.getAllowedPorts().has(target.port)
+    if (!explicitlyAllowed && method !== "GET" && method !== "HEAD") {
+      throw previewError(
+        "preview_port_read_only",
+        `only GET and HEAD are allowed on auto-detected preview port ${target.port}; allow it on this computer first`,
+      )
+    }
+    const headers = sanitizeHeaders(input.headers, target, explicitlyAllowed)
     headers.set("host", `localhost:${target.port}`)
     const sendBody = method !== "GET" && method !== "HEAD" && input.body && input.body.byteLength > 0
       ? new Uint8Array(input.body)

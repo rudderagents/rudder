@@ -77,9 +77,9 @@ export class LiveActivityNotifier {
     return { ok: true, ended: true, legacyRetired: true }
   }
 
-  async end(activityId: string): Promise<{ ok: true }> {
+  async end(activityId: string, deviceKey?: string): Promise<{ ok: true }> {
     const row = this.store.liveActivityByActivity(activityId)
-    if (!row) return { ok: true }
+    if (!row || (deviceKey !== undefined && row.device_key !== deviceKey)) return { ok: true }
     this.store.deleteLiveActivityByKeys(row.session_id, row.activity_id)
     await this.pushEnd(row)
     return { ok: true }

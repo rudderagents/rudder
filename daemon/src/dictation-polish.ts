@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { DAEMON_PORT } from "./config"
+import { SENSITIVE_LOOPBACK_PORTS } from "./preview"
 
 export type DictationPolishFormat = "openaiCompatible" | "anthropic"
 
@@ -99,15 +101,70 @@ const DEFAULT_PROBE_TIMEOUT_MS = 8000
 const MAX_PROJECT_TERMS = 80
 const MAX_TERM_LENGTH = 80
 
+const ALLOWED_LOCAL_LLM_PORTS = new Set([11434, 1234])
+
+function normalizeHostForPolicy(hostname: string): string {
+  let host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "")
+  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host)
+  if (mappedDotted) return mappedDotted[1]
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host)
+  if (mappedHex) {
+    const hi = Number.parseInt(mappedHex[1], 16)
+    const lo = Number.parseInt(mappedHex[2], 16)
+    host = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+  }
+  return host
+}
+
 export function isLocalBaseUrl(baseUrl: string): boolean {
   const trimmed = baseUrl.trim()
   if (!trimmed) return false
   try {
     const parsed = new URL(trimmed)
-    const host = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1")
-    return host === "localhost" || host === "127.0.0.1" || host === "::1"
+    const host = normalizeHostForPolicy(parsed.hostname)
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host === "::" || /^127\./.test(host)
   } catch {
     return false
+  }
+}
+
+function urlPort(parsed: URL): number {
+  return parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80
+}
+
+function isPrivateIpOrHost(host: string): boolean {
+  if (/^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true
+  const m172 = /^172\.(\d{1,3})\./.exec(host)
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true
+  const m100 = /^100\.(\d{1,3})\./.exec(host)
+  if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true
+  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true
+  return false
+}
+
+/** True when a remote paired device attempts to target private LAN/tailnet or non-LLM loopback endpoints. */
+export function isRestrictedRemotePolishBaseUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  const host = normalizeHostForPolicy(parsed.hostname)
+  if (isLocalBaseUrl(trimmed)) return !ALLOWED_LOCAL_LLM_PORTS.has(urlPort(parsed))
+  return isPrivateIpOrHost(host)
+}
+
+function assertAllowedPolishPort(baseUrl: string, selfPorts: ReadonlySet<number>): void {
+  if (!baseUrl || !isLocalBaseUrl(baseUrl)) return
+  const port = urlPort(new URL(baseUrl))
+  if (selfPorts.has(port)) {
+    throw Object.assign(new Error("baseUrl cannot target rudderd"), { code: "invalid" })
+  }
+  if (SENSITIVE_LOOPBACK_PORTS.has(port) && !ALLOWED_LOCAL_LLM_PORTS.has(port)) {
+    throw Object.assign(new Error(`baseUrl cannot target restricted local port ${port}`), { code: "invalid" })
   }
 }
 
@@ -274,20 +331,9 @@ function extractChatText(apiFormat: DictationPolishFormat, json: unknown): strin
   return null
 }
 
-function extractErrorDetail(bodyText: string): string | undefined {
-  const trimmed = bodyText.trim()
-  if (!trimmed) return undefined
-  try {
-    const parsed = JSON.parse(trimmed) as { error?: { message?: unknown } | string; message?: unknown }
-    if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim().slice(0, 200)
-    if (parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") {
-      return parsed.error.message.trim().slice(0, 200)
-    }
-    if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim().slice(0, 200)
-  } catch {
-    // Plain text error body falls through to truncated slice.
-  }
-  return trimmed.slice(0, 200)
+function extractErrorDetail(_bodyText: string): string | undefined {
+  // Never echo raw upstream response bodies back to remote clients (prevents SSRF service disclosure).
+  return undefined
 }
 
 function sanitizeTerms(rawTerms: unknown): string[] {
@@ -327,6 +373,7 @@ export class DictationPolishService {
   private readonly fetchImpl: FetchLike
   private readonly polishTimeoutMs: number
   private readonly probeTimeoutMs: number
+  private readonly selfPorts: ReadonlySet<number>
   private config: DictationPolishStored
   private saveQueue: Promise<void> = Promise.resolve()
 
@@ -335,11 +382,13 @@ export class DictationPolishService {
     fetchImpl?: FetchLike
     polishTimeoutMs?: number
     probeTimeoutMs?: number
+    selfPorts?: ReadonlySet<number>
   }) {
     this.filePath = options.dataDir ? join(options.dataDir, "dictation-polish.json") : null
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
     this.polishTimeoutMs = options.polishTimeoutMs ?? DEFAULT_POLISH_TIMEOUT_MS
     this.probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
+    this.selfPorts = options.selfPorts ?? new Set([DAEMON_PORT])
     this.config = this.load()
   }
 
@@ -353,7 +402,11 @@ export class DictationPolishService {
       if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled)
       if (patch.includeProjectTerms !== undefined) next.includeProjectTerms = Boolean(patch.includeProjectTerms)
       if (patch.apiFormat !== undefined) next.apiFormat = normalizeFormat(patch.apiFormat)
-      if (patch.baseUrl !== undefined) next.baseUrl = normalizeBaseUrl(String(patch.baseUrl))
+      if (patch.baseUrl !== undefined) {
+        const normalized = normalizeBaseUrl(String(patch.baseUrl))
+        assertAllowedPolishPort(normalized, this.selfPorts)
+        next.baseUrl = normalized
+      }
       if (patch.model !== undefined) next.model = String(patch.model).trim()
 
       if (patch.baseUrl !== undefined && !sameOrigin(this.config.baseUrl, next.baseUrl)) next.apiKey = ""
@@ -523,6 +576,7 @@ export class DictationPolishService {
   }): { apiFormat: DictationPolishFormat; baseUrl: string; apiKey: string; model: string; isLocal: boolean } {
     const apiFormat = overrides?.apiFormat !== undefined ? normalizeFormat(overrides.apiFormat) : this.config.apiFormat
     const baseUrl = overrides?.baseUrl !== undefined ? normalizeBaseUrl(overrides.baseUrl) : this.config.baseUrl
+    assertAllowedPolishPort(baseUrl, this.selfPorts)
     const overrideKey = typeof overrides?.apiKey === "string" ? overrides.apiKey.trim() : ""
     const apiKey = overrideKey || (sameOrigin(baseUrl, this.config.baseUrl) ? this.config.apiKey : "")
     const model = overrides?.model !== undefined ? overrides.model.trim() : this.config.model

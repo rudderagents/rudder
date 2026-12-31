@@ -54,9 +54,9 @@ export const NATIVE_PATH_HOST: PathHost = {
   windows: isWindows(),
   // On Windows the native call (GetFinalPathNameByHandle) also expands 8.3 short names (`SSH~1` → `.ssh`) and
   // follows junctions, so a hidden or outside folder cannot hide behind another spelling of itself.
-  realpath: isWindows() ? realpathSync.native : realpathSync,
+  realpath: isWindows() ? realpathSync.native : realpathSync, // hotpath-lint: allow(no-sync-fs-hotpath) sync PathHost fallback for startup and CLI; hot paths use realpathAsync/isSymbolicLinkAsync
   // Node and Bun report junctions as symbolic links on Windows.
-  isSymbolicLink: (path) => lstatSync(path).isSymbolicLink(),
+  isSymbolicLink: (path) => lstatSync(path).isSymbolicLink(), // hotpath-lint: allow(no-sync-fs-hotpath) sync PathHost fallback for startup and CLI; hot paths use realpathAsync/isSymbolicLinkAsync
   realpathAsync: (path) => realpath(path),
   isSymbolicLinkAsync: async (path) => (await lstat(path)).isSymbolicLink(),
 }

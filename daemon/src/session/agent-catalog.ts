@@ -32,7 +32,7 @@ import {
   type RudderPermissionMode,
 } from "../adapter/types"
 import { eventFrame } from "../protocol"
-import { resolveSafeAsync, WORKSPACE_ROOT } from "../workspace"
+import { resolveSafeAsync } from "../workspace"
 
 /**
  * Probes every agent again (each adapter caches its own answer, see `cachedDetect`) and broadcasts `agents.upsert`
@@ -281,7 +281,7 @@ export async function listCommands(this: SessionServiceHost, sessionId: string, 
   if (!sessionId && draft) {
     const adapter = this.adapters.get(draft.agent)
     if (!adapter || adapter.spec.id !== draft.agent) throw Object.assign(new Error("agent not found"), { code: "not_found" })
-    const workspaceRoot = this.hooks.workspaceRoot ?? WORKSPACE_ROOT
+    const workspaceRoot = this.workspaceRoot()
     const cwd = draft.cwd.trim() ? await resolveSafeAsync(draft.cwd, workspaceRoot) : workspaceRoot
     if (!(await isDirectory(cwd))) throw Object.assign(new Error(`folder not found: ${cwd}`), { code: "not_found" })
     const commands = await adapter.listCommands?.(cwd, undefined, {
@@ -301,7 +301,7 @@ export async function listCommands(this: SessionServiceHost, sessionId: string, 
   const session = this.store.getSession(sessionId)
   if (!session) throw Object.assign(new Error("session not found"), { code: "not_found" })
   const adapter = this.adapters.get(session.agent)
-  const cwd = session.cwd || WORKSPACE_ROOT
+  const cwd = session.cwd || this.workspaceRoot()
   const commands = await adapter?.listCommands?.(cwd, session.native_id ?? undefined, {
     sessionId,
     permissionMode: this.modeForLaunch(session.agent, session.permission_mode || "ask").mode,
@@ -459,9 +459,10 @@ export async function listModels(this: SessionServiceHost, params: Record<string
   const adapter = this.adapters.get(agentId)
   if (!adapter) throw Object.assign(new Error(`unknown agent ${agentId}`), { code: "invalid" })
   let listed: AgentModel[] | undefined
-  let cwd = WORKSPACE_ROOT
+  const root = this.workspaceRoot()
+  let cwd = root
   if (params.modelDraftId !== undefined && adapter.prepareModels) {
-    cwd = typeof params.cwd === "string" && params.cwd.trim() ? await resolveSafeAsync(params.cwd) : WORKSPACE_ROOT
+    cwd = typeof params.cwd === "string" && params.cwd.trim() ? await resolveSafeAsync(params.cwd, root) : root
     if (!(await isDirectory(cwd))) throw Object.assign(new Error(`folder not found: ${cwd}`), { code: "not_found" })
     const key = this.modelDraftKey(params.modelDraftId, deviceKey, agentId, cwd)
     const permissionMode = this.choosePermissionMode(agentId, params.permissionMode ?? this.defaultPermissionMode())
@@ -480,7 +481,7 @@ export async function listModels(this: SessionServiceHost, params: Record<string
   })
   // The folder only picks the config to read; an unknown or unsafe one falls back to the workspace root.
   if (params.modelDraftId === undefined && typeof params.cwd === "string" && params.cwd.trim()) {
-    const asked = await resolveSafeAsync(params.cwd).catch(() => undefined)
+    const asked = await resolveSafeAsync(params.cwd, root).catch(() => undefined)
     if (asked && (await isDirectory(asked))) cwd = asked
   }
   const effective = await effectiveDefault(adapter, cwd, models)

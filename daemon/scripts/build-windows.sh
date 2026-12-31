@@ -76,6 +76,12 @@ print_sha256() {
 
 version=$(bun run src/main.ts --version | sed 's/^rudder //')
 win_version="${version%%-*}.0"
+notices=../packaging/notices
+# The notices name the Bun release whose license text they carry; a different Bun needs them refreshed first.
+if [ "$(bun --version)" != "$(tr -d '[:space:]' < "$notices/BUN_VERSION")" ]; then
+  echo "bun $(bun --version) differs from $notices/BUN_VERSION; refresh BUN-LICENSE.md from that Bun release" >&2
+  exit 1
+fi
 dist=${RUDDER_DIST:-dist}
 mkdir -p "$dist"
 skip_launcher=${RUDDER_SKIP_LAUNCHER:-0}

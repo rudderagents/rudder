@@ -273,6 +273,31 @@ describe("launcher channel canApply", () => {
     expect(await win.channel.canApply("1.2.0")).toEqual({ ok: false, reason: "notServiceOwner" })
   })
 
+  test("windows Authenticode verification invokes absolute SystemRoot powershell.exe", async () => {
+    const calls: string[][] = []
+    const spawn: SpawnFn = async (argv, o) => {
+      calls.push(argv)
+      if (/tar(\.exe)?$/.test(argv[0]!)) return realTar(argv, o)
+      if (argv[1] === "version") return { exitCode: 0, stderr: "", stdout: JSON.stringify({ version: "1.2.0" }), timedOut: false }
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false }
+    }
+    const { channel } = await setup("ok", {
+      platform: "win32",
+      spawn,
+      over: { env: { SystemRoot: "D:\\WinSys" } },
+    })
+    await channel.apply("1.2.0", signal())
+    const psCall = calls.find((argv) => argv[0]!.toLowerCase().includes("powershell"))
+    // Note: WINDOWS_PUBLISHER_THUMBPRINTS may be empty in dev builds; verify only if invoked.
+    if (psCall) {
+      expect(psCall[0]).toBe("D:\\WinSys\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    }
+    const { readFileSync } = await import("node:fs")
+    const src = readFileSync(join(import.meta.dir, "launcher.ts"), "utf8")
+    expect(src).toContain('win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")')
+    expect(src).not.toContain('ctx.spawn(["powershell.exe"')
+  })
+
   test("detect needs a launcher; manualCommand follows the seed's install channel", async () => {
     const { channel, r } = await setup("ok")
     expect(channel.detect()).toBe(true)

@@ -16,6 +16,29 @@ import { compareVersions, firstSemver, resolvedBinaryCached } from "./version"
 
 export const OPENCODE_MIN_VERSION = "1.14.19"
 
+/** Accepts only the exact loopback HTTP origin we bound `opencode serve` to, rejecting forged stdout/stderr URLs. */
+export function parseLoopbackListenUrl(raw: string, expectedPort: number): string | null {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return null
+  }
+  if (
+    parsed.protocol !== "http:"
+    || parsed.hostname !== "127.0.0.1"
+    || parsed.port !== String(expectedPort)
+    || parsed.pathname !== "/"
+    || parsed.username !== ""
+    || parsed.password !== ""
+    || parsed.search !== ""
+    || parsed.hash !== ""
+  ) {
+    return null
+  }
+  return `http://127.0.0.1:${expectedPort}`
+}
+
 const LISTEN_RE = /server listening on\s+(https?:\/\/\S+)/i
 const BUSY_RE = /SQLITE_BUSY|database is locked/i
 const LISTEN_TIMEOUT_MS = 30_000
@@ -351,16 +374,25 @@ export class OpencodeServer {
     })
     const drain = async (stream: ReadableStream<Uint8Array>, isErr: boolean) => {
       const decoder = new TextDecoder()
+      let listenBuf = ""
       let seen = false
       for await (const chunk of stream) {
         const text = decoder.decode(chunk, { stream: true })
         if (isErr) stderr = (stderr + text).slice(-STDERR_MAX)
+        output = (output + text).slice(-STDERR_MAX)
         if (!seen) {
-          output = (output + text).slice(-STDERR_MAX)
-          const match = LISTEN_RE.exec(output)
-          if (match) {
-            seen = true
-            listening(match[1] as string)
+          listenBuf = (listenBuf + text).slice(-STDERR_MAX)
+          while (!seen) {
+            const match = LISTEN_RE.exec(listenBuf)
+            if (!match) break
+            const verified = parseLoopbackListenUrl(match[1] as string, port)
+            if (verified) {
+              seen = true
+              listening(verified)
+            } else {
+              // Ignore forged URLs (e.g. from workspace plugins) without aborting readiness detection.
+              listenBuf = listenBuf.slice(match.index + match[0].length)
+            }
           }
         }
       }
@@ -395,7 +427,8 @@ export class OpencodeServer {
     if ("code" in outcome) return fail(`opencode exited early (code ${outcome.code})`)
     if ("timeout" in outcome) return fail(`opencode did not start listening within ${LISTEN_TIMEOUT_MS / 1000} s`)
 
-    const url = outcome.url.replace(/\/+$/, "")
+    const url = parseLoopbackListenUrl(outcome.url, port)
+    if (!url) return fail(`opencode reported unexpected listen URL "${redactSecrets(outcome.url)}"`)
     let version: string
     try {
       const res = await fetch(`${url}/global/health`, {

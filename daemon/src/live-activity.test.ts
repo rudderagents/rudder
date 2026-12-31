@@ -132,7 +132,12 @@ describe("legacy per-session live activity scavenger", () => {
       started_at: 2,
     })
 
-    const endRes = await h.service.invoke("liveActivity.end", { activityId: "act-1" }, "e1")
+    const wrongDevice = await h.service.invoke("liveActivity.end", { activityId: "act-1" }, "e-other", { deviceKey: "other-device-key" })
+    expect(wrongDevice.type).toBe("result")
+    expect(h.store.liveActivityByActivity("act-1")).not.toBeNull()
+    expect(h.posts).toHaveLength(0)
+
+    const endRes = await h.service.invoke("liveActivity.end", { activityId: "act-1" }, "e1", { deviceKey: SESSION_KEY })
     expect(endRes.type).toBe("result")
     expect(h.store.liveActivityByActivity("act-1")).toBeNull()
     expect(h.posts).toHaveLength(1)

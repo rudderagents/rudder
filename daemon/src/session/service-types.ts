@@ -121,6 +121,7 @@ export interface SessionServiceHost {
   startedAt: number
   projectionAttachments?: ProjectionAttachments
   requireHandoff(): Handoff
+  workspaceRoot(): string
   invoke: SessionServiceFacade["invoke"]
   activity(): { runningTurns: number; pendingApprovals: number }
   requireNotDraining(): void

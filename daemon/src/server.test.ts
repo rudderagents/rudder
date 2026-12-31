@@ -335,7 +335,7 @@ test("directorySyncRequiresNegotiation", async () => {
     const before = await client.call("session.list")
     expect((await client.call("session.directorySync")).error).toMatchObject({ code: "unknown_method" })
     const hello = await client.call("hello", { features: ["directorySync"] })
-    expect(hello.result).toMatchObject({ features: ["directorySync"] })
+    expect(hello.result).toMatchObject({ features: expect.arrayContaining(["effectiveSettings", "directorySync"]) })
     for (const invalid of [null, [], 1, { base: null }, { cursor: "x", extra: true }]) {
       expect((await client.call("session.directorySync", invalid)).error).toMatchObject({ code: "invalid" })
     }
@@ -362,10 +362,11 @@ test("hello accepts the turn activity features only for clients that ask for the
   const { sessionKey } = await paired.json() as { sessionKey: string }
   const client = await connect(port, sessionKey)
   try {
+    const base = ["compaction", "contextWindow", "lastTurn", "turnChanges", "modelDraft", "effectiveSettings", "localPreview", "gitActions", "guideTour"]
     const asked = await client.call("hello", { features: ["turn.activity.v1", "turn.continue.v1"] })
-    expect((asked.result as Record<string, unknown>).features).toEqual(["turn.activity.v1", "turn.continue.v1"])
+    expect((asked.result as Record<string, unknown>).features).toEqual([...base, "turn.activity.v1", "turn.continue.v1"])
     const older = await client.call("hello", { features: ["delta"] })
-    expect((older.result as Record<string, unknown>).features).toEqual(["delta"])
+    expect((older.result as Record<string, unknown>).features).toEqual([...base, "delta"])
   } finally {
     client.ws.close()
     await client.closed
@@ -406,7 +407,7 @@ test("hello includes directoryEpoch when directorySync is enabled", async () => 
     expect(memResult.directoryEpoch).toBeUndefined()
     expect("directoryEpoch" in memResult).toBe(false)
     expect(memResult.projectionEpoch).toBeUndefined()
-    expect(memResult.features).toEqual([])
+    expect(memResult.features).toEqual(["compaction", "contextWindow", "lastTurn", "turnChanges", "modelDraft", "effectiveSettings", "localPreview", "gitActions", "guideTour"])
   } finally {
     diskClient.ws.close()
     memClient.ws.close()
@@ -1176,15 +1177,16 @@ describe("cards capability negotiation", () => {
     const { sessionKey } = await response.json() as { sessionKey: string }
     const client = await connect(port, sessionKey)
     try {
+      const base = ["compaction", "contextWindow", "lastTurn", "turnChanges", "modelDraft", "effectiveSettings", "localPreview", "gitActions", "guideTour"]
       const first = await client.call("hello", { features: ["delta"] })
       expect(first.result).toMatchObject({
-        features: ["delta"],
+        features: [...base, "delta"],
         cards: { answerSpec: 1, replyCard: 1 },
         questionAnswerSpec: 1,
       })
       const second = await client.call("hello", { features: [] })
       expect(second.result).toMatchObject({
-        features: [],
+        features: base,
         cards: { answerSpec: 1, replyCard: 1 },
         questionAnswerSpec: 1,
       })

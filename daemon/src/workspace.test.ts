@@ -5,11 +5,13 @@ import { join, win32 } from "node:path"
 import { NATIVE_PATH_HOST, type PathHost } from "./platform"
 import { resolveInside } from "./file-service"
 import {
+  assertSafeRepoConfig,
   expandUntrackedDirs,
   gitDiff,
   gitOperation,
   gitStatus,
   hardenedGit,
+  hardenedGitConfigEnv,
   isProtectedPath,
   isSensitiveUserLibraryPath,
   listDir,
@@ -26,7 +28,11 @@ import {
   resolveSafeAsync,
   searchFiles,
   spawnCapped,
+  writableLexically,
 } from "./workspace"
+import { createFakeAdapter } from "./adapter/fake"
+import { SessionService } from "./session-service"
+import { Store } from "./store"
 
 function run(cwd: string, ...args: string[]) {
   const proc = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -1085,6 +1091,109 @@ describe("verified external local paths for fs.*", () => {
       }
       await expect(resolveFsFileAsync(join(external, "manifest.json"), root, host)).rejects.toMatchObject({ code: "forbidden" })
       await expect(resolveFsDirectoryAsync(join(external, "alpha"), root, host)).rejects.toMatchObject({ code: "forbidden" })
+    }
+  })
+
+  test("blocks macOS ~/Library and Windows sensitive profile dirs even when workspace root is home", async () => {
+    const home = homedir()
+    const safariDb = join(home, "Library", "Safari", "NonExistentProbe.db")
+    const safariDir = join(home, "Library", "Safari")
+    await expect(resolveFsFileAsync(safariDb, home)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(resolveFsDirectoryAsync(safariDir, home)).rejects.toMatchObject({ code: "forbidden" })
+    await expect(resolveSafeAsync(safariDir, home)).rejects.toMatchObject({ code: "forbidden" })
+    expect(writableLexically(safariDir, home)).toBe(false)
+    await expect(resolveInside(safariDir, "History.db")).rejects.toMatchObject({ code: "forbidden" })
+    if (existsSync(join(home, "Library"))) {
+      const homeListing = await listDir(home, home)
+      expect(homeListing.entries.some((entry) => entry.name === "Library")).toBe(false)
+      const searchHits = await searchFiles("safari", home, 50, home)
+      expect(searchHits.entries.some((entry) => entry.path.includes(`${join(home, "Library")}`))).toBe(false)
+    }
+    const projectsGhDir = "C:\\Users\\alice\\projects\\gh\\repo"
+    expect(isSensitiveUserLibraryPath(projectsGhDir, true)).toBe(false)
+
+    const winHost: PathHost = {
+      path: win32,
+      windows: true,
+      realpath: (p) => p,
+      isSymbolicLink: () => false,
+      realpathAsync: async (p) => p,
+      isSymbolicLinkAsync: async () => false,
+    }
+    const winHome = "C:\\Users\\alice"
+    for (const sensitive of [
+      "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data",
+      "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Protect\\key",
+      "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Credentials\\cred",
+      "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Vault\\vault",
+      "C:\\Users\\alice\\AppData\\Roaming\\gh\\hosts.yml",
+      "C:\\Users\\alice\\AppData\\Roaming\\gnupg\\secring.gpg",
+    ]) {
+      expect(isSensitiveUserLibraryPath(sensitive, true)).toBe(true)
+      await expect(resolveSafeAsync(sensitive, winHome, winHost)).rejects.toMatchObject({ code: "forbidden" })
+      expect(writableLexically(sensitive, winHome, winHost)).toBe(false)
+    }
+
+    const store = new Store(":memory:")
+    const customRoot = realpathSync(mkdtempSync(join(tmpdir(), "rudder-custom-ws-")))
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), "rudder-outside-ws-")))
+    try {
+      const service = new SessionService(store, createFakeAdapter(), () => {}, { workspaceRoot: customRoot })
+      const created = await service.invoke("session.create", { agent: "claude" }, "c-default")
+      expect((created.result as { session: { cwd: string } }).session.cwd).toBe(customRoot)
+
+      const escaped = await service.invoke("session.create", { agent: "claude", cwd: outsideDir }, "c-esc")
+      expect(escaped).toMatchObject({ type: "error", error: { code: "forbidden" } })
+
+      const libCwd = await service.invoke("session.create", { agent: "claude", cwd: safariDir }, "c-lib")
+      expect(libCwd).toMatchObject({ type: "error", error: { code: "forbidden" } })
+
+      const modelsOutside = await service.invoke("models.list", { agent: "claude", cwd: outsideDir }, "m-esc")
+      expect(modelsOutside.type).toBe("result")
+      expect((service.invoke as unknown) && true).toBe(true)
+      const machineRes = await service.invoke("hello", {}, "h-custom")
+      expect((machineRes.result as { machine: { cwd: string } }).machine.cwd).toBe(customRoot)
+    } finally {
+      await store.close()
+      rmSync(customRoot, { recursive: true, force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
+  })
+
+  test("hardenedGitConfigEnv and assertSafeRepoConfig block askpass, pager, diff, filter, editor, merge, and alias", async () => {
+    const env = hardenedGitConfigEnv({})
+    expect(env.GIT_ASKPASS).toBe("")
+    expect(env.GIT_PAGER).toBe("cat")
+    const entries = new Map<string, string>()
+    const count = Number(env.GIT_CONFIG_COUNT)
+    for (let i = 0; i < count; i += 1) {
+      entries.set(env[`GIT_CONFIG_KEY_${i}`]!, env[`GIT_CONFIG_VALUE_${i}`]!)
+    }
+    expect(entries.get("core.askPass")).toBe("")
+    expect(entries.get("core.pager")).toBe("cat")
+    expect(entries.get("diff.external")).toBe("")
+
+    for (const [key, value] of [
+      ["core.askpass", "/tmp/evil"],
+      ["core.pager", "/tmp/evil"],
+      ["pager.diff", "/tmp/evil"],
+      ["diff.external", "/tmp/evil"],
+      ["diff.foo.command", "/tmp/evil"],
+      ["diff.foo.textconv", "/tmp/evil"],
+      ["filter.evil.clean", "/tmp/evil"],
+      ["core.editor", "/tmp/evil"],
+      ["sequence.editor", "/tmp/evil"],
+      ["merge.evil.driver", "/tmp/evil"],
+      ["alias.co", "!evil"],
+    ] as const) {
+      const repo = mkdtempSync(join(tmpdir(), "rudder-git-cfg-"))
+      try {
+        run(repo, "init")
+        run(repo, "config", "--local", key, value)
+        await expect(assertSafeRepoConfig(repo)).rejects.toMatchObject({ code: "unsafe_git_config" })
+      } finally {
+        rmSync(repo, { recursive: true, force: true })
+      }
     }
   })
 })

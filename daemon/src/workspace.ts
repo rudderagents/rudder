@@ -116,9 +116,15 @@ const POSIX_SENSITIVE_ROOTS = ["/etc", "/private/etc", "/var/db", "/private/var/
 const WINDOWS_SENSITIVE_USER_DIRS = [
   "\\google\\chrome\\user data",
   "\\microsoft\\edge\\user data",
+  "\\microsoft\\protect",
+  "\\microsoft\\credentials",
+  "\\microsoft\\vault",
   "\\bravesoftware",
   "\\mozilla\\firefox\\profiles",
   "\\1password",
+  "\\appdata\\roaming\\gh",
+  "\\appdata\\local\\gh",
+  "\\gnupg",
 ]
 
 export function hasPathHiddenSegment(path: string): boolean {
@@ -361,6 +367,14 @@ function judgeResolved(root: string, candidate: string, realRoot: string, real: 
     throw hiddenPath()
   }
   assertNotProtected([candidate, real], host)
+  if (
+    isSystemSensitivePath(candidate, host.windows)
+    || isSystemSensitivePath(real, host.windows)
+    || isSensitiveUserLibraryPath(candidate, host.windows)
+    || isSensitiveUserLibraryPath(real, host.windows)
+  ) {
+    throw outsideWorkspace()
+  }
 }
 
 // Returns the requested spelling; both it and its symlink-resolved target must stay under root, and neither may
@@ -380,6 +394,7 @@ export function writableLexically(input: string, root = WORKSPACE_ROOT, host: Pa
   try {
     const candidate = lexicalCandidate(input, root, host)
     if (hasHiddenSegment(host.path.relative(root, candidate), host)) return false
+    if (isSystemSensitivePath(candidate, host.windows) || isSensitiveUserLibraryPath(candidate, host.windows)) return false
     return !isProtectedPath(candidate, host)
   } catch {
     return false
@@ -455,10 +470,8 @@ export async function listDir(path: string, root = WORKSPACE_ROOT) {
   const visible = entries.filter((entry) => {
     if (entry.name.startsWith(".")) return false
     const full = join(abs, entry.name)
-    if (isProtectedPath(full)) return false
-    if (resolved.external && (entry.isSymbolicLink() || isSystemSensitivePath(full, windows) || isSensitiveUserLibraryPath(full, windows))) {
-      return false
-    }
+    if (isProtectedPath(full) || isSystemSensitivePath(full, windows) || isSensitiveUserLibraryPath(full, windows)) return false
+    if (resolved.external && entry.isSymbolicLink()) return false
     return true
   })
   const prepared = await Promise.all(
@@ -653,6 +666,9 @@ export function hardenedGitConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): 
     ["core.hooksPath", "/dev/null"],
     ["submodule.recurse", "false"],
     ["core.gitProxy", ""],
+    ["core.askPass", ""],
+    ["core.pager", "cat"],
+    ["diff.external", ""],
     ["protocol.ext.allow", "never"],
     ["protocol.fd.allow", "never"],
   ]
@@ -660,6 +676,8 @@ export function hardenedGitConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): 
   const offset = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 0
   const env: Record<string, string> = {
     GIT_OPTIONAL_LOCKS: "0",
+    GIT_ASKPASS: "",
+    GIT_PAGER: "cat",
     GIT_CONFIG_COUNT: String(offset + pairs.length),
   }
   pairs.forEach(([key, value], index) => {
@@ -670,7 +688,7 @@ export function hardenedGitConfigEnv(baseEnv: NodeJS.ProcessEnv = process.env): 
 }
 
 const UNSAFE_LOCAL_CONFIG_REGEX =
-  "^(core\\.sshcommand|core\\.gitproxy|credential\\.|protocol\\.|ssh\\.variant$|remote\\..*\\.(uploadpack|receivepack)$|url\\..*\\.(insteadof|pushinsteadof)$|gpg\\.)"
+  "^(core\\.(sshcommand|gitproxy|askpass|pager|editor)|sequence\\.editor|pager\\.|diff\\.external$|diff\\..*\\.(command|textconv)$|filter\\.|merge\\..*\\.driver$|alias\\.|credential\\.|protocol\\.|ssh\\.variant$|remote\\..*\\.(uploadpack|receivepack)$|url\\..*\\.(insteadof|pushinsteadof)$|gpg\\.)"
 const SAFE_GIT_URL_SCHEMES = new Set(["https", "http", "ssh", "git", "file"])
 
 function isSafeGitRemoteUrl(url: string): boolean {
@@ -1233,8 +1251,8 @@ export async function searchFiles(
       if (full() || expired()) return
       if (entry.name.startsWith(".") || SEARCH_SKIP.has(entry.name)) continue
       const path = join(dir, entry.name)
-      if (isProtectedPath(path)) continue
-      if (resolved.external && (entry.isSymbolicLink() || isSystemSensitivePath(path, windows) || isSensitiveUserLibraryPath(path, windows))) {
+      if (isProtectedPath(path) || isSystemSensitivePath(path, windows) || isSensitiveUserLibraryPath(path, windows)) continue
+      if (resolved.external && entry.isSymbolicLink()) {
         continue
       }
       let isDir = entry.isDirectory()

@@ -16,6 +16,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Read pinned Bun version
         id: bun-version
         run: echo "version=$(tr -d '[:space:]' < packaging/notices/BUN_VERSION)" >> "$GITHUB_OUTPUT"
@@ -34,24 +36,6 @@ jobs:
             exit 1
           fi
 
-      - name: Signing keychain and notary key
-        env:
-          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
-          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-        run: |
-          password=$(uuidgen)
-          security create-keychain -p "$password" "$RUNNER_TEMP/release.keychain-db"
-          security set-keychain-settings -lut 3600 "$RUNNER_TEMP/release.keychain-db"
-          security unlock-keychain -p "$password" "$RUNNER_TEMP/release.keychain-db"
-          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
-          security import "$RUNNER_TEMP/developer-id.p12" -k "$RUNNER_TEMP/release.keychain-db" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/developer-id.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$RUNNER_TEMP/release.keychain-db" > /dev/null
-          security list-keychains -d user -s "$RUNNER_TEMP/release.keychain-db" $(security list-keychains -d user | tr -d '"')
-          umask 077
-          printf '%s' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
-
       - name: Prepare Rust toolchain
         run: |
           set -euo pipefail
@@ -68,6 +52,9 @@ jobs:
       - name: Build, sign and notarize
         working-directory: daemon
         env:
+          P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
           RUDDER_SIGN_IDENTITY: "Developer ID Application: yu zhu (RU6YBAV7ZA)"
           RUDDER_PLATFORMS: darwin
           RUDDER_NOTARIZE: "1"
@@ -75,6 +62,34 @@ jobs:
           RUDDER_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           RUDDER_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
+          set -euo pipefail
+          umask 077
+          orig_keychains=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%"${kc##*[![:space:]]}"}"
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            [ -n "$kc" ] && orig_keychains+=("$kc")
+          done < <(security list-keychains -d user)
+          cleanup() {
+            rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary.p8"
+            if [ "${#orig_keychains[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${orig_keychains[@]}" 2>/dev/null || true
+            fi
+            security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$RUNNER_TEMP/release.keychain-db"
+          security set-keychain-settings -lut 3600 "$RUNNER_TEMP/release.keychain-db"
+          security unlock-keychain -p "$password" "$RUNNER_TEMP/release.keychain-db"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$RUNNER_TEMP/release.keychain-db" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$RUNNER_TEMP/release.keychain-db" > /dev/null
+          security list-keychains -d user -s "$RUNNER_TEMP/release.keychain-db" "${orig_keychains[@]}"
+          printf '%s' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
           bun run build
           version=${GITHUB_REF_NAME#v}
           test "$(dist/rudder-$version-darwin-arm64/bin/rudder --version)" = "rudder $version"
@@ -113,20 +128,39 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
+          set -euo pipefail
           version=${GITHUB_REF_NAME#v}
-          arm=$(awk '/darwin-arm64.tar.gz/ {print $1}' daemon/dist/SHA256SUMS)
-          x64=$(awk '/darwin-x64.tar.gz/ {print $1}' daemon/dist/SHA256SUMS)
+          arm=$(awk '/darwin-arm64\.tar\.gz$/ {print $1}' daemon/dist/SHA256SUMS)
+          x64=$(awk '/darwin-x64\.tar\.gz$/ {print $1}' daemon/dist/SHA256SUMS)
           gh repo clone rudderagents/homebrew-tap "$RUNNER_TEMP/tap" -- --depth 1
           cd "$RUNNER_TEMP/tap"
           git switch -c "rudder-$version"
           python3 - "$version" "$arm" "$x64" <<'PY'
           import re, sys
           version, arm, x64 = sys.argv[1:]
+          present = {"darwin-arm64.tar.gz": arm, "darwin-x64.tar.gz": x64}
+          for key, digest in present.items():
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 for {key}: {digest!r}")
           path = "Formula/rudder.rb"
           text = open(path).read()
-          text = re.sub(r'version "[^"]+"', f'version "{version}"', text, count=1)
-          text = re.sub(r'(darwin-arm64\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}', rf"\g<1>{arm}", text)
-          text = re.sub(r'(darwin-x64\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}', rf"\g<1>{x64}", text)
+          required = set(re.findall(r'((?:darwin|linux)-(?:arm64|x64)\.tar\.gz)"', text))
+          missing = sorted(required - set(present))
+          if missing:
+              raise SystemExit(
+                  f"Refusing to bump {path} to {version}: missing platform archives {', '.join(missing)}"
+              )
+          text, count = re.subn(r'^(  version\s+")[^"]+(")', rf"\g<1>{version}\g<2>", text, count=1, flags=re.MULTILINE)
+          if count != 1:
+              raise SystemExit(f"Expected 1 version line in {path}, updated {count}")
+          for key, digest in present.items():
+              text, count = re.subn(
+                  rf'({re.escape(key)}"\r?\n\s+sha256 ")[0-9a-fA-F]{{64}}(")',
+                  rf"\g<1>{digest}\g<2>",
+                  text,
+              )
+              if count != 1:
+                  raise SystemExit(f"Expected 1 sha256 entry for {key} in {path}, updated {count}")
           if 'bin.install "rudder"' in text:
               text = text.replace(
                   '    bin.install "rudder"\n',
@@ -148,5 +182,5 @@ jobs:
       - name: Remove signing material
         if: always()
         run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary.p8"
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/notary.p8"

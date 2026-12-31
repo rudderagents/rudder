@@ -1591,7 +1591,7 @@ export function createOpencodeAdapter(options: Options): AgentAdapter {
       return [...livePools].some((pool) => !pool.closed && !pool.draining && !pool.poisoned && !pool.closing)
     },
     async listExternal({ since, limit, cwd, signal, background }) {
-      if (!Bun.which(command[0] ?? "opencode")) throw new HandoffUnsupported("not_installed", `${command[0]} is not installed`)
+      if (!resolvedBinaryCached(command[0] ?? "opencode")) throw new HandoffUnsupported("not_installed", `${command[0]} is not installed`)
       const directory = cwd ? await realpath(cwd) : undefined
       let list: unknown
       if (background) {

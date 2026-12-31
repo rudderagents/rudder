@@ -661,9 +661,9 @@ export class LiveCardNotifier {
     }
   }
 
-  async end(activityId: string): Promise<{ ok: true }> {
+  async end(activityId: string, deviceKey?: string): Promise<{ ok: true }> {
     const row = this.store.liveCardByActivity(activityId)
-    if (!row) return { ok: true }
+    if (!row || (deviceKey !== undefined && row.device_key !== deviceKey)) return { ok: true }
     await this.endAndDrop(row)
     return { ok: true }
   }

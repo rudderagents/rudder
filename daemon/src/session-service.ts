@@ -395,6 +395,7 @@ export class SessionService {
       adapters: undefined as unknown as AdapterRegistry,
       lateEvents: undefined as unknown as LateAgentEvents,
       requireHandoff: () => this.requireHandoff(),
+      workspaceRoot: () => this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
       invoke: (...args) => this.invoke(...args),
       activity: () => this.activity(),
       requireNotDraining: () => this.requireNotDraining(),
@@ -817,7 +818,11 @@ export class SessionService {
     })
     const polishDir =
       hooks.dictationPolishDir !== undefined ? hooks.dictationPolishDir : store.path === ":memory:" ? null : dirname(store.path)
-    this.ctx.dictationPolish = new DictationPolishService({ dataDir: polishDir, fetchImpl: hooks.dictationPolishFetch })
+    this.ctx.dictationPolish = new DictationPolishService({
+      dataDir: polishDir,
+      fetchImpl: hooks.dictationPolishFetch,
+      selfPorts: hooks.previewSelfPorts,
+    })
     this.ctx.preview = new PreviewService(store, (frame) => broadcast(frame), {
       selfPorts: hooks.previewSelfPorts,
       emitMachineUpsert: () => broadcast(eventFrame("machine.upsert", this.ctx.machine())),
@@ -909,7 +914,7 @@ export class SessionService {
         adapter: (agent) => this.ctx.adapters.get(agent),
         agents: () => [...new Set(this.ctx.adapters.list().map((adapter) => adapter.spec.id))],
         permissionMode: (agent, mode) => this.ctx.choosePermissionMode(agent, mode ?? "ask"),
-        workspaceRoot: this.hooks.workspaceRoot ?? WORKSPACE_ROOT,
+        workspaceRoot: this.ctx.workspaceRoot(),
         writable: (cwd) => this.ctx.writableFolder(cwd),
         writableNow: (cwd) => this.ctx.writableNow(cwd),
         replyImages: (sessionId, cwd, rows) => this.ctx.replyImages(sessionId, cwd, rows),

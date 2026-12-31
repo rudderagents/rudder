@@ -296,7 +296,7 @@ export function loadCustomAcpManifests(options: CustomAcpLoadOptions = {}): Agen
 
   let rawText: string
   try {
-    rawText = readFileSync(path, "utf8")
+    rawText = readFileSync(path, "utf8") // hotpath-lint: allow(no-sync-fs-hotpath) startup-only load of custom agents.json in AgentRegistry init
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return []
     warn(`custom-acp: failed reading ${path}: ${error instanceof Error ? error.message : String(error)}`)

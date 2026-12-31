@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea44f?style=flat-square"></a>
-  <a href="https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0"><img alt="Mac App: macOS 14+" src="https://img.shields.io/badge/Mac%20App-macOS%2014%2B-111111?style=flat-square"></a>
+  <a href="https://rudderagents.com/mac/Rudder.dmg"><img alt="Mac App: macOS 14+" src="https://img.shields.io/badge/Mac%20App-macOS%2014%2B-111111?style=flat-square"></a>
   <a href="https://apps.apple.com/app/id6827806916"><img alt="iPhone: App Store" src="https://img.shields.io/badge/iPhone-App%20Store-0d96f6?style=flat-square"></a>
   <a href="#download"><img alt="Homebrew: rudderagents/tap" src="https://img.shields.io/badge/homebrew-rudderagents%2Ftap-f9d094?style=flat-square"></a>
   <a href="https://rudderagents.com/"><img alt="Website: rudderagents.com" src="https://img.shields.io/badge/website-rudderagents.com-3ee0a6?style=flat-square"></a>
@@ -71,11 +71,11 @@ Each coding agent runs locally via the official CLI you already use and connects
     </td>
     <td align="center" valign="top">
       <br>
-      <a href="https://github.com/rudderagents/rudder/releases/download/mac-v1.0.0/Rudder-1.0.0-mac.dmg">
-        <img alt="Download Rudder for Mac 1.0.0 (.dmg)" src="https://img.shields.io/badge/Download-Rudder--1.0.0--mac.dmg-3ee0a6?style=for-the-badge&logo=apple&logoColor=111111">
+      <a href="https://rudderagents.com/mac/Rudder.dmg">
+        <img alt="Download Rudder for Mac (.dmg)" src="https://img.shields.io/badge/Download-Rudder.dmg-3ee0a6?style=for-the-badge&logo=apple&logoColor=111111">
       </a>
       <br><br>
-      <sub>Mirror: <a href="https://rudderagents.com/mac/Rudder.dmg">Direct CDN download</a> · <a href="https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0">Release notes</a></sub>
+      <sub>Direct CDN download · <a href="https://github.com/rudderagents/rudder/releases">Release notes</a></sub>
       <br><br>
       <code>brew install --cask rudderagents/tap/rudder</code>
       <br><br>
@@ -84,18 +84,19 @@ Each coding agent runs locally via the official CLI you already use and connects
     <td align="center" valign="top">
       <br>
       <b>Android</b><br>
-      <sub>Coming soon</sub>
+      <a href="https://play.google.com/store/apps/details?id=com.zysuccess.rudder">Google Play</a><br>
+      <sub>Android 10+ · Direct LAN &amp; Tailscale free</sub>
       <br><br>
-      <b>Terminal Mac (Homebrew)</b><br>
+      <b>CLI (Homebrew · macOS &amp; Linux)</b><br>
       <code>brew install rudderagents/tap/rudder</code><br>
-      <sub>macOS only · Linux / Windows see below</sub>
+      <sub>macOS 13+ &amp; Linux x64 / arm64 · Windows see below</sub>
       <br><br>
       <sub><a href="#cli-daemon">See CLI installation &amp; usage →</a></sub>
     </td>
   </tr>
 </table>
 
-> **What is open and what is not.** The computer daemon (`daemon/`), launcher (`crates/rudder-launcher/`), and protocol definitions (`daemon/src/protocol.ts`, `protocol/swift/` = the `RudderProtocol` Swift package) are open source under the [Apache License 2.0](#license). **Rudder for Mac** (free companion app, Apple Developer ID signed and notarized, attached to release [`mac-v1.0.0`](https://github.com/rudderagents/rudder/releases/tag/mac-v1.0.0) for convenient download), the **iPhone / Apple Watch** app, **Android** app, relay service, and push gateway are closed-source products distributed separately. See [NETWORK.md](NETWORK.md) for every outbound connection the daemon makes.
+> **What is open and what is not.** The computer daemon (`daemon/`), launcher (`crates/rudder-launcher/`), and protocol definitions (`daemon/src/protocol.ts`, `protocol/swift/` = the `RudderProtocol` Swift package) are open source under the [Apache License 2.0](#license). **Rudder for Mac** (free companion app, Apple Developer ID signed and notarized, distributed via [`rudderagents.com/mac/Rudder.dmg`](https://rudderagents.com/mac/Rudder.dmg) and [GitHub Releases](https://github.com/rudderagents/rudder/releases)), the **iPhone / Apple Watch** app, **Android** app, relay service, and push gateway are closed-source products distributed separately. See [NETWORK.md](NETWORK.md) for every outbound connection the daemon makes.
 >
 > **Free vs Pro.** Direct connections over your LAN or Tailscale are free for up to 3 computers and up to 3 concurrent sessions. **Rudder Pro** adds the end-to-end encrypted relay so you can check progress, reply to agents, and approve actions away from your desk without configuring remote networking, plus up to 10 computers, more simultaneous sessions, and extra themes and icons.
 
@@ -185,7 +186,7 @@ Install and sign in to each agent on your computer; availability and features de
   rudder
   ```
   Supports macOS 13 (Ventura) or later. Homebrew selects the signed, notarized binary for Apple silicon or Intel.
-- **Linux**: The public Homebrew package currently supports macOS only; check the [release assets](https://github.com/rudderagents/homebrew-tap/releases) for Linux x64 and arm64 tarballs or build from this repository. Leave `rudder` (or `bun start`) running in a terminal or supervise it with your own service manager.
+- **Linux**: Install with Homebrew (`brew install rudderagents/tap/rudder`, Linux x64 and arm64), download a tarball from [release assets](https://github.com/rudderagents/homebrew-tap/releases), or build from this repository. Leave `rudder` (or `bun start`) running in a terminal or supervise it with your own service manager.
 - **Windows**: Windows x64 and arm64 packages (the `rudder.exe` launcher and `runtime\rudder.exe` seed runtime) are built directly from this repository in GitHub Actions (`.github/workflows/windows.yml`). Signed Windows releases will be published once SignPath Foundation enrollment completes (see [Code signing policy](#code-signing-policy)). Once installed, `rudder install`, `rudder status`, and `rudder uninstall` manage the logon Scheduled Task.
 
 ### Core commands

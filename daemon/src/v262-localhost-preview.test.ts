@@ -427,7 +427,8 @@ describe("v262 rework: live HTML probe, restart recovery, chunking, Origin/Refer
     expect(result.enabled).toBe(true)
     expect(result.targets.length).toBe(1)
     expect(result.targets[0]?.port).toBe(htmlPort)
-    expect(result.targets[0]?.title).toBe("Vite Demo App")
+    // Unapproved auto-detected ports probe only "/" so agent output cannot trigger arbitrary GET paths (1E-1).
+    expect(result.targets[0]?.title).toBe("Home")
     expect(result.targets[0]?.verified).toBe(true)
 
     // After restart recovery, preview.fetch succeeds without manual re-detection.
@@ -443,6 +444,7 @@ describe("v262 rework: live HTML probe, restart recovery, chunking, Origin/Refer
     await service.pushToPhones({ sessionId: session.id, port: htmlPort, path: "/app", label: "Vite" })
     const afterPush = await service.listSessionTargets(session.id)
     expect(afterPush.targets.length).toBe(1)
+    expect(afterPush.targets[0]?.title).toBe("Vite Demo App")
     service.dispose()
   })
 
@@ -532,6 +534,101 @@ describe("v262 rework: live HTML probe, restart recovery, chunking, Origin/Refer
       allowChunked: true,
       ownerKey: "dev-a",
     })).rejects.toMatchObject({ code: "preview_too_large" })
+    service.dispose()
+  })
+
+  test("omitted host defaults to localhost so IPv6-only servers fall back to [::1]", async () => {
+    const store = new Store(":memory:")
+    const urls: string[] = []
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      fetchImpl: (async (url: string | URL | Request) => {
+        const s = String(url)
+        urls.push(s)
+        if (s.startsWith("http://127.0.0.1:")) {
+          throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5173"), { code: "ECONNREFUSED" })
+        }
+        return new Response("v6 fallback", { status: 200 })
+      }) as typeof fetch,
+    })
+    await service.setConfig({ port: 5173, shared: true })
+    const res = await service.fetch({ port: 5173, path: "/" })
+    expect(res.status).toBe(200)
+    expect(urls).toEqual(["http://127.0.0.1:5173/", "http://[::1]:5173/"])
+    expect(Buffer.from(res.data!, "base64").toString("utf8")).toBe("v6 fallback")
+    service.dispose()
+  })
+
+  test("untrusted output only probes / without redirects and auto-detected ports stay read-only without Origin spoofing", async () => {
+    const store = new Store(":memory:")
+    const probedUrls: string[] = []
+    const seenHeaders: Array<{ url: string; method: string; origin: string | null; referer: string | null }> = []
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([[5299, "vite"]]),
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const s = String(url)
+        const method = init?.method ?? "GET"
+        const headers = new Headers(init?.headers)
+        seenHeaders.push({ url: s, method, origin: headers.get("origin"), referer: headers.get("referer") })
+        if (s.includes("/admin/delete")) probedUrls.push(s)
+        if (s === "http://127.0.0.1:5299/" && method === "GET") {
+          return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:5299/side-effect?do=1" } })
+        }
+        return new Response("<!doctype html><title>Dev</title>ok", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        })
+      }) as typeof fetch,
+    })
+
+    // Background probe from untrusted chat output must only hit "/" and must not follow redirects.
+    service.noteSessionOutput("s-untrusted", "See http://localhost:5299/admin/delete?token=secret")
+    await Bun.sleep(220)
+    expect(probedUrls).toEqual([])
+    expect(seenHeaders.some((h) => h.url.includes("side-effect"))).toBe(false)
+    expect(seenHeaders.some((h) => h.url === "http://127.0.0.1:5299/")).toBe(true)
+
+    // listSessionTargets probes only "/" and does not follow redirects for unapproved ports.
+    seenHeaders.length = 0
+    await service.listSessionTargets("s-untrusted", { refresh: true })
+    expect(seenHeaders.some((h) => h.url === "http://127.0.0.1:5299/")).toBe(true)
+    expect(seenHeaders.some((h) => h.url.includes("/admin/delete"))).toBe(false)
+    expect(seenHeaders.some((h) => h.url.includes("?token=secret"))).toBe(false)
+    expect(seenHeaders.some((h) => h.url.includes("side-effect"))).toBe(false)
+
+    // Auto-detected (unapproved) port rejects mutating HTTP methods.
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      await expect(service.fetch({ port: 5299, path: "/api", method })).rejects.toMatchObject({
+        code: "preview_port_read_only",
+      })
+    }
+
+    // Safe GET still works, but Origin/Referer headers are stripped until explicitly approved.
+    seenHeaders.length = 0
+    const getRes = await service.fetch({
+      port: 5299,
+      path: "/page",
+      method: "GET",
+      headers: { origin: "http://p5299.preview.rudder.local", referer: "http://p5299.preview.rudder.local/app" },
+    })
+    expect(getRes.status).toBe(200)
+    expect(seenHeaders[0]?.origin).toBeNull()
+    expect(seenHeaders[0]?.referer).toBeNull()
+
+    // Explicit approval unlocks mutations and rewritten Origin/Referer.
+    await service.setConfig({ port: 5299, shared: true })
+    seenHeaders.length = 0
+    const postRes = await service.fetch({
+      port: 5299,
+      path: "/api",
+      method: "POST",
+      headers: { origin: "http://p5299.preview.rudder.local" },
+      body: new TextEncoder().encode("{}"),
+    })
+    expect(postRes.status).toBe(200)
+    expect(seenHeaders[0]?.method).toBe("POST")
+    expect(seenHeaders[0]?.origin).toBe("http://localhost:5299")
     service.dispose()
   })
 })

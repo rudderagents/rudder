@@ -117,30 +117,31 @@ describe("event ids and replay", () => {
   })
 
   test("hello echoes markUnread only when the client asks for it", async () => {
+    const base = ["compaction", "contextWindow", "lastTurn", "turnChanges", "modelDraft", "effectiveSettings", "localPreview", "gitActions", "guideTour"]
     const { port, key } = boot(streaming(1, 0))
     const client = await connect(port, key)
     const both = await client.call("hello", { features: ["delta", "markUnread"] })
-    expect(both.result).toMatchObject({ features: ["delta", "markUnread"] })
+    expect(both.result).toMatchObject({ features: [...base, "delta", "markUnread"] })
     await client.close()
 
     const older = await connect(port, key)
     const deltaOnly = await older.call("hello", { features: ["delta"] })
-    expect(deltaOnly.result).toMatchObject({ features: ["delta"] })
+    expect(deltaOnly.result).toMatchObject({ features: [...base, "delta"] })
     await older.close()
 
     const images = await connect(port, key)
     const asked = await images.call("hello", { features: ["delta", "markUnread", "agentImages", "nope"] })
-    expect(asked.result).toMatchObject({ features: ["delta", "markUnread", "agentImages"] })
+    expect(asked.result).toMatchObject({ features: [...base, "delta", "markUnread", "agentImages"] })
     await images.close()
 
     const outlined = await connect(port, key)
     const outline = await outlined.call("hello", { features: ["outline", "nope"] })
-    expect(outline.result).toMatchObject({ features: ["outline"] })
+    expect(outline.result).toMatchObject({ features: [...base, "outline"] })
     await outlined.close()
 
     const ackCursored = await connect(port, key)
     const ackCursor = await ackCursored.call("hello", { features: ["markUnread", "ackCursor"] })
-    expect(ackCursor.result).toMatchObject({ features: ["markUnread", "ackCursor"] })
+    expect(ackCursor.result).toMatchObject({ features: [...base, "markUnread", "ackCursor"] })
     await ackCursored.close()
   })
 
@@ -148,7 +149,7 @@ describe("event ids and replay", () => {
     const { store, port, key } = boot(streaming(40, 12))
     const first = await connect(port, key)
     const hello = await first.call("hello", { features: ["delta"] })
-    expect(hello.result).toMatchObject({ resync: false, features: ["delta"] })
+    expect(hello.result).toMatchObject({ resync: false, features: expect.arrayContaining(["effectiveSettings", "delta"]) })
     const session = ((await first.call("session.create", { agent: "s" })).result as { session: { id: string } }).session
     const opened = await first.call("session.get", { id: session.id })
     expect(typeof (opened.result as Payload).eventId).toBe("number")
@@ -453,7 +454,7 @@ describe("per-session chain over the socket", () => {
     const { store, port, key } = boot(streaming(40, 6))
     const watcher = await connect(port, key)
     const other = await connect(port, key)
-    expect((await watcher.call("hello", { features: ["delta", "chain"] })).result).toMatchObject({ features: ["delta", "chain"] })
+    expect((await watcher.call("hello", { features: ["delta", "chain"] })).result).toMatchObject({ features: expect.arrayContaining(["effectiveSettings", "delta", "chain"]) })
     await other.call("hello", { features: ["delta", "chain"] })
     const create = async () => ((await watcher.call("session.create", { agent: "s" })).result as { session: { id: string } }).session.id
     const [a, b] = [await create(), await create()]

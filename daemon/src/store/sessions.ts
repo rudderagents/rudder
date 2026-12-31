@@ -1064,6 +1064,8 @@ export class SessionRepository {
   directoryReadView() {
     const reader = new Database(this.ctx.path, { readonly: true })
     try {
+      reader.exec("PRAGMA busy_timeout=2000")
+      reader.exec("PRAGMA query_only=ON")
       reader.exec("BEGIN")
       const epoch = reader.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(DIRECTORY_EPOCH_KEY)?.value
       if (!epoch) throw new Error(`Missing directory epoch in ${this.ctx.path}`)
