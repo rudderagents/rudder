@@ -346,6 +346,8 @@ The release binaries also contain the Bun runtime and the libraries it links (MI
 
 "Rudder" and the Rudder logo are trademarks of Yu Zhu; the license does not grant rights to them.
 
+Maintainer / Author: **Yu Zhu** ([@zhuyu99](https://github.com/zhuyu99))
+
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=rudderagents/rudder&type=Date)](https://www.star-history.com/#rudderagents/rudder&Date)
