@@ -454,6 +454,8 @@ describe("antigravitySchemaGrouper", () => {
     const message = "The agent has a question."
     const form = formQuestions(message, schema, antigravitySchemaGrouper)!
     expect(form.answerSpec.items).toHaveLength(1)
+    expect(form.answerSpec.intro).toBeUndefined()
+    expect(form.request.questions[0]!.question.startsWith("The agent has")).toBe(false)
     expect(form.answerSpec.items[0]?.allowsOther).toBe(true)
     expect(form.specContent({ "field-0": { optionIds: ["option-1"] } })).toEqual({ q1: "2" })
     expect(form.specContent({ "field-0": { text: "Custom" } })).toEqual({ q1_other: "Custom" })
@@ -466,6 +468,8 @@ describe("antigravitySchemaGrouper", () => {
     const properties = capture.requestedSchema.properties as Record<string, Record<string, unknown>>
     const reordered = { type: "object", properties: { q2_other: properties.q2_other, q1: properties.q1, q2: properties.q2, q1_other: properties.q1_other } }
     const paired = formQuestions(capture.message, reordered, antigravitySchemaGrouper)!
+    expect(paired.answerSpec.intro).toBeUndefined()
+    expect(paired.request.questions[0]!.question.startsWith("The agent has")).toBe(false)
     expect(paired.answerSpec.items.map((item) => item.otherFieldId)).toEqual([undefined, "field-3", "field-0", undefined])
     expect(paired.specContent({
       "field-0": { text: "Run an accessibility audit" },
@@ -490,8 +494,9 @@ describe("antigravitySchemaGrouper", () => {
     expect(form.answerSpec).toMatchObject({
       version: 1,
       kind: "form",
-      intro: "The agent has 2 questions.",
     })
+    expect(form.answerSpec.intro).toBeUndefined()
+    expect("intro" in form.answerSpec).toBe(false)
     expect(form.answerSpec.items).toHaveLength(2)
     expect(form.request.questions).toHaveLength(2)
     for (const [index, item] of form.answerSpec.items.entries()) {
@@ -506,7 +511,7 @@ describe("antigravitySchemaGrouper", () => {
       expect(item.options).toHaveLength(3)
       expect(item.options.every((option) => !option.label.startsWith("Leave blank"))).toBe(true)
     }
-    expect(form.request.questions[0]!.question.startsWith("The agent has 2 questions.\n")).toBe(true)
+    expect(form.request.questions[0]!.question.startsWith("The agent has")).toBe(false)
     expect(form.request.questions.every((q) => q.allowsOther && q.options.at(-1)?.label === "Leave blank (omit field)")).toBe(true)
 
     const [q1, q2] = form.answerSpec.items
@@ -538,7 +543,8 @@ describe("antigravitySchemaGrouper", () => {
   test("groups real English 3-question capture with distinct option counts (2, 3, 4) and enforces validation", () => {
     const capture = recordedAntigravityElicit("elicit-en")
     const form = formQuestions(capture.message, capture.requestedSchema, antigravitySchemaGrouper)!
-    expect(form.answerSpec.intro).toBe("The agent has 3 questions.")
+    expect(form.answerSpec.intro).toBeUndefined()
+    expect(form.request.questions[0]!.question.startsWith("The agent has")).toBe(false)
     expect(form.answerSpec.items).toHaveLength(3)
     expect(form.answerSpec.items.map((item) => item.options.length)).toEqual([2, 3, 4])
     expect(form.answerSpec.items.every((item) => item.allowsOther && item.canOmit && item.input === "choice")).toBe(true)
@@ -587,6 +593,7 @@ describe("antigravitySchemaGrouper", () => {
     // Missing structural contract MUST NOT group even when title is "Other" and fields are adjacent
     const wrongMessage = formQuestions("Please answer these 2 questions.", reorderedAndRenamedTitle, antigravitySchemaGrouper)!
     expect(wrongMessage.answerSpec.items).toHaveLength(4)
+    expect(wrongMessage.answerSpec.intro).toBe("Please answer these 2 questions.")
 
     const missingDescriptionLink = formQuestions("The agent has 1 question.", {
       type: "object",

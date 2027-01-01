@@ -169,4 +169,33 @@ struct ThinkingQuestionTests {
             #expect(emptyItems.options == ["Yes"])
         }
     }
+
+    @Test func optionLabelAndBoilerplateIntroHelpers() {
+        #expect(RudderOptionLabel.parse("(Recommended) Skip for now").label == "Skip for now")
+        #expect(RudderOptionLabel.parse("(Recommended) Skip for now").recommended)
+        #expect(RudderOptionLabel.parse("[recommended] · Use SQLite").label == "Use SQLite")
+        #expect(RudderOptionLabel.parse("[recommended] · Use SQLite").recommended)
+        #expect(RudderOptionLabel.parse("（推荐）：直接合并").label == "直接合并")
+        #expect(RudderOptionLabel.parse("（推荐）：直接合并").recommended)
+        #expect(RudderOptionLabel.parse("Red (Recommended)").label == "Red")
+        #expect(RudderOptionLabel.parse("Red (Recommended)").recommended)
+        #expect(RudderOptionLabel.parse("绿（推荐）").label == "绿")
+        #expect(RudderOptionLabel.parse("绿（推荐）").recommended)
+        #expect(RudderOptionLabel.parse("Keep (Recommended) settings as they are") == ("Keep (Recommended) settings as they are", false))
+        #expect(RudderOptionLabel.parse("(Recommended)") == ("(Recommended)", true))
+        #expect(RudderOptionLabel.parse("   ") == ("", false))
+
+        #expect(RudderOptionLabel.isMachineBoilerplateIntro("The agent has a question."))
+        #expect(RudderOptionLabel.isMachineBoilerplateIntro("  The agent has 1 question.  "))
+        #expect(RudderOptionLabel.isMachineBoilerplateIntro("The agent has 2 questions."))
+        #expect(RudderOptionLabel.isMachineBoilerplateIntro("The agent has 12 questions."))
+        #expect(!RudderOptionLabel.isMachineBoilerplateIntro("The agent has 0 questions."))
+        #expect(!RudderOptionLabel.isMachineBoilerplateIntro("The agent has 02 questions."))
+        #expect(!RudderOptionLabel.isMachineBoilerplateIntro("请确认 4 项决策"))
+        #expect(!RudderOptionLabel.isMachineBoilerplateIntro("Please answer these 2 questions."))
+        #expect(!RudderOptionLabel.isMachineBoilerplateIntro(nil))
+        #expect(RudderOptionLabel.strippingLeadingBoilerplateIntro("The agent has 2 questions.\nWhich runtime?") == "Which runtime?")
+        #expect(RudderOptionLabel.strippingLeadingBoilerplateIntro("The agent has a question.") == "")
+        #expect(RudderOptionLabel.strippingLeadingBoilerplateIntro("Normal line\nSecond line") == "Normal line\nSecond line")
+    }
 }

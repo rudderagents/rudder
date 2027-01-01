@@ -112,21 +112,20 @@ export const antigravitySchemaGrouper: SchemaGrouper = ({ message, properties, r
   }
 
   if (hasMultipleChoice) {
-    // Keep the original independent fields and wire answers available to every v1 client.
-    const form = formQuestions(message, { type: "object", properties })
+    // Keep the original independent fields and wire answers available to every v1 client,
+    // without propagating the machine-generated "The agent has N questions." envelope as an intro.
+    const form = formQuestions("", { type: "object", properties })
     if (!form) return undefined
     const byKey = new Map(Object.keys(properties).map((key, index) => [key, form.answerSpec.items[index]!]))
     for (const group of groups) byKey.get(group.choiceKey)!.otherFieldId = byKey.get(group.otherKey)!.id
     return form
   }
 
-  const intro = message.trim()
-  if (intro && groups[0]) groups[0].item.question = `${intro}\n${groups[0].item.question}`
   distinctTexts(groups.map((group) => group.item))
 
   return {
     request: { questions: groups.map((group) => group.item) },
-    answerSpec: { version: 1, kind: "form", ...(intro ? { intro } : {}), items },
+    answerSpec: { version: 1, kind: "form", items },
     content(answers) {
       const out: [string, unknown][] = []
       for (const group of groups) {

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { PsRow } from "../perf"
 import {
+  DEFAULT_GLOBAL_IDLE_GRACE_MS,
   DEFAULT_RUNTIME_POLICY,
   evaluateProcessReuse,
   freshHostMemoryPressure,
@@ -546,12 +547,12 @@ test("mustKeepServing spares an outdated process only while no replacement could
 test("ProcessWatchdog enforces cross-adapter global idle RSS cap while sparing non-reopenable processes outside emergency", async () => {
   const GIB = 1024 ** 3
   const MIB = 1024 ** 2
-  let nowMs = 1_000_000
+  let nowMs = 10_000_000
   let hostPressure: HostMemoryPressure = "normal"
   const recycled: Array<{ agent: string; pid: number; reason: ProcessRecycleReason }> = []
   let statsA: Array<ManagedProcessStats & { rssBytes: number }> = [
-    { agent: "claude", pid: 101, startedAt: nowMs - 10_000, lastActivityAt: nowMs - 9_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: Math.round(1.4 * GIB) },
-    { agent: "claude", pid: 102, startedAt: nowMs - 8_000, lastActivityAt: nowMs - 2_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: Math.round(1.3 * GIB) },
+    { agent: "claude", pid: 101, startedAt: nowMs - DEFAULT_GLOBAL_IDLE_GRACE_MS - 10_000, lastActivityAt: nowMs - DEFAULT_GLOBAL_IDLE_GRACE_MS - 9_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: Math.round(1.4 * GIB) },
+    { agent: "claude", pid: 102, startedAt: nowMs - DEFAULT_GLOBAL_IDLE_GRACE_MS - 8_000, lastActivityAt: nowMs - DEFAULT_GLOBAL_IDLE_GRACE_MS - 2_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: Math.round(1.3 * GIB) },
   ]
   let statsB: Array<ManagedProcessStats & { rssBytes: number }> = []
   const makeAdapter = (id: string, getStats: () => Array<ManagedProcessStats & { rssBytes: number }>, setStats: (next: Array<ManagedProcessStats & { rssBytes: number }>) => void): AgentAdapter => ({
@@ -633,4 +634,167 @@ test("ProcessWatchdog leaves a process whose background work runs on without a t
   hostPressure = "emergency"
   await watchdog.tick()
   expect(recycled.length).toBeGreaterThan(0)
+})
+
+describe("ProcessWatchdog global idle grace window", () => {
+  const MIB = 1024 * 1024
+  const GIB = 1024 * MIB
+
+  function makeAdapter(
+    id: string,
+    getStats: () => Array<ManagedProcessStats & { rssBytes: number }>,
+    setStats: (next: Array<ManagedProcessStats & { rssBytes: number }>) => void,
+    recycled: Array<{ agent: string; pid: number; reason: ProcessRecycleReason }>,
+    policy?: AgentAdapter["runtimePolicy"],
+  ): AgentAdapter {
+    return {
+      spec: {
+        id,
+        label: id,
+        transport: "fake",
+        experimental: false,
+        capabilities: {
+          reasoning: false,
+          steer: false,
+          interrupt: false,
+          plan: false,
+          question: false,
+          usage: "none",
+          models: "static",
+          efforts: false,
+          permissionModes: [],
+          modes: [],
+        },
+      },
+      runtimePolicy: policy,
+      reply: async () => {},
+      processStats: () => getStats(),
+      recycleProcess: async (pid, reason) => {
+        recycled.push({ agent: id, pid, reason })
+        setStats(getStats().filter((s) => s.pid !== pid))
+        return "closed"
+      },
+    }
+  }
+
+  test("spares recently active idle sessions under normal pressure while evicting 0-session probes and older sessions first", async () => {
+    let nowMs = 10_000_000
+    const recycled: Array<{ agent: string; pid: number; reason: ProcessRecycleReason }> = []
+    let stats: Array<ManagedProcessStats & { rssBytes: number }> = [
+      // Recently active session (43s idle) -> spared under normal pressure.
+      { agent: "antigravity", pid: 101, startedAt: nowMs - 120_000, lastActivityAt: nowMs - 43_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 900 * MIB },
+      // 0-session probe (5s idle) -> NOT spared, evicted first (oldest non-protected candidate).
+      { agent: "claude", pid: 102, startedAt: nowMs - 10_000, lastActivityAt: nowMs - 5_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 0, reopenable: true, rssBytes: 600 * MIB },
+      // Older session (6 min idle) -> NOT spared, evicted first (oldest overall).
+      { agent: "codex", pid: 103, startedAt: nowMs - 400_000, lastActivityAt: nowMs - 6 * 60_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 900 * MIB },
+    ]
+    const watchdog = new ProcessWatchdog({
+      adapters: () => [makeAdapter("pool", () => stats, (next) => { stats = next }, recycled)],
+      log: new ProcessLifecycleLog({ quiet: true }),
+      now: () => nowMs,
+      totalMemoryBytes: () => 8 * GIB, // normal budget = 2 GiB (2048 MiB)
+      sampleHostPressure: async () => "normal",
+      samplePs: async () => stats.map((s) => ({ pid: s.pid, ppid: 1, rssBytes: s.rssBytes, cpuPercent: 0, elapsedSec: 10, cpuSec: 1 })),
+    })
+
+    // Total RSS = 2400 MiB > 2048 MiB; pid 103 (oldest eligible, 900 MiB) brings total to 1500 MiB <= 2048 MiB.
+    await watchdog.tick()
+    expect(recycled).toEqual([{ agent: "pool", pid: 103, reason: "idle_retired" }])
+    expect(stats.map((s) => s.pid)).toEqual([101, 102])
+
+    // Add another 800 MiB recently-active session so total = 2300 MiB > 2048 MiB; 0-session probe pid 102 is evicted while 101 and 104 are spared.
+    stats.push({ agent: "antigravity", pid: 104, startedAt: nowMs - 60_000, lastActivityAt: nowMs - 20_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 800 * MIB })
+    recycled.length = 0
+    await watchdog.tick()
+    expect(recycled).toEqual([{ agent: "pool", pid: 102, reason: "idle_retired" }])
+    expect(stats.map((s) => s.pid)).toEqual([101, 104])
+
+    // Even when ONLY recently-active idle sessions exceed budget under normal pressure, they are spared until past grace.
+    stats.push({ agent: "antigravity", pid: 105, startedAt: nowMs - 60_000, lastActivityAt: nowMs - 10_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 800 * MIB })
+    recycled.length = 0
+    await watchdog.tick()
+    expect(recycled).toEqual([])
+    expect(stats.map((s) => s.pid)).toEqual([101, 104, 105])
+
+    // Advance past grace window for pid 101 only (idle = 5 min exactly).
+    nowMs = 10_000_000 - 43_000 + DEFAULT_GLOBAL_IDLE_GRACE_MS
+    await watchdog.tick()
+    expect(recycled).toEqual([{ agent: "pool", pid: 101, reason: "idle_retired" }])
+    expect(stats.map((s) => s.pid)).toEqual([104, 105])
+    watchdog.stop()
+  })
+
+  test("does not spare recently active idle sessions under warn, unknown, or emergency pressure", async () => {
+    for (const pressure of ["warn", "unknown", "emergency"] as const) {
+      const nowMs = 10_000_000
+      const recycled: Array<{ agent: string; pid: number; reason: ProcessRecycleReason }> = []
+      let stats: Array<ManagedProcessStats & { rssBytes: number }> = [
+        // Busy peer keeps total RSS (2.4 GiB) above the 2 GiB unknown/1 GiB warn/0 emergency budget without hitting 2 GiB per-process soft limit.
+        { agent: "antigravity", pid: 200, startedAt: nowMs - 30_000, lastActivityAt: nowMs - 1_000, busy: true, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 1200 * MIB },
+        { agent: "antigravity", pid: 201, startedAt: nowMs - 20_000, lastActivityAt: nowMs - 10_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 1200 * MIB },
+      ]
+      const watchdog = new ProcessWatchdog({
+        adapters: () => [makeAdapter("antigravity", () => stats, (next) => { stats = next }, recycled)],
+        log: new ProcessLifecycleLog({ quiet: true }),
+        now: () => nowMs,
+        totalMemoryBytes: () => 8 * GIB,
+        sampleHostPressure: async () => pressure,
+        samplePs: async () => stats.map((s) => ({ pid: s.pid, ppid: 1, rssBytes: s.rssBytes, cpuPercent: 0, elapsedSec: 10, cpuSec: 1 })),
+      })
+      await watchdog.tick()
+      expect(recycled).toEqual([{
+        agent: "antigravity",
+        pid: 201,
+        reason: pressure === "emergency" ? "high_memory_hard" : "idle_retired",
+      }])
+      expect(stats.map((s) => s.pid)).toEqual([200])
+      watchdog.stop()
+    }
+  })
+
+  test("does not exempt a process on backwards clock skew", async () => {
+    const nowMs = 10_000_000
+    const recycled: Array<{ agent: string; pid: number; reason: ProcessRecycleReason }> = []
+    let stats: Array<ManagedProcessStats & { rssBytes: number }> = [
+      // Busy peer keeps total RSS (2.4 GiB) above the 2 GiB normal idle budget without hitting 2 GiB per-process soft limit.
+      { agent: "antigravity", pid: 300, startedAt: nowMs - 30_000, lastActivityAt: nowMs - 1_000, busy: true, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 1200 * MIB },
+      { agent: "antigravity", pid: 301, startedAt: nowMs - 10_000, lastActivityAt: nowMs + 30_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 1200 * MIB },
+    ]
+    const watchdog = new ProcessWatchdog({
+      adapters: () => [makeAdapter("antigravity", () => stats, (next) => { stats = next }, recycled)],
+      log: new ProcessLifecycleLog({ quiet: true }),
+      now: () => nowMs,
+      totalMemoryBytes: () => 8 * GIB,
+      sampleHostPressure: async () => "normal",
+      samplePs: async () => stats.map((s) => ({ pid: s.pid, ppid: 1, rssBytes: s.rssBytes, cpuPercent: 0, elapsedSec: 10, cpuSec: 1 })),
+    })
+    await watchdog.tick()
+    expect(recycled).toEqual([{ agent: "antigravity", pid: 301, reason: "idle_retired" }])
+    expect(stats.map((s) => s.pid)).toEqual([300])
+    watchdog.stop()
+  })
+
+  test("still enforces per-process soft and hard memory limits on recently active idle sessions", async () => {
+    const nowMs = 10_000_000
+    const recycled: Array<{ agent: string; pid: number; reason: ProcessRecycleReason }> = []
+    let stats: Array<ManagedProcessStats & { rssBytes: number }> = [
+      { agent: "antigravity", pid: 401, startedAt: nowMs - 20_000, lastActivityAt: nowMs - 5_000, busy: false, draining: false, poisoned: false, controlTimeouts: 0, activeSessions: 1, reopenable: true, rssBytes: 2500 * MIB },
+    ]
+    const watchdog = new ProcessWatchdog({
+      adapters: () => [
+        makeAdapter("antigravity", () => stats, (next) => { stats = next }, recycled, {
+          memorySoftBytes: 2 * GIB,
+          memoryHardBytes: 6 * GIB,
+        }),
+      ],
+      log: new ProcessLifecycleLog({ quiet: true }),
+      now: () => nowMs,
+      totalMemoryBytes: () => 16 * GIB,
+      sampleHostPressure: async () => "normal",
+      samplePs: async () => stats.map((s) => ({ pid: s.pid, ppid: 1, rssBytes: s.rssBytes, cpuPercent: 0, elapsedSec: 10, cpuSec: 1 })),
+    })
+    await watchdog.tick()
+    expect(recycled).toEqual([{ agent: "antigravity", pid: 401, reason: "high_memory_soft" }])
+    watchdog.stop()
+  })
 })

@@ -2,7 +2,7 @@ import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { APP_VERSION } from "../config"
-import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, AccountClaimError, base64UrlDecode, COMPUTER_SECRET_HEADER, type ComputerKey, invalidateAccountFileCache, loadComputerKey, readAccountIdAsync, readComputerKeyAsync, writeAccountFileAsync } from "./claim"
+import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, AccountClaimError, base64UrlDecode, COMPUTER_SECRET_HEADER, type ComputerKey, invalidateAccountFileCache, loadComputerKey, readAccountFileAsync, readAccountIdAsync, readComputerKeyAsync, sanitizeMaskedEmail, writeAccountFileAsync } from "./claim"
 import { keyIdFor, openLetter } from "./letter"
 
 export { AccountClaimError }
@@ -185,11 +185,12 @@ export async function watchClaim(
             if (answer.maskedEmail !== undefined && answer.maskedEmail !== null && typeof answer.maskedEmail !== "string") {
               throw new AccountClaimError("the account service sent an invalid claim answer", "failed")
             }
+            const maskedEmail = sanitizeMaskedEmail(answer.maskedEmail)
             const previousAccountId = await readAccountIdAsync(deps.dataDir)
-            await writeAccountFileAsync(deps.dataDir, answer.accountId, now())
+            await writeAccountFileAsync(deps.dataDir, answer.accountId, now(), maskedEmail)
             deps.onJoined?.(previousAccountId, answer.accountId)
             onState("accepted")
-            return { accountId: answer.accountId, maskedEmail: (answer.maskedEmail as string | null | undefined) ?? null }
+            return { accountId: answer.accountId, maskedEmail }
           }
           if (answer.state === "expired" || answer.state === "replaced") throw expiredError()
           if (answer.state !== "open") {
@@ -269,7 +270,7 @@ export async function currentMembership(deps: ClaimDeps): Promise<Membership | n
     throw new AccountClaimError("the account service sent an invalid account membership")
   }
   const member = account as { accountId: string; maskedEmail?: string | null }
-  return { accountId: member.accountId, maskedEmail: member.maskedEmail ?? null }
+  return { accountId: member.accountId, maskedEmail: sanitizeMaskedEmail(member.maskedEmail) }
 }
 
 /** `rudder logout`: leaves the account (404 `not_member`, already out, is fine; any other 404 is an error) and forgets it locally. Pairings stay. */
@@ -295,9 +296,10 @@ export async function leaveAccount(deps: ClaimDeps): Promise<{ left: boolean }> 
  * The member id (and key) the account knows this computer by, for `/v1/pair`, the pair preview and hello; null unless
  * this computer joined an account. Reads only: a computer that never ran `rudder login` gets no account key.
  */
-export async function accountMemberId(dataDir: string): Promise<{ memberId: string; publicKey: string } | null> {
-  if (!(await readAccountIdAsync(dataDir))) return null
+export async function accountMemberId(dataDir: string): Promise<{ memberId: string; publicKey: string; maskedEmail: string | null } | null> {
+  const record = await readAccountFileAsync(dataDir)
+  if (!record) return null
   const key = await readComputerKeyAsync(join(dataDir, ACCOUNT_KEY_FILE))
   if (!key) return null
-  return { memberId: await keyIdFor(key.publicKey), publicKey: key.publicKey }
+  return { memberId: await keyIdFor(key.publicKey), publicKey: key.publicKey, maskedEmail: record.maskedEmail }
 }

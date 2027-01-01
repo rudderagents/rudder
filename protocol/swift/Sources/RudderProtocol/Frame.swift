@@ -1377,6 +1377,72 @@ public struct RudderQuestion: Equatable, Hashable, Sendable {
     }
 }
 
+/// Zero-regex label and boilerplate-intro helpers shared by iOS, Mac, and Watch (`v294`).
+public enum RudderOptionLabel {
+    public static let recommendationTags = [
+        "（推荐）", "(推荐)", "【推荐】",
+        "(Recommended)", "(recommended)", "[Recommended]", "[recommended]",
+    ]
+
+    private static func isLeadingSeparator(_ ch: Character) -> Bool {
+        ch.isWhitespace || ch == "·" || ch == ":" || ch == "：" || ch == "-" || ch == "—"
+    }
+
+    /// Parses a leading or trailing recommendation tag without touching mid-sentence occurrences or wire text.
+    public static func parse(_ raw: String) -> (label: String, recommended: Bool) {
+        let whole = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !whole.isEmpty else { return ("", false) }
+        for tag in recommendationTags {
+            if whole.hasPrefix(tag) {
+                var rest = whole.dropFirst(tag.count)
+                while let first = rest.first, isLeadingSeparator(first) {
+                    rest = rest.dropFirst()
+                }
+                let trimmed = String(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (trimmed.isEmpty ? whole : trimmed, true)
+            }
+            if whole.hasSuffix(tag) {
+                let trimmed = String(whole.dropLast(tag.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (trimmed.isEmpty ? whole : trimmed, true)
+            }
+        }
+        return (whole, false)
+    }
+
+    /// Matches Antigravity's exact machine envelope `"The agent has a question."` / `"The agent has N question(s)."`
+    /// using O(1) prefix/suffix/digit checks (no regex allocation).
+    public static func isMachineBoilerplateIntro(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "The agent has a question." { return true }
+        let prefix = "The agent has "
+        guard trimmed.hasPrefix(prefix) else { return false }
+        let afterPrefix = trimmed.dropFirst(prefix.count)
+        let digits: Substring
+        if afterPrefix.hasSuffix(" questions.") {
+            digits = afterPrefix.dropLast(" questions.".count)
+        } else if afterPrefix.hasSuffix(" question.") {
+            digits = afterPrefix.dropLast(" question.".count)
+        } else {
+            return false
+        }
+        guard let first = digits.first, first.isASCII, first >= "1", first <= "9" else { return false }
+        return digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Strips a leading machine-envelope boilerplate line from legacy non-`answerSpec` prompts persisted before v294.
+    public static func strippingLeadingBoilerplateIntro(_ raw: String) -> String {
+        if let newline = raw.firstIndex(of: "\n") {
+            let firstLine = String(raw[..<newline])
+            let rest = raw[raw.index(after: newline)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if isMachineBoilerplateIntro(firstLine), !rest.isEmpty {
+                return rest
+            }
+        }
+        return isMachineBoilerplateIntro(raw) ? "" : raw
+    }
+}
+
 public struct RudderToolCall: Equatable, Hashable, Sendable {
     public var id: String
     public var tool: String

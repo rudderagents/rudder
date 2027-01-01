@@ -591,16 +591,19 @@ describe("pairing lifecycle and devices", () => {
     const { origin, port, store } = boot()
     const a = (await (await pair(origin, (await pairInfo(started)).token, "A")).json()) as { deviceId: string; sessionKey: string }
     const b = (await (await pair(origin, (await pairInfo(started)).token, "B")).json()) as { deviceId: string; sessionKey: string }
+    const acct = pairDevice(store, "Acct", Date.now(), "member-origin-1")
     const clientA = await connect(port, a.sessionKey)
     const clientB = await connect(port, b.sessionKey)
 
     const listed = await clientA.call("device.list")
-    const devices = (listed.result as { devices: Array<{ id: string; name: string; createdAt: number; current: boolean }> }).devices
-    expect(devices.map((device) => [device.name, device.current])).toEqual([
-      ["A", true],
-      ["B", false],
+    const devices = (listed.result as { devices: Array<{ id: string; name: string; createdAt: number; current: boolean; origin: string }> }).devices
+    expect(devices.map((device) => [device.name, device.current, device.origin])).toEqual([
+      ["A", true, "paired"],
+      ["B", false, "paired"],
+      ["Acct", false, "account"],
     ])
-    expect(Object.keys(devices[0]!).sort()).toEqual(["createdAt", "current", "id", "kind", "lastSeenAt", "name"])
+    expect(Object.keys(devices[0]!).sort()).toEqual(["createdAt", "current", "id", "kind", "lastSeenAt", "name", "origin"])
+    expect(devices.find((device) => device.id === acct.deviceId)?.origin).toBe("account")
 
     const revoked = await clientA.call("device.revoke", { id: b.deviceId })
     expect(revoked.type).toBe("result")
@@ -1529,6 +1532,101 @@ describe("task D3: split-brain logout, startup heal, immediate sync, watchClaim 
       await started.service.shutdown()
       store.db.close()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("startup backfills legacy account.json maskedEmail, code finish & hello send it, and logout omits both", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rudder-v298-mask-"))
+    const tlsDir = mkdtempSync(join(tmpdir(), "rudder-v298-tls-"))
+    const material = ensureTlsMaterial(tlsDir, { generator: "builtin" })
+    const computer = await loadComputerKey(dir)
+    writeFileSync(join(dir, ACCOUNT_FILE), JSON.stringify({ accountId: "acct-bf", joinedAt: 1 }))
+    const store = new Store(":memory:")
+    const fetchFn = (async (input: string | URL) => {
+      const path = new URL(String(input)).pathname
+      if (path === "/v1/computers/self/challenge") {
+        return Response.json({ letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ nonce: "n-bf", expiresAt: Date.now() + 60_000 })) })
+      }
+      if (path === "/v1/computers/self") return Response.json({ account: { accountId: "acct-bf", maskedEmail: "b•••@gmail.com" } })
+      if (path === "/v1/computers/self/devices") return Response.json({ accountId: "acct-bf", revision: 1, devices: [] })
+      if (path === "/v1/mailbox") return Response.json({ letters: [] })
+      return new Response(null, { status: 404 })
+    }) as typeof globalThis.fetch
+    const started = startServer({ store, host: "127.0.0.1", port: 0, tls: material, adapter: createFakeAdapter(), account: { api: "https://fixture.invalid", dataDir: dir, fetch: fetchFn } })
+    let ws: WebSocket | null = null
+    try {
+      const deadline = Date.now() + 2000
+      while (!Object.hasOwn(JSON.parse(readFileSync(join(dir, ACCOUNT_FILE), "utf8")), "maskedEmail")) {
+        if (Date.now() > deadline) throw new Error("timed out waiting for maskedEmail backfill")
+        await Bun.sleep(5)
+      }
+      expect(JSON.parse(readFileSync(join(dir, ACCOUNT_FILE), "utf8")).maskedEmail).toBe("b•••@gmail.com")
+
+      const origin = `https://127.0.0.1:${started.server.port}`
+      started.pairWindow.open("terminal")
+      const since = started.pairLobby.events.latest
+      const startRes = (await (await fetch(`${origin}/v1/pair/code/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deviceName: "Code Phone" }),
+        tls: { rejectUnauthorized: false },
+      } as RequestInit)).json()) as { attempt: string; sid: string }
+      const shownCode = started.pairLobby.events.after(since).find((ev) => ev.kind === "code")?.digits ?? ""
+      const own = cpaceShare(shownCode, Buffer.from(started.fingerprint ?? "", "hex"), Buffer.from(startRes.sid, "base64url"))
+      const exRes = (await (await fetch(`${origin}/v1/pair/code/exchange`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attempt: startRes.attempt, Ya: Buffer.from(own.Y).toString("base64url") }),
+        tls: { rejectUnauthorized: false },
+      } as RequestInit)).json()) as { Yb: string }
+      const Yb = Buffer.from(exRes.Yb, "base64url")
+      const tags = lanTags(cpaceIsk(Buffer.from(startRes.sid, "base64url"), scalarMultVfy(own.y, Yb)!, own.Y, Yb))
+      const finishRes = await fetch(`${origin}/v1/pair/code/finish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ attempt: startRes.attempt, tagP: Buffer.from(tags.tagP).toString("base64url") }),
+        tls: { rejectUnauthorized: false },
+      } as RequestInit)
+      expect(finishRes.status).toBe(200)
+      const finishBody = (await finishRes.json()) as Record<string, unknown>
+      expect(finishBody.accountMemberId).toBe(await keyIdFor(computer.publicKey))
+      expect(finishBody.accountMaskedEmail).toBe("b•••@gmail.com")
+
+      ws = new WebSocket(`wss://127.0.0.1:${started.server.port}/v1/ws`, {
+        headers: { authorization: `Bearer ${String(finishBody.sessionKey)}` },
+        tls: { rejectUnauthorized: false },
+      } as never)
+      const replies = new Map<string, (frame: Record<string, unknown>) => void>()
+      ws.addEventListener("message", (event) => {
+        const frame = JSON.parse(String(event.data)) as Record<string, unknown>
+        replies.get(String(frame.id))?.(frame)
+      })
+      await new Promise<void>((resolve, reject) => {
+        ws!.addEventListener("open", () => resolve())
+        ws!.addEventListener("error", () => reject(new Error("ws error")))
+      })
+      const callWs = (method: string, params?: unknown) =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          const reqId = crypto.randomUUID()
+          replies.set(reqId, resolve)
+          ws!.send(JSON.stringify(invokeFrame(reqId, method, params)))
+        })
+      const helloBefore = (await callWs("hello", {})).result as Record<string, unknown>
+      expect(helloBefore.accountMemberId).toBe(await keyIdFor(computer.publicKey))
+      expect(helloBefore.accountMaskedEmail).toBe("b•••@gmail.com")
+
+      rmSync(join(dir, ACCOUNT_FILE), { force: true })
+      const helloAfter = (await callWs("hello", {})).result as Record<string, unknown>
+      expect(helloAfter.accountMemberId).toBeUndefined()
+      expect(helloAfter.accountMaskedEmail).toBeUndefined()
+    } finally {
+      ws?.close()
+      started.stopAccountDevices()
+      started.server.stop(true)
+      await started.service.shutdown()
+      store.db.close()
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(tlsDir, { recursive: true, force: true })
     }
   })
 

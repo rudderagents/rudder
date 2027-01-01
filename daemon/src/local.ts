@@ -40,6 +40,12 @@ export type LocalDevice = {
 }
 /** What `/local/pair/self` hands the Mac app: its device key and how to reach this daemon on loopback. */
 export type LocalSelfPair = { deviceId: string; sessionKey: string; port: number; fingerprint: string | null; machine: string }
+/** What `GET /local/account` reports for this computer's account membership and pending offline leave state. */
+export type LocalAccountStatus = {
+  account?: { accountId: string; maskedEmail: string | null } | null
+  localAccountId: string | null
+  pendingLeaveAccountId: string | null
+}
 
 export type LocalControlOptions = {
   path: string
@@ -67,8 +73,10 @@ export type LocalControlOptions = {
   login?: () => Promise<{ url: string; expiresAt: number; claimId: string; eventsAfter: number }>
   /** `rudder login` Ctrl-C: abort the active claim poll (matching `claimId` when provided). Absent: 501. */
   loginCancel?: (claimId?: string) => boolean
+  /** `GET /local/account`: reports verified account membership (or local-only state when `localOnly` is true). Absent: 501. */
+  account?: (options?: { localOnly?: boolean }) => Promise<LocalAccountStatus>
   /** `rudder logout`: leave the account and drop the devices that connected through it; `left: false` when this computer was in none. Throws when the account service fails (nothing is deleted then). Absent: 501. */
-  logout?: (options?: { local?: boolean }) => Promise<{ left: boolean; revoked: number }>
+  logout?: (options?: { local?: boolean; pendingLeaveAccountId?: string }) => Promise<{ left: boolean; revoked: number }>
   /** What happens to the pair code while a terminal watches (`pair-events.ts`). */
   events?: PairEvents
   /** `/local/pair/window`: who may pair, and until when. Absent: 501. */
@@ -243,6 +251,15 @@ function localHandler(options: LocalControlOptions): (request: Request) => Promi
       }
       return Response.json({ cancelled: options.loginCancel(body.claimId) })
     }
+    if (url.pathname === "/local/account" && request.method === "GET") {
+      if (!options.account) return Response.json({ error: "this rudder has no account service configured" }, { status: 501 })
+      const localOnly = url.searchParams.get("source") === "local"
+      try {
+        return Response.json(await options.account(localOnly ? { localOnly: true } : undefined))
+      } catch (error) {
+        return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 502 })
+      }
+    }
     if (url.pathname === "/local/logout" && request.method === "POST") {
       if (!options.logout) return Response.json({ error: "this rudder has no account service configured" }, { status: 501 })
       const body = await readOptionalJsonObject(request)
@@ -250,8 +267,17 @@ function localHandler(options: LocalControlOptions): (request: Request) => Promi
       if (body.local !== undefined && typeof body.local !== "boolean") {
         return Response.json({ error: "local must be a boolean" }, { status: 400 })
       }
+      if (body.pendingLeaveAccountId !== undefined && typeof body.pendingLeaveAccountId !== "string") {
+        return Response.json({ error: "pendingLeaveAccountId must be a string" }, { status: 400 })
+      }
+      const pendingLeaveAccountId = typeof body.pendingLeaveAccountId === "string" && body.pendingLeaveAccountId.length > 0
+        ? body.pendingLeaveAccountId
+        : undefined
       try {
-        return Response.json(await options.logout({ local: body.local === true }))
+        return Response.json(await options.logout({
+          local: body.local === true,
+          ...(pendingLeaveAccountId !== undefined ? { pendingLeaveAccountId } : {}),
+        }))
       } catch (error) {
         return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status: 502 })
       }

@@ -8,13 +8,20 @@ import {
   PREVIEW_MAX_TOTAL_BYTES,
   PreviewService,
   detectLocalhostUrls,
+  isContainerForwarderProcess,
+  isKnownNonWebProcess,
   isSensitiveLoopbackPort,
+  isSystemOrGlobalDaemonProvenance,
+  parseLsofCwdOutput,
+  parseLsofListeningEntries,
   parseLsofListeningPorts,
   parseNetstatListeningPorts,
+  parsePsArgsOutput,
   validatePreviewTarget,
 } from "./preview"
 import type { Frame } from "./protocol"
 import { SessionService } from "./session-service"
+import type { handleEvent } from "./session/turn-orchestrator"
 import { Store } from "./store"
 
 describe("v262 localhost preview detection & validation", () => {
@@ -257,7 +264,7 @@ describe("v262 PreviewService loopback proxy & 1 MiB backpressure cap", () => {
     service.noteSessionOutput("s1", "http://127.0.0.1:8787/ http://127.0.0.1:6379/ http://localhost:80/")
     const listed = await service.listPorts()
     expect(listed.ports.find((p) => p.port === 8787)?.shared).toBe(false)
-    expect(listed.ports.find((p) => p.port === 6379)?.shared).toBe(false)
+    expect(listed.ports.find((p) => p.port === 6379)).toBeUndefined()
     expect(listed.ports.find((p) => p.port === 80)?.shared).toBe(false)
     await expect(service.fetch({ port: 8787, path: "/" })).rejects.toMatchObject({ code: "preview_port_disabled" })
     await expect(service.fetch({ port: 6379, path: "/" })).rejects.toMatchObject({ code: "preview_port_disabled" })
@@ -274,6 +281,7 @@ describe("v262 PreviewService loopback proxy & 1 MiB backpressure cap", () => {
     const urls: string[] = []
     const service = new PreviewService(store, () => {}, {
       selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map(),
       fetchImpl: (async (url: string | URL | Request) => {
         const s = String(url)
         urls.push(s)
@@ -542,6 +550,7 @@ describe("v262 rework: live HTML probe, restart recovery, chunking, Origin/Refer
     const urls: string[] = []
     const service = new PreviewService(store, () => {}, {
       selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map(),
       fetchImpl: (async (url: string | URL | Request) => {
         const s = String(url)
         urls.push(s)
@@ -630,5 +639,430 @@ describe("v262 rework: live HTML probe, restart recovery, chunking, Origin/Refer
     expect(seenHeaders[0]?.method).toBe("POST")
     expect(seenHeaders[0]?.origin).toBe("http://localhost:5299")
     service.dispose()
+  })
+})
+
+describe("v293: listPorts web-only admission, daemon blocklist & stopped-port persistence", () => {
+  test("hides stopped allowed ports while retaining authorization for next start", async () => {
+    const store = new Store(":memory:")
+    const stopped = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map(),
+    })
+
+    await stopped.setConfig({ port: 9090, shared: true })
+    const whileStopped = await stopped.listPorts()
+    expect(whileStopped.ports).toEqual([])
+    stopped.dispose()
+
+    // Fresh service on the same store simulates restart after port comes back up.
+    const restarted = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([[9090, "prometheus"]]),
+    })
+    const afterRestart = await restarted.listPorts()
+    expect(afterRestart.ports.map((p) => [p.port, p.listening, p.shared])).toEqual([[9090, true, true]])
+    restarted.dispose()
+  })
+
+  test("filters system/background daemons and non-HTML ports while keeping real web servers", async () => {
+    const store = new Store(":memory:")
+    const htmlServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("<!doctype html><html><title>Local Web App</title><body>hi</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        })
+      },
+    })
+    const jsonServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return Response.json({ ok: true }, { status: 200 })
+      },
+    })
+    const htmlPort = htmlServer.port!
+    const jsonPort = jsonServer.port!
+    const probedPorts: number[] = []
+    const realFetch = fetch
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([
+        [5000, "ControlCenter"],
+        [5001, "ControlCe"],
+        [4709, "wpscloudsvr"],
+        [4710, "wpsclouds"],
+        [jsonPort, "node"],
+        [htmlPort, "node"],
+      ]),
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const parsed = new URL(String(url))
+        probedPorts.push(Number(parsed.port))
+        return realFetch(url, init)
+      }) as typeof fetch,
+    })
+
+    try {
+      expect(isKnownNonWebProcess("ControlCenter")).toBe(true)
+      expect(isKnownNonWebProcess("ControlCe")).toBe(true)
+      expect(isKnownNonWebProcess("wpscloudsvr")).toBe(true)
+      expect(isKnownNonWebProcess("wpsclouds")).toBe(true)
+      expect(isKnownNonWebProcess("node")).toBe(false)
+      expect(isKnownNonWebProcess("vite")).toBe(false)
+
+      const listed = await service.listPorts()
+      expect(probedPorts).not.toContain(5000)
+      expect(probedPorts).not.toContain(5001)
+      expect(probedPorts).not.toContain(4709)
+      expect(probedPorts).not.toContain(4710)
+      expect(listed.ports.map((p) => p.port)).toEqual([htmlPort])
+      expect(listed.ports[0]?.label).toBe("Local Web App")
+      expect(listed.ports[0]?.listening).toBe(true)
+    } finally {
+      service.dispose()
+      htmlServer.stop(true)
+      jsonServer.stop(true)
+    }
+  })
+
+  test("keeps disabled running HTML port visible with shared=false and hides it once stopped", async () => {
+    const store = new Store(":memory:")
+    const htmlServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response("<!doctype html><html><title>Dev UI</title><body>hi</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        })
+      },
+    })
+    const htmlPort = htmlServer.port!
+    const runningService = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => new Map([[htmlPort, "vite"]]),
+    })
+    let stoppedService: PreviewService | undefined
+
+    try {
+      runningService.noteSessionOutput("s1", `Running at http://localhost:${htmlPort}/`)
+      await runningService.setConfig({ port: htmlPort, shared: false })
+      const whileRunning = await runningService.listPorts()
+      expect(whileRunning.ports.map((p) => [p.port, p.listening, p.shared])).toEqual([[htmlPort, true, false]])
+
+      stoppedService = new PreviewService(store, () => {}, {
+        selfPorts: new Set([7749]),
+        discoverPorts: async () => new Map(),
+      })
+      const afterStop = await stoppedService.listPorts()
+      expect(afterStop.ports).toEqual([])
+    } finally {
+      runningService.dispose()
+      stoppedService?.dispose()
+      htmlServer.stop(true)
+    }
+  })
+
+  test("decodes lsof +c 0 hex-escaped command names", () => {
+    const sample = [
+      "COMMAND       PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME",
+      "Code\\x20Helper 123 dev   21u  IPv4 0x0      0t0  TCP 127.0.0.1:5173 (LISTEN)",
+      "ControlCenter  456 dev   10u  IPv6 0x0      0t0  TCP *:5000 (LISTEN)",
+    ].join("\n")
+    const parsed = parseLsofListeningPorts(sample)
+    expect(parsed.get(5173)).toBe("Code Helper")
+    expect(parsed.get(5000)).toBe("ControlCenter")
+  })
+
+  test("skips port discovery and probes when disabled, and keeps containerized web servers", async () => {
+    const store = new Store(":memory:")
+    let discovered = 0
+    let probed = 0
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => {
+        discovered += 1
+        return new Map([[5173, "vite"]])
+      },
+      fetchImpl: (async (_url: string | URL | Request) => {
+        probed += 1
+        return new Response("<!doctype html><title>App</title>", { headers: { "content-type": "text/html" } })
+      }) as typeof fetch,
+    })
+
+    try {
+      const off = await service.setConfig({ enabled: false })
+      expect(off.enabled).toBe(false)
+      expect(off.ports).toEqual([])
+      expect(discovered).toBe(0)
+      expect(probed).toBe(0)
+      expect(isKnownNonWebProcess("com.docker.backend")).toBe(false)
+      expect(isKnownNonWebProcess("OrbStack")).toBe(false)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  test("caps uncached chat probes in listPorts and reuses cached probe results", async () => {
+    const store = new Store(":memory:")
+    const discovered = new Map<number, string>()
+    for (let port = 4100; port < 4112; port += 1) discovered.set(port, "node")
+    let probeCount = 0
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      discoverPorts: async () => discovered,
+      fetchImpl: (async (_url: string | URL | Request) => {
+        probeCount += 1
+        return new Response("<!doctype html><title>Dev</title>", { headers: { "content-type": "text/html" } })
+      }) as typeof fetch,
+    })
+
+    try {
+      service.noteSessionOutput(
+        "s1",
+        Array.from({ length: 12 }, (_, idx) => `http://localhost:${4100 + idx}/`).join(" "),
+      )
+      const first = await service.listPorts()
+      expect(probeCount).toBe(6)
+      expect(first.ports.length).toBe(6)
+
+      // Second call reuses the 6 cached entries without re-probing them, leaving headroom for the next batch.
+      const second = await service.listPorts()
+      expect(probeCount).toBe(12)
+      expect(second.ports.length).toBe(12)
+    } finally {
+      service.dispose()
+    }
+  })
+})
+
+describe("v295: signal hygiene and process/workspace provenance", () => {
+  test("parses lsof PID/command entries, cwd output, and ps args output", () => {
+    const lsofOut = [
+      "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME",
+      "hapi     1444 dev    9u  IPv4 0x0      0t0  TCP 127.0.0.1:3006 (LISTEN)",
+      "node     2222 dev   10u  IPv4 0x0      0t0  TCP 127.0.0.1:5173 (LISTEN)",
+    ].join("\n")
+    const entries = parseLsofListeningEntries(lsofOut)
+    expect(entries.get(3006)).toEqual({ command: "hapi", pid: 1444 })
+    expect(entries.get(5173)).toEqual({ command: "node", pid: 2222 })
+
+    const cwds = parseLsofCwdOutput("p1444\nn/Users/dev\np2222\nn/Users/dev/Projects/app\n")
+    expect(cwds.get(1444)).toBe("/Users/dev")
+    expect(cwds.get(2222)).toBe("/Users/dev/Projects/app")
+
+    const args = parsePsArgsOutput(" 1444 /Users/dev/.bun/install/global/bin/hapi hub --relay\n 2222 node vite\n")
+    expect(args.get(1444)).toBe("/Users/dev/.bun/install/global/bin/hapi hub --relay")
+    expect(args.get(2222)).toBe("node vite")
+  })
+
+  test("ignores tool outputs, reasoning blocks, and user prompts in store recovery while keeping assistant replies", async () => {
+    const store = new Store(":memory:")
+    const session = store.createSession({ title: "hygiene", agent: "claude", cwd: "/Users/dev/Projects/app" })
+    store.insertMessage({
+      id: "tool-1",
+      session_id: session.id,
+      kind: "tool",
+      role: "assistant",
+      text: "execute: bun test",
+      payload: JSON.stringify({ output: '+ "http://127.0.0.1:3006/"', detail: "http://127.0.0.1:3007/" }),
+      created_at: 1,
+    })
+    store.insertMessage({
+      id: "reason-1",
+      session_id: session.id,
+      kind: "reasoning",
+      role: "assistant",
+      text: "Checking http://localhost:4100/ internal note",
+      payload: null,
+      created_at: 2,
+    })
+    store.insertMessage({
+      id: "user-1",
+      session_id: session.id,
+      kind: "text",
+      role: "user",
+      text: "Why is http://localhost:4200/ running?",
+      payload: null,
+      created_at: 3,
+    })
+    store.insertMessage({
+      id: "reply-1",
+      session_id: session.id,
+      kind: "text",
+      role: "assistant",
+      text: "Vite is ready at http://localhost:5173/login",
+      payload: null,
+      created_at: 4,
+    })
+
+    const probed: number[] = []
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      homeDir: "/Users/dev",
+      tmpDir: "/tmp",
+      discoverPorts: async () => new Map([
+        [3006, { command: "node", cwd: "/Users/dev/Projects/app" }],
+        [3007, { command: "node", cwd: "/Users/dev/Projects/app" }],
+        [4100, { command: "node", cwd: "/Users/dev/Projects/app" }],
+        [4200, { command: "node", cwd: "/Users/dev/Projects/app" }],
+        [5173, { command: "vite", cwd: "/Users/dev/Projects/app" }],
+      ]),
+      fetchImpl: (async (url: string | URL | Request) => {
+        probed.push(Number(new URL(String(url)).port))
+        return new Response("<!doctype html><title>App</title>", { headers: { "content-type": "text/html" } })
+      }) as typeof fetch,
+    })
+
+    try {
+      const result = await service.listSessionTargets(session.id, { refresh: true })
+      expect(result.targets.map((t) => t.port)).toEqual([5173])
+      expect(probed).toEqual([5173])
+    } finally {
+      service.dispose()
+    }
+  })
+
+  test("filters global daemons, ~/Library apps, root daemons, and out-of-workspace servers while keeping workspace and Docker ports", async () => {
+    const store = new Store(":memory:")
+    const session = store.createSession({ title: "ws", agent: "claude", cwd: "/Users/dev/Projects/app" })
+    const home = "/Users/dev"
+    expect(isContainerForwarderProcess("com.docker.backend")).toBe(true)
+    expect(isContainerForwarderProcess("OrbStack")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "hapi", cwd: home }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: home, args: "/Users/dev/.bun/install/global/node_modules/@twsxtd/hapi-darwin/bin/hapi hub" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "python3.13", cwd: "/Users/dev/Library/Application Support/Shifan Books", args: "/Users/dev/Library/Application Support/Shifan Books/.venv/bin/python /Users/dev/Library/Application Support/Shifan Books/.venv/bin/fava --port 5317" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "bun", cwd: "/Users/dev/Projects/app", args: "/Users/dev/.bun/bin/bun run /Users/dev/.local/share/mac-pilot/native-host/server.js" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "bun", cwd: "/Users/dev/.claude-mem" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/" }, home, "/tmp")).toBe(true)
+    // Generic runtime living in /Applications or ~/.bun/bin is allowed when target project script is in workspace.
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app/packages/web", args: "/Applications/Dev.app/Contents/node /Users/dev/Projects/app/packages/web/node_modules/.bin/vite" }, home, "/tmp")).toBe(false)
+    // Flags preceding script paths and isolated tool venv runtimes are still caught.
+    expect(isSystemOrGlobalDaemonProvenance({ command: "bun", cwd: "/Users/dev/Projects/app", args: "bun --no-install /Users/dev/.claude/plugins/cache/claude-mem/worker-service.cjs --daemon" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "python3", cwd: "/Users/dev/Projects/app", args: "/Users/dev/.local/share/uv/tools/pyghidra-mcp/bin/python /Users/dev/.local/bin/pyghidra-mcp -p 8765" }, home, "/tmp")).toBe(true)
+    // Normal mise/nvm runtime running a workspace script stays allowed.
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app", args: "/Users/dev/.local/share/mise/installs/node/22/bin/node /Users/dev/Projects/app/node_modules/.bin/vite" }, home, "/tmp")).toBe(false)
+    // Hardened Round-2 provenance checks: traversal, --flag=/path, runtime-only system/Library paths, ~/.local/bin, fail-closed enrichment, agy-*, and exact Docker forwarders.
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app/../../.claude-mem" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app", args: "node /Users/dev/Projects/app/../../.claude-mem/worker.js" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app", args: "node --config=/Users/dev/.claude-mem/config.json server.js" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app", args: "/Applications/Foo.app/Contents/MacOS/node -e 'console.log(1)'" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "python3", cwd: "/Users/dev/Projects/app", args: "/Users/dev/Library/Application Support/Tool/.venv/bin/python3 -m fava" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "python3", cwd: "/Users/dev/Projects/app", args: "/opt/homebrew/bin/python3 /Users/dev/.local/bin/pyghidra-mcp" }, home, "/tmp")).toBe(true)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", cwd: "/Users/dev/Projects/app", args: "/Users/dev/.local/share/mise/installs/node/22/bin/node -e 'console.log(1)'" }, home, "/tmp")).toBe(false)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "uv", cwd: "/Users/dev/Projects/app", args: "/Users/dev/.local/bin/uv run server.py" }, home, "/tmp")).toBe(false)
+    expect(isSystemOrGlobalDaemonProvenance({ command: "node", enrichmentMissing: true }, home, "/tmp")).toBe(true)
+    expect(isKnownNonWebProcess("agy-helper")).toBe(true)
+    expect(isKnownNonWebProcess("claude-mem-worker")).toBe(true)
+    expect(isKnownNonWebProcess("fava")).toBe(true)
+    expect(isKnownNonWebProcess("pyghidra-mcp")).toBe(true)
+    expect(isContainerForwarderProcess("docker-cli")).toBe(false)
+
+    const service = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      homeDir: home,
+      tmpDir: "/tmp",
+      discoverPorts: async () => new Map([
+        [3006, { command: "hapi", cwd: home, args: "/Users/dev/.bun/install/global/bin/hapi hub --relay" }],
+        [5317, { command: "python3.13", cwd: "/Users/dev/Library/Application Support/Shifan Books" }],
+        [8080, { command: "python3.13", cwd: "/Users/dev/srv/TrendRadar" }],
+        [8081, { command: "node", cwd: "/Users/dev/Projects" }],
+        [8082, { command: "docker-cli", cwd: "/Users/dev/srv/other" }],
+        [8083, { command: "node", enrichmentMissing: true }],
+        [19222, { command: "bun", cwd: "/Users/dev/Projects/app", args: "bun run /Users/dev/.local/share/mac-pilot/server.js" }],
+        [37702, { command: "bun", cwd: "/Users/dev/.claude-mem" }],
+        [5173, { command: "node", cwd: "/Users/dev/Projects/app/packages/web", args: "node node_modules/.bin/vite" }],
+        [3000, { command: "com.docker.backend", cwd: "/" }],
+      ]),
+      fetchImpl: (async () => new Response("<!doctype html><title>Web</title>", { headers: { "content-type": "text/html" } })) as unknown as typeof fetch,
+    })
+
+    try {
+      // Bare $HOME session must never widen provenance to allow $HOME daemons.
+      store.createSession({ title: "home", agent: "claude", cwd: home })
+      // Even if an assistant reply mentions :3006, provenance blocks unapproved hapi hub.
+      service.noteSessionOutput(session.id, "Mentioned http://localhost:3006/ and http://localhost:5173/")
+      const sessionTargets = await service.listSessionTargets(session.id, { refresh: true })
+      expect(sessionTargets.targets.map((t) => t.port)).toEqual([5173])
+
+      const listed = await service.listPorts()
+      expect(listed.ports.map((p) => p.port).sort((a, b) => a - b)).toEqual([3000, 5173])
+
+      // Explicit user allow overrides provenance filtering.
+      await service.setConfig({ port: 8080, shared: true })
+      const afterAllow = await service.listPorts()
+      expect(afterAllow.ports.map((p) => p.port)).toContain(8080)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  test("turn-orchestrator does not feed tool output or detail to preview detection", async () => {
+    const store = new Store(":memory:")
+    const sessions = new SessionService(store, createAdapterRegistry(), () => {}, { previewSelfPorts: new Set([7749]) })
+    const session = store.createSession({ title: "orch", agent: "claude", cwd: "/Users/dev/Projects/app" })
+    const ctx = (sessions as unknown as {
+      ctx: {
+        preview: PreviewService
+        handleEvent: (
+          sid: string,
+          turn: Parameters<typeof handleEvent>[1],
+          event: Parameters<typeof handleEvent>[2],
+          openReasoning: Set<string>,
+        ) => unknown
+      }
+    }).ctx
+    const preview = new PreviewService(store, () => {}, {
+      selfPorts: new Set([7749]),
+      homeDir: "/Users/dev",
+      tmpDir: "/tmp",
+      discoverPorts: async () => new Map([
+        [3006, { command: "node", cwd: "/Users/dev/Projects/app" }],
+        [5173, { command: "vite", cwd: "/Users/dev/Projects/app" }],
+      ]),
+      fetchImpl: (async () => new Response("<!doctype html><title>App</title>", { headers: { "content-type": "text/html" } })) as unknown as typeof fetch,
+    })
+    ctx.preview = preview
+    try {
+      ctx.handleEvent(
+        session.id,
+        { turnId: "turn-1", agent: "claude", model: "sonnet", input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as unknown as Parameters<typeof handleEvent>[1],
+        {
+          type: "tool",
+          id: "t1",
+          tool: "execute",
+          title: "bun test",
+          detail: "http://127.0.0.1:3006/",
+          kind: "execute",
+          status: "failed",
+          output: '+ "http://127.0.0.1:3006/"',
+        } as Parameters<typeof handleEvent>[2],
+        new Set(),
+      )
+      const afterTool = await preview.listSessionTargets(session.id, { refresh: true })
+      expect(afterTool.targets).toEqual([])
+      const portsAfterTool = await preview.listPorts()
+      expect(portsAfterTool.ports.find((p) => p.port === 3006)?.detectedInChat ?? false).toBe(false)
+
+      ctx.handleEvent(
+        session.id,
+        { turnId: "turn-1", agent: "claude", model: "sonnet", input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as unknown as Parameters<typeof handleEvent>[1],
+        {
+          type: "text",
+          id: "m-reply",
+          text: "Dev server ready at http://localhost:5173/",
+          notice: false,
+        } as Parameters<typeof handleEvent>[2],
+        new Set(),
+      )
+      const afterText = await preview.listSessionTargets(session.id, { refresh: true })
+      expect(afterText.targets.map((t) => t.port)).toEqual([5173])
+    } finally {
+      preview.dispose()
+      await sessions.shutdown(10)
+    }
   })
 })

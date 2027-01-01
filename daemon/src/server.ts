@@ -1,7 +1,7 @@
 import { isObject } from "./adapter/json"
 import { encodeRawResultFrame, encodeRpcResponse, LEGACY_RESULT_BYTES } from "./rpc-response"
 import { MAX_FRAME_BYTES } from "./relay/frame"
-import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, loadComputerKey, writeAccountFileAsync } from "./account/claim"
+import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, loadComputerKey, readAccountFileAsync, readAccountIdAsync, writeAccountFileAsync } from "./account/claim"
 import { AccountClaimError, accountMemberId, cleanComputerName, currentMembership, joinUrl, leaveAccount, requestClaim, watchClaim } from "./account/computer-claim"
 import { ACCOUNT_DEVICES_POLL_MS, AccountDevices, CACHE_KEY } from "./account/device-list"
 import { deviceAddedPayload, deviceAppLocale, recoveryAlertPayload } from "./account/device-notice"
@@ -35,7 +35,7 @@ import { type ClientData, RelayConn } from "./relay/conn"
 import { DEVICE_PASS_TTL_SECONDS, type RelayIdentity } from "./relay/identity"
 import { RelayLink, type RelayLinkState } from "./relay/link"
 import { hasNonTailscaleTunnel, startNetWatch, type NetWatchHandle } from "./relay/net-watch"
-import type { RelayStatus } from "./local"
+import type { LocalAccountStatus, RelayStatus } from "./local"
 import { EventHub, type HubOptions, RELAY_REPLAY_CAP, RELAY_SYNC_REPLAY_BURST_BYTES, WANT_TAIL_CAP, type HubSocket } from "./event-hub"
 import { DEFLATE } from "./relay/frame"
 import { LANE_P0, LANE_P1, SocketPriorityQueue, rpcPriority, type Lane } from "./relay/priority-queue"
@@ -619,7 +619,7 @@ export function startServer(options: ServerOptions) {
       accountDirWatcher = watch(options.account.dataDir, (_event, filename) => {
         if (!filename || String(filename) === ACCOUNT_FILE) {
           void refreshAccountActive().then((present) => {
-            if (!present) {
+            if (!present && !accountStopped) {
               syncAccountTimers()
               syncNetWatch()
             }
@@ -632,6 +632,11 @@ export function startServer(options: ServerOptions) {
     }
   }
   const accountActive = () => accountFilePresent
+  const PENDING_ACCOUNT_LEAVE_KEY = "pending_account_leave"
+  const readPendingLeave = (): string | null => {
+    const raw = store.getMeta(PENDING_ACCOUNT_LEAVE_KEY)
+    return raw && raw.length > 0 ? raw : null
+  }
   /** For pairing, hello, directorySync, and pair preview: an unreadable account key leaves the account member out instead of failing them. */
   const memberIfReadable = () =>
     member().catch((error) => {
@@ -703,6 +708,8 @@ export function startServer(options: ServerOptions) {
   let accountDevicesTimer: ReturnType<typeof setTimeout> | null = null
   let accountDevicesTimerMs = 0
   let idleAccountTimer: ReturnType<typeof setTimeout> | null = null
+  let pendingLeaveTimer: ReturnType<typeof setTimeout> | null = null
+  let pendingLeaveInflight: Promise<void> | null = null
   const pollIntroductions = () => {
     if (!introductions || accountStopped) return
     pruneIntroductionTokens(store, now())
@@ -751,6 +758,22 @@ export function startServer(options: ServerOptions) {
     if (idleAccountTimer) clearTimeout(idleAccountTimer)
     idleAccountTimer = null
   }
+  const clearPendingLeaveTimer = () => {
+    if (pendingLeaveTimer) clearTimeout(pendingLeaveTimer)
+    pendingLeaveTimer = null
+  }
+  const schedulePendingLeaveTimer = (delayMs = ACCOUNT_IDLE_POLL_MS) => {
+    if (pendingLeaveTimer || accountStopped || stopped || !options.account || !accountDevices) return
+    pendingLeaveTimer = setTimeout(() => {
+      pendingLeaveTimer = null
+      if (accountStopped || stopped || !options.account || !accountDevices || !readPendingLeave()) return
+      void retryPendingLeave(options.account, accountDevices).finally(() => {
+        syncAccountTimers()
+        syncNetWatch()
+      })
+    }, delayMs)
+    pendingLeaveTimer.unref?.()
+  }
   const scheduleIdleAccountTimer = () => {
     if (idleAccountTimer) return
     idleAccountTimer = setTimeout(() => {
@@ -763,6 +786,11 @@ export function startServer(options: ServerOptions) {
     idleAccountTimer.unref?.()
   }
   const syncAccountTimers = () => {
+    if (readPendingLeave() && !accountActive() && !accountStopped && !stopped && options.account && accountDevices) {
+      schedulePendingLeaveTimer()
+    } else {
+      clearPendingLeaveTimer()
+    }
     if (!accountTimersEnabled()) {
       clearActiveAccountTimers()
       clearIdleAccountTimer()
@@ -1819,7 +1847,7 @@ export function startServer(options: ServerOptions) {
           ...body,
           hosts: currentHosts(),
           relay: relayInfo(ownId, conn),
-          ...(joined ? { accountMemberId: joined.memberId } : {}),
+          ...(joined ? { accountMemberId: joined.memberId, ...(joined.maskedEmail !== null ? { accountMaskedEmail: joined.maskedEmail } : {}) } : {}),
           ...resume.result,
           features: [...new Set([...bodyFeatures, ...hubFeatures])],
           protocol: PROTOCOL_VERSION,
@@ -2050,7 +2078,7 @@ export function startServer(options: ServerOptions) {
       const liveCardsBefore = new Map(store.listLiveCards().map((row) => [row.device_key, row]))
       const { replaced, via, ...paired } = redeemPairing(store, token, name, undefined, { accountActive, deviceIdentity: cleanDeviceIdentity(params.deviceIdentity) })
       for (const old of replaced) closeDevice(old.session_key, liveCardsBefore.get(old.session_key) ?? null, old.push_token ?? undefined)
-      const result = { ...paired, ...(joined ? { accountMemberId: joined.memberId } : {}) }
+      const result = { ...paired, ...(joined ? { accountMemberId: joined.memberId, ...(joined.maskedEmail !== null ? { accountMaskedEmail: joined.maskedEmail } : {}) } : {}) }
       const sentPair = sendQueuedText(conn, JSON.stringify({ v: PROTOCOL_VERSION, id, type: "result", result }))
       if (sentPair instanceof Promise) await sentPair
       if (via === "qr") {
@@ -2105,7 +2133,7 @@ export function startServer(options: ServerOptions) {
     pairLobby.events.emit({ kind: "paired", device: finished.deviceName })
     pairWindow.close("paired")
     console.log(`rudderd: paired device "${finished.deviceName}" with a six-digit code`)
-    return Response.json({ ...added.device!, ...(joined ? { accountMemberId: joined.memberId } : {}) })
+    return Response.json({ ...added.device!, ...(joined ? { accountMemberId: joined.memberId, ...(joined.maskedEmail !== null ? { accountMaskedEmail: joined.maskedEmail } : {}) } : {}) })
   }
 
   function makeLink(relay: RelayOptions, base: string): RelayLink {
@@ -2169,6 +2197,7 @@ export function startServer(options: ServerOptions) {
     if (stopped) return false
     if (!relayStopped && relayLinks.size > 0) return true
     if (accountActive()) return true
+    if (options.account && !accountStopped && readPendingLeave() !== null) return true
     if (sockets.size > 0) return true
     if (options.netWatch && options.onNetworkChange) return true
     return false
@@ -2200,6 +2229,9 @@ export function startServer(options: ServerOptions) {
         }
         for (const link of relayLinks.values()) link.probeOrReconnect()
         syncAccount()
+        if (options.account && accountDevices && readPendingLeave()) {
+          void retryPendingLeave(options.account, accountDevices)
+        }
         options.onNetworkChange?.()
       }, { ...options.netWatch, intervalMs: nextIntervalMs })
       return
@@ -2318,6 +2350,84 @@ export function startServer(options: ServerOptions) {
     return result
   }
 
+  const setPendingLeave = (accountId: string | null) => {
+    if (accountId && accountId.length > 0) {
+      store.setMeta(PENDING_ACCOUNT_LEAVE_KEY, accountId)
+    } else {
+      store.deleteMeta(PENDING_ACCOUNT_LEAVE_KEY)
+    }
+    syncAccountTimers()
+    syncNetWatch()
+  }
+
+  async function queryLocalAccount(
+    account: { api: string; dataDir: string; fetch?: typeof globalThis.fetch },
+    opts?: { localOnly?: boolean },
+  ): Promise<LocalAccountStatus> {
+    const localAccountId = await readAccountIdAsync(account.dataDir)
+    const pendingLeaveAccountId = readPendingLeave()
+    if (opts?.localOnly) return { localAccountId, pendingLeaveAccountId }
+    // Never call currentMembership without checking key presence, or loadComputerKey will mint account-key.json.
+    if (!(await pathExists(join(account.dataDir, ACCOUNT_KEY_FILE)))) {
+      return { account: null, localAccountId, pendingLeaveAccountId }
+    }
+    const membership = await currentMembership(account)
+    if (membership && localAccountId === membership.accountId) {
+      const record = await readAccountFileAsync(account.dataDir)
+      if (!record?.hasMaskedEmail || record.maskedEmail !== membership.maskedEmail) {
+        await writeAccountFileAsync(account.dataDir, membership.accountId, now(), membership.maskedEmail).catch(() => undefined)
+      }
+    }
+    return { account: membership, localAccountId, pendingLeaveAccountId }
+  }
+
+  function retryPendingLeave(
+    account: { api: string; dataDir: string; fetch?: typeof globalThis.fetch },
+    devices: AccountDevices,
+  ): Promise<void> {
+    if (accountStopped || stopped || loginWatch !== null || !readPendingLeave()) return Promise.resolve()
+    if (pendingLeaveInflight) return pendingLeaveInflight
+    const startGen = accountStateGen
+    const isStale = (pendingId: string) =>
+      accountStopped || stopped || startGen !== accountStateGen || readPendingLeave() !== pendingId || loginWatch !== null
+    const run = enqueueAccountMutation(async () => {
+      const pendingId = readPendingLeave()
+      if (!pendingId || isStale(pendingId)) return
+      if (!(await pathExists(join(account.dataDir, ACCOUNT_KEY_FILE)))) {
+        if (isStale(pendingId)) return
+        setPendingLeave(null)
+        return
+      }
+      if (isStale(pendingId)) return
+      const active = await refreshAccountActive()
+      if (isStale(pendingId)) return
+      if (active) {
+        syncAccountTimers()
+        return
+      }
+      const membership = await currentMembership(account)
+      if (isStale(pendingId)) return
+      if (!membership || membership.accountId !== pendingId) {
+        setPendingLeave(null)
+        return
+      }
+      await leaveAccount(account)
+      if (isStale(pendingId)) return
+      devices.forgetAccount()
+      accountFilePresent = false
+      setPendingLeave(null)
+      console.log("rudderd: completed pending account leave")
+    })
+      .catch((error) => {
+        console.error(`rudderd: could not complete pending account leave: ${error instanceof Error ? error.message : String(error)}`)
+      })
+      .finally(() => {
+        if (pendingLeaveInflight === run) pendingLeaveInflight = null
+      })
+    pendingLeaveInflight = run
+    return run
+  }
+
   async function startLogin(account: { api: string; dataDir: string; fetch?: typeof globalThis.fetch }): Promise<{ url: string; expiresAt: number; claimId: string; eventsAfter: number }> {
     const name = cleanComputerName(service.machine().name)
     const previous = loginWatch
@@ -2352,6 +2462,7 @@ export function startServer(options: ServerOptions) {
             if (!current()) return
             accountFilePresent = true
             accountStateGen += 1
+            store.deleteMeta(PENDING_ACCOUNT_LEAVE_KEY)
             lastAccountSyncAt = now()
             accountDevices?.onAccountJoined(previousAccountId, joinedAccountId)
             pollIntroductions()
@@ -2400,7 +2511,7 @@ export function startServer(options: ServerOptions) {
    * `rudder logout` over the local socket (C12): stop the pending login, leave the account, then revoke
    * account-connected devices and clear local membership. A newer login creates its claim after this leave.
    */
-  async function leaveThisAccount(account: { api: string; dataDir: string; fetch?: typeof globalThis.fetch }, devices: AccountDevices, opts?: { local?: boolean }): Promise<{ left: boolean; revoked: number }> {
+  async function leaveThisAccount(account: { api: string; dataDir: string; fetch?: typeof globalThis.fetch }, devices: AccountDevices, opts?: { local?: boolean; pendingLeaveAccountId?: string }): Promise<{ left: boolean; revoked: number }> {
     const pending = loginWatch !== null
     accountStateGen += 1
     loginWatch?.controller.abort()
@@ -2410,8 +2521,12 @@ export function startServer(options: ServerOptions) {
       if (opts?.local) {
         const revoked = devices.forgetAccount()
         accountFilePresent = false
-        syncAccountTimers()
-        syncNetWatch()
+        if (opts.pendingLeaveAccountId) {
+          setPendingLeave(opts.pendingLeaveAccountId)
+        } else {
+          syncAccountTimers()
+          syncNetWatch()
+        }
         const actuallyLeft = hadAccountFile || pending || revoked > 0
         if (actuallyLeft) console.log(`rudderd: this computer removed local Rudder account state; ${revoked} account device(s) revoked`)
         return { left: actuallyLeft, revoked }
@@ -2420,15 +2535,13 @@ export function startServer(options: ServerOptions) {
       if (!hasKey) {
         const revoked = hadAccountFile || store.devicesWithAccountMember().length > 0 ? devices.forgetAccount() : 0
         accountFilePresent = false
-        syncAccountTimers()
-        syncNetWatch()
+        setPendingLeave(null)
         return { left: hadAccountFile, revoked }
       }
       const { left } = await leaveAccount(account)
       const revoked = devices.forgetAccount()
       accountFilePresent = false
-      syncAccountTimers()
-      syncNetWatch()
+      setPendingLeave(null)
       const actuallyLeft = left || hadAccountFile || pending
       if (actuallyLeft || revoked > 0) console.log(`rudderd: this computer left its Rudder account; ${revoked} account device(s) revoked`)
       return { left: actuallyLeft, revoked }
@@ -2502,6 +2615,7 @@ export function startServer(options: ServerOptions) {
         pairWindow,
         login: options.account ? () => startLogin(options.account!) : undefined,
         loginCancel: options.account ? (claimId) => cancelLogin(claimId) : undefined,
+        account: options.account ? (opts) => queryLocalAccount(options.account!, opts) : undefined,
         logout: options.account && accountDevices ? (opts) => leaveThisAccount(options.account!, accountDevices, opts) : undefined,
       })
     : null
@@ -2526,13 +2640,27 @@ export function startServer(options: ServerOptions) {
     const devices = accountDevices
     if (accountActive()) {
       syncAccount()
+      const startGen = accountStateGen
+      void (async () => {
+        const record = await readAccountFileAsync(account.dataDir)
+        if (!record || record.hasMaskedEmail) return
+        if (!(await pathExists(join(account.dataDir, ACCOUNT_KEY_FILE)))) return
+        const membership = await currentMembership(account)
+        if (!membership || accountStopped || startGen !== accountStateGen || readPendingLeave()) return
+        if ((await readAccountIdAsync(account.dataDir)) !== membership.accountId) return
+        await writeAccountFileAsync(account.dataDir, membership.accountId, now(), membership.maskedEmail)
+      })().catch(() => undefined)
+    } else if (readPendingLeave()) {
+      syncAccountTimers()
+      syncNetWatch()
+      void retryPendingLeave(account, devices)
     } else {
       const startGen = accountStateGen
       void (async () => {
         if (!(await pathExists(join(account.dataDir, ACCOUNT_KEY_FILE)))) return
         const membership = await currentMembership(account)
-        if (!membership || accountStopped || startGen !== accountStateGen || (await refreshAccountActive())) return
-        await writeAccountFileAsync(account.dataDir, membership.accountId, now())
+        if (!membership || accountStopped || startGen !== accountStateGen || (await refreshAccountActive()) || readPendingLeave()) return
+        await writeAccountFileAsync(account.dataDir, membership.accountId, now(), membership.maskedEmail)
         accountFilePresent = true
         const cachedAccountId = (() => {
           try {
@@ -2632,7 +2760,7 @@ async function handlePair(
   request: Request,
   store: Store,
   onRotated: (() => void) | undefined,
-  member: () => Promise<{ memberId: string } | null>,
+  member: () => Promise<{ memberId: string; maskedEmail?: string | null } | null>,
   onPaired: (name: string, via: "qr" | "introduction") => void,
   closeReplaced: (sessionKey: string, liveCardRow?: LiveCardRow | null, ticketOverride?: string) => void,
   accountActive?: () => boolean,
@@ -2654,7 +2782,7 @@ async function handlePair(
     for (const old of replaced) closeReplaced(old.session_key, liveCardsBefore.get(old.session_key) ?? null, old.push_token ?? undefined)
     onPaired(name, via)
     if (via === "qr") onRotated?.()
-    return Response.json({ ...result, ...(joined ? { accountMemberId: joined.memberId } : {}) })
+    return Response.json({ ...result, ...(joined ? { accountMemberId: joined.memberId, ...(joined.maskedEmail != null ? { accountMaskedEmail: joined.maskedEmail } : {}) } : {}) })
   } catch (error) {
     const message = error instanceof Error ? error.message : "pair failed"
     const status = (error as { code?: string }).code === "pair_invalid" ? 401 : 400

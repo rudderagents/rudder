@@ -2,10 +2,10 @@ import { afterEach, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { ACCOUNT_FILE, loadComputerKey } from "./account/claim"
+import { ACCOUNT_FILE, ACCOUNT_KEY_FILE, loadComputerKey } from "./account/claim"
 import { newLetterKey, sealLetter } from "./account/letter"
 import { checkLocalSocket, EVENTS_REQUEST_TIMEOUT_MS, LocalChannelError, localRequest, localSocketPath, refuseIfDaemonRunning, socketIsLive, startLocalControl } from "./local"
-import { currentPairingToken } from "./pair"
+import { currentPairingToken, pairDevice } from "./pair"
 import { startServer } from "./server"
 import { Store } from "./store"
 
@@ -385,4 +385,367 @@ test("POST /local/login/cancel aborts active claim polling and POST /local/logou
   expect(leaveCalls).toBe(0)
   expect(existsSync(join(home, ACCOUNT_FILE))).toBe(false)
   expect(store.listDevices().map((d) => d.id)).toEqual(["dev-c"])
+})
+
+test("localAccountReturnsNullWithoutMintingKeyWhenKeyFileMissing", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rudder-acct-nokey-"))
+  chmodSync(home, 0o700)
+  let fetchCount = 0
+  const accountFetch = (async (_url: string | URL) => {
+    fetchCount += 1
+    return new Response(null, { status: 500 })
+  }) as typeof globalThis.fetch
+  const store = new Store(":memory:")
+  const socket = localSocketPath(home)
+  const started = startServer({ store, host: "127.0.0.1", port: 0, localSocket: socket, account: { api: "https://api.example", dataDir: home, fetch: accountFetch } })
+  cleanups.push(() => {
+    started.stopAccountDevices()
+    started.local?.stop()
+    started.server.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  expect(await localRequest(socket, "GET", "/local/account")).toEqual({
+    status: 200,
+    body: { account: null, localAccountId: null, pendingLeaveAccountId: null },
+  })
+  expect(fetchCount).toBe(0)
+  expect(existsSync(join(home, ACCOUNT_KEY_FILE))).toBe(false)
+})
+
+test("localAccountQueriesMembershipAndSupportsLocalOnly", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rudder-acct-query-"))
+  chmodSync(home, 0o700)
+  writeFileSync(join(home, ACCOUNT_FILE), JSON.stringify({ accountId: "acct-1", joinedAt: 1 }))
+  const computer = await loadComputerKey(home)
+  let fetchCount = 0
+  let failUpstream = false
+  const initialDevicesDone = Promise.withResolvers<void>()
+  const initialMailboxDone = Promise.withResolvers<void>()
+  const accountFetch = (async (url: string | URL) => {
+    fetchCount += 1
+    const path = new URL(String(url)).pathname
+    if (failUpstream) return new Response("down", { status: 500 })
+    if (path === "/v1/computers/self/challenge") {
+      return Response.json({ letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ nonce: "n-1", expiresAt: Date.now() + 60_000 })) })
+    }
+    if (path === "/v1/computers/self") {
+      return Response.json({ account: { accountId: "acct-1", maskedEmail: "a***@example.com" } })
+    }
+    if (path === "/v1/computers/self/devices") {
+      initialDevicesDone.resolve()
+      return Response.json({ accountId: "acct-1", revision: 1, devices: [] })
+    }
+    if (path === "/v1/mailbox") {
+      initialMailboxDone.resolve()
+      return Response.json({ letters: [] })
+    }
+    return new Response(null, { status: 404 })
+  }) as typeof globalThis.fetch
+
+  const store = new Store(":memory:")
+  const socket = localSocketPath(home)
+  const started = startServer({ store, host: "127.0.0.1", port: 0, localSocket: socket, account: { api: "https://api.example", dataDir: home, fetch: accountFetch } })
+  const unconfigured = bootServer()
+  cleanups.push(() => {
+    started.stopAccountDevices()
+    started.local?.stop()
+    started.server.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  })
+  // Wait for startup background sync so the local-only fetchCount assertion is isolated from it.
+  await Promise.all([initialDevicesDone.promise, initialMailboxDone.promise])
+
+  // Unconfigured account service returns 501.
+  expect((await localRequest(unconfigured.socket, "GET", "/local/account"))?.status).toBe(501)
+
+  // Default call verifies membership via upstream.
+  expect(await localRequest(socket, "GET", "/local/account")).toEqual({
+    status: 200,
+    body: {
+      account: { accountId: "acct-1", maskedEmail: "a***@example.com" },
+      localAccountId: "acct-1",
+      pendingLeaveAccountId: null,
+    },
+  })
+
+  // ?source=local makes 0 upstream fetches and returns local-only fields.
+  const beforeLocal = fetchCount
+  expect(await localRequest(socket, "GET", "/local/account?source=local")).toEqual({
+    status: 200,
+    body: { localAccountId: "acct-1", pendingLeaveAccountId: null },
+  })
+  expect(fetchCount).toBe(beforeLocal)
+
+  // Upstream failure returns 502.
+  failUpstream = true
+  expect((await localRequest(socket, "GET", "/local/account"))?.status).toBe(502)
+  expect((await localRequest(socket, "POST", "/local/logout", { local: true, pendingLeaveAccountId: 123 }))?.status).toBe(400)
+})
+
+test("localLogoutWithPendingLeaveSuppressesStartupAutoHeal", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rudder-pending-heal-"))
+  chmodSync(home, 0o700)
+  writeFileSync(join(home, ACCOUNT_FILE), JSON.stringify({ accountId: "acct-1", joinedAt: 1 }))
+  const computer = await loadComputerKey(home)
+  const makeFetch = (log: string[]) =>
+    (async (url: string | URL) => {
+      const path = new URL(String(url)).pathname
+      log.push(path)
+      if (path === "/v1/computers/self/challenge") {
+        return Response.json({ letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ nonce: "n-1", expiresAt: Date.now() + 60_000 })) })
+      }
+      if (path === "/v1/computers/self") {
+        return Response.json({ account: { accountId: "acct-1", maskedEmail: "a***@example.com" } })
+      }
+      if (path === "/v1/computers/self/leave") {
+        return new Response("offline", { status: 503 })
+      }
+      if (path === "/v1/computers/self/devices") {
+        return Response.json({ accountId: "acct-1", revision: 1, devices: [] })
+      }
+      if (path === "/v1/mailbox") {
+        return Response.json({ letters: [] })
+      }
+      return new Response(null, { status: 404 })
+    }) as typeof globalThis.fetch
+
+  const store = new Store(":memory:")
+  pairDevice(store, "Account Phone", 1, "m-a")
+  pairDevice(store, "QR Phone", 2)
+  const socket = localSocketPath(home)
+  const firstPaths: string[] = []
+  const first = startServer({ store, host: "127.0.0.1", port: 0, localSocket: socket, account: { api: "https://api.example", dataDir: home, fetch: makeFetch(firstPaths) } })
+
+  expect(await localRequest(socket, "POST", "/local/logout", { local: true, pendingLeaveAccountId: "acct-1" })).toEqual({
+    status: 200,
+    body: { left: true, revoked: 1 },
+  })
+  expect(existsSync(join(home, ACCOUNT_FILE))).toBe(false)
+  expect(store.listDevices().map((d) => d.name)).toEqual(["QR Phone"])
+  expect(store.getMeta("pending_account_leave")).toBe("acct-1")
+
+  first.stopAccountDevices()
+  first.local?.stop()
+  first.server.stop(true)
+
+  const secondPaths: string[] = []
+  const second = startServer({ store, host: "127.0.0.1", port: 0, localSocket: socket, account: { api: "https://api.example", dataDir: home, fetch: makeFetch(secondPaths) } })
+  cleanups.push(() => {
+    second.stopAccountDevices()
+    second.local?.stop()
+    second.server.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const healDeadline = Date.now() + 2000
+  while (!secondPaths.includes("/v1/computers/self/leave") && Date.now() < healDeadline) {
+    await Bun.sleep(20)
+  }
+  expect(secondPaths).toContain("/v1/computers/self/leave")
+  expect(existsSync(join(home, ACCOUNT_FILE))).toBe(false)
+  expect(secondPaths).not.toContain("/v1/computers/self/devices")
+  expect(secondPaths).not.toContain("/v1/mailbox")
+  expect(store.getMeta("pending_account_leave")).toBe("acct-1")
+  expect(await localRequest(socket, "GET", "/local/account?source=local")).toEqual({
+    status: 200,
+    body: { localAccountId: null, pendingLeaveAccountId: "acct-1" },
+  })
+})
+
+test("pendingLeaveRetryLeavesMatchingAccountAndSkipsReboundAccount", async () => {
+  async function runScenario(upstreamAccountId: string) {
+    const home = mkdtempSync(join(tmpdir(), "rudder-pending-retry-"))
+    chmodSync(home, 0o700)
+    const computer = await loadComputerKey(home)
+    let online = false
+    let leaveCalls = 0
+    let netState = "down"
+    const accountFetch = (async (url: string | URL) => {
+      const path = new URL(String(url)).pathname
+      if (!online) throw new TypeError("offline")
+      if (path === "/v1/computers/self/challenge") {
+        return Response.json({ letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ nonce: "n-1", expiresAt: Date.now() + 60_000 })) })
+      }
+      if (path === "/v1/computers/self") {
+        return Response.json({ account: { accountId: upstreamAccountId, maskedEmail: `${upstreamAccountId}@example.com` } })
+      }
+      if (path === "/v1/computers/self/leave") {
+        leaveCalls += 1
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 404 })
+    }) as typeof globalThis.fetch
+
+    const store = new Store(":memory:")
+    store.setMeta("pending_account_leave", "acct-1")
+    const socket = localSocketPath(home)
+    const started = startServer({
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      localSocket: socket,
+      account: { api: "https://api.example", dataDir: home, fetch: accountFetch },
+      netWatch: { intervalMs: 20, read: () => netState },
+    })
+    cleanups.push(() => {
+      started.stopAccountDevices()
+      started.local?.stop()
+      started.server.stop(true)
+      rmSync(home, { recursive: true, force: true })
+    })
+
+    // Initially offline: pending_account_leave stays persisted.
+    await Bun.sleep(60)
+    expect(store.getMeta("pending_account_leave")).toBe("acct-1")
+    expect(leaveCalls).toBe(0)
+
+    // Back online with a network change event: retry executes.
+    online = true
+    netState = "en0/192.168.1.10"
+    const deadline = Date.now() + 2000
+    while (store.getMeta("pending_account_leave") !== null && Date.now() < deadline) {
+      await Bun.sleep(20)
+    }
+    return { leaveCalls, pending: store.getMeta("pending_account_leave"), accountFileExists: existsSync(join(home, ACCOUNT_FILE)) }
+  }
+
+  expect(await runScenario("acct-1")).toEqual({ leaveCalls: 1, pending: null, accountFileExists: false })
+  expect(await runScenario("acct-2")).toEqual({ leaveCalls: 0, pending: null, accountFileExists: false })
+})
+
+test("remoteLogoutAndLoginClaimClearPendingLeave", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rudder-pending-clear-"))
+  chmodSync(home, 0o700)
+  const computer = await loadComputerKey(home)
+  const accountFetch = (async (url: string | URL) => {
+    const path = new URL(String(url)).pathname
+    if (path === "/v1/computers/self/challenge") {
+      return Response.json({ letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ nonce: "n-1", expiresAt: Date.now() + 60_000 })) })
+    }
+    if (path === "/v1/computers/self/leave") {
+      return new Response(null, { status: 204 })
+    }
+    if (path === "/v1/computer-claims") {
+      return Response.json({
+        letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ claimId: "claim-clear", computerSecret: "sec", expiresAt: Date.now() + 60_000 })),
+      })
+    }
+    if (path === "/v1/computer-claims/claim-clear") {
+      return Response.json({ state: "accepted", accountId: "acct-2", maskedEmail: "b***@example.com" })
+    }
+    if (path === "/v1/computers/self/devices") {
+      return Response.json({ accountId: "acct-2", revision: 1, devices: [] })
+    }
+    if (path === "/v1/mailbox") {
+      return Response.json({ letters: [] })
+    }
+    return new Response(null, { status: 404 })
+  }) as typeof globalThis.fetch
+
+  const store = new Store(":memory:")
+  const socket = localSocketPath(home)
+  const started = startServer({ store, host: "127.0.0.1", port: 0, localSocket: socket, account: { api: "https://api.example", dataDir: home, fetch: accountFetch } })
+  cleanups.push(() => {
+    started.stopAccountDevices()
+    started.local?.stop()
+    started.server.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  // Case 1: successful remote POST /local/logout clears pending_account_leave.
+  store.setMeta("pending_account_leave", "acct-1")
+  expect(await localRequest(socket, "POST", "/local/logout", undefined, 15_000)).toEqual({ status: 200, body: { left: true, revoked: 0 } })
+  expect(store.getMeta("pending_account_leave")).toBeNull()
+
+  // Case 2: accepted POST /local/login claim clears pending_account_leave.
+  store.setMeta("pending_account_leave", "acct-1")
+  const loginRes = await localRequest(socket, "POST", "/local/login")
+  expect(loginRes?.status).toBe(200)
+  const deadline = Date.now() + 2000
+  while (store.getMeta("pending_account_leave") !== null && Date.now() < deadline) {
+    await Bun.sleep(20)
+  }
+  expect(store.getMeta("pending_account_leave")).toBeNull()
+})
+
+test("retryPendingLeaveSkipsActiveLoginWatchAndResumesAfterCancel", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rudder-pending-login-"))
+  chmodSync(home, 0o700)
+  const computer = await loadComputerKey(home)
+  let online = false
+  let leaveCalls = 0
+  let netState = "down"
+  const pollStarted = Promise.withResolvers<void>()
+  const accountFetch = (async (url: string | URL, init?: RequestInit) => {
+    const path = new URL(String(url)).pathname
+    if (path === "/v1/computer-claims") {
+      return Response.json({
+        letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ claimId: "claim-active", computerSecret: "sec", expiresAt: Date.now() + 60_000 })),
+      })
+    }
+    if (path === "/v1/computer-claims/claim-active") {
+      pollStarted.resolve()
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+      })
+    }
+    if (!online) throw new TypeError("offline")
+    if (path === "/v1/computers/self/challenge") {
+      return Response.json({ letter: await sealLetter(await newLetterKey(), computer.publicKey, JSON.stringify({ nonce: "n-1", expiresAt: Date.now() + 60_000 })) })
+    }
+    if (path === "/v1/computers/self") {
+      return Response.json({ account: { accountId: "acct-1", maskedEmail: "a***@example.com" } })
+    }
+    if (path === "/v1/computers/self/leave") {
+      leaveCalls += 1
+      return new Response(null, { status: 204 })
+    }
+    return new Response(null, { status: 404 })
+  }) as typeof globalThis.fetch
+
+  const store = new Store(":memory:")
+  store.setMeta("pending_account_leave", "acct-1")
+  const socket = localSocketPath(home)
+  const started = startServer({
+    store,
+    host: "127.0.0.1",
+    port: 0,
+    localSocket: socket,
+    account: { api: "https://api.example", dataDir: home, fetch: accountFetch },
+    netWatch: { intervalMs: 20, read: () => netState },
+  })
+  cleanups.push(() => {
+    started.stopAccountDevices()
+    started.local?.stop()
+    started.server.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  await Bun.sleep(40)
+  expect(store.getMeta("pending_account_leave")).toBe("acct-1")
+  expect(leaveCalls).toBe(0)
+
+  expect((await localRequest(socket, "POST", "/local/login"))?.status).toBe(200)
+  await pollStarted.promise
+
+  // Network returns while loginWatch is active: retryPendingLeave must not leave.
+  online = true
+  netState = "en0/192.168.1.10"
+  await Bun.sleep(80)
+  expect(leaveCalls).toBe(0)
+  expect(store.getMeta("pending_account_leave")).toBe("acct-1")
+
+  // Once loginWatch is cancelled, retryPendingLeave resumes on the next network recovery event.
+  expect(await localRequest(socket, "POST", "/local/login/cancel", { claimId: "claim-active" })).toEqual({
+    status: 200,
+    body: { cancelled: true },
+  })
+  netState = "en0/192.168.1.11"
+  const deadline = Date.now() + 2000
+  while (store.getMeta("pending_account_leave") !== null && Date.now() < deadline) {
+    await Bun.sleep(20)
+  }
+  expect(leaveCalls).toBe(1)
+  expect(store.getMeta("pending_account_leave")).toBeNull()
 })

@@ -25,21 +25,47 @@ export class AccountClaimError extends Error {
   }
 }
 
-const accountIdCache = new Map<string, { mtimeNs: bigint; ctimeNs: bigint; ino: bigint; size: bigint; accountId: string | null }>()
+export type AccountFileRecord = { accountId: string; maskedEmail: string | null; hasMaskedEmail: boolean }
+
+const accountIdCache = new Map<
+  string,
+  { mtimeNs: bigint; ctimeNs: bigint; ino: bigint; size: bigint; accountId: string | null; maskedEmail: string | null; hasMaskedEmail: boolean }
+>()
+
+/** Removes control and Unicode format/BiDi characters from a masked email; returns null when invalid or empty. */
+export function sanitizeMaskedEmail(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const cleaned = raw.replace(/[\p{Cc}\p{Cf}]/gu, "").trim()
+  if (cleaned.length === 0 || cleaned.length > 254) return null
+  return cleaned
+}
 
 export function invalidateAccountFileCache(dataDir: string): void {
   accountIdCache.delete(join(dataDir, ACCOUNT_FILE))
 }
 
+function accountFilePayload(accountId: string, joinedAt: number, maskedEmail?: string | null): string {
+  if (maskedEmail === undefined) return `${JSON.stringify({ accountId, joinedAt })}\n`
+  return `${JSON.stringify({ accountId, joinedAt, maskedEmail: sanitizeMaskedEmail(maskedEmail) })}\n`
+}
+
+function parseAccountFile(raw: string): { accountId: string | null; maskedEmail: string | null; hasMaskedEmail: boolean } {
+  const parsed = JSON.parse(raw) as { accountId?: unknown; maskedEmail?: unknown }
+  const accountId = typeof parsed?.accountId === "string" && parsed.accountId.length > 0 ? parsed.accountId : null
+  const hasMaskedEmail = accountId !== null && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "maskedEmail")
+  const maskedEmail = hasMaskedEmail ? sanitizeMaskedEmail(parsed.maskedEmail) : null
+  return { accountId, maskedEmail, hasMaskedEmail }
+}
+
 /** Writes RUDDER_HOME/account.json atomically via a private temp file and renameSync. */
-export function writeAccountFile(dataDir: string, accountId: string, joinedAt: number): void {
+export function writeAccountFile(dataDir: string, accountId: string, joinedAt: number, maskedEmail?: string | null): void {
   // hotpath-lint: allow(no-sync-fs-hotpath) sync CLI/test helper; daemon runtime uses writeAccountFileAsync
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const file = join(dataDir, ACCOUNT_FILE)
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`
   try {
     // hotpath-lint: allow(no-sync-fs-hotpath) sync CLI/test helper; daemon runtime uses writeAccountFileAsync
-    writeFileSync(temporary, `${JSON.stringify({ accountId, joinedAt })}\n`, { mode: 0o600, flag: "wx", flush: true })
+    writeFileSync(temporary, accountFilePayload(accountId, joinedAt, maskedEmail), { mode: 0o600, flag: "wx", flush: true })
     if (isWindows()) restrictToUser(temporary, { directory: false })
     // hotpath-lint: allow(no-sync-fs-hotpath) sync CLI/test helper; daemon runtime uses writeAccountFileAsync
     renameSync(temporary, file)
@@ -60,12 +86,12 @@ async function writePrivateFileSyncedAsync(path: string, content: string): Promi
   }
 }
 
-export async function writeAccountFileAsync(dataDir: string, accountId: string, joinedAt: number): Promise<void> {
+export async function writeAccountFileAsync(dataDir: string, accountId: string, joinedAt: number, maskedEmail?: string | null): Promise<void> {
   await mkdir(dataDir, { recursive: true, mode: 0o700 })
   const file = join(dataDir, ACCOUNT_FILE)
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`
   try {
-    await writePrivateFileSyncedAsync(temporary, `${JSON.stringify({ accountId, joinedAt })}\n`)
+    await writePrivateFileSyncedAsync(temporary, accountFilePayload(accountId, joinedAt, maskedEmail))
     if (isWindows()) await restrictToUserAsync(temporary, { directory: false })
     await rename(temporary, file)
     accountIdCache.delete(file)
@@ -96,17 +122,16 @@ export function readAccountId(dataDir: string): string | null {
   }
   try {
     // hotpath-lint: allow(no-sync-fs-hotpath) sync CLI/test helper; daemon runtime uses readAccountIdAsync
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { accountId?: unknown }
-    const accountId = typeof parsed?.accountId === "string" && parsed.accountId.length > 0 ? parsed.accountId : null
-    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, accountId })
-    return accountId
+    const parsed = parseAccountFile(readFileSync(file, "utf8"))
+    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, ...parsed })
+    return parsed.accountId
   } catch {
-    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, accountId: null })
+    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, accountId: null, maskedEmail: null, hasMaskedEmail: false })
     return null
   }
 }
 
-export async function readAccountIdAsync(dataDir: string): Promise<string | null> {
+export async function readAccountFileAsync(dataDir: string): Promise<AccountFileRecord | null> {
   const file = join(dataDir, ACCOUNT_FILE)
   let info: BigIntStats
   try {
@@ -123,17 +148,20 @@ export async function readAccountIdAsync(dataDir: string): Promise<string | null
     cached.ino === info.ino &&
     cached.size === info.size
   ) {
-    return cached.accountId
+    return cached.accountId === null ? null : { accountId: cached.accountId, maskedEmail: cached.maskedEmail, hasMaskedEmail: cached.hasMaskedEmail }
   }
   try {
-    const parsed = JSON.parse(await readFile(file, "utf8")) as { accountId?: unknown }
-    const accountId = typeof parsed?.accountId === "string" && parsed.accountId.length > 0 ? parsed.accountId : null
-    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, accountId })
-    return accountId
+    const parsed = parseAccountFile(await readFile(file, "utf8"))
+    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, ...parsed })
+    return parsed.accountId === null ? null : { accountId: parsed.accountId, maskedEmail: parsed.maskedEmail, hasMaskedEmail: parsed.hasMaskedEmail }
   } catch {
-    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, accountId: null })
+    accountIdCache.set(file, { mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino, size: info.size, accountId: null, maskedEmail: null, hasMaskedEmail: false })
     return null
   }
+}
+
+export async function readAccountIdAsync(dataDir: string): Promise<string | null> {
+  return (await readAccountFileAsync(dataDir))?.accountId ?? null
 }
 
 export function base64UrlEncode(bytes: Uint8Array): string {

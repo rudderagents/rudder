@@ -1007,7 +1007,7 @@ describe("recorded Kimi, Gemini and Antigravity", () => {
         name: "elicit-zh",
         expectedCount: 2,
         expectedOptions: [3, 3],
-        expectedIntro: "The agent has 2 questions.",
+        expectedIntro: undefined,
         expectedContent: { q1: "1", q2_other: "使用本地 SQLite 文件存储" },
         select: (request: QuestionRequest) => {
           const [q1, q2] = request.form!.spec.items
@@ -1021,7 +1021,7 @@ describe("recorded Kimi, Gemini and Antigravity", () => {
         name: "elicit-en",
         expectedCount: 3,
         expectedOptions: [2, 3, 4],
-        expectedIntro: "The agent has 3 questions.",
+        expectedIntro: undefined,
         expectedContent: { q1: "1", q2_other: "PostgreSQL with local connection pooling", q3: "3" },
         select: (request: QuestionRequest) => {
           const [q1, q2, q3] = request.form!.spec.items
@@ -1055,6 +1055,7 @@ describe("recorded Kimi, Gemini and Antigravity", () => {
       expect(asked).toHaveLength(1)
       const spec = asked[0]!.form!.spec
       expect(spec.intro).toBe(item.expectedIntro)
+      expect("intro" in spec).toBe(false)
       expect(spec.items).toHaveLength(item.expectedCount)
       expect(spec.items.map((field) => field.options.length)).toEqual([...item.expectedOptions])
       expect(spec.items.every((field) => field.allowsOther && field.canOmit && field.input === "choice")).toBe(true)

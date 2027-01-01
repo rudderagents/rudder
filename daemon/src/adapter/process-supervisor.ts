@@ -324,6 +324,9 @@ export async function sampleHostMemoryPressure(
   return "unknown"
 }
 
+/** Active-session idle processes younger than this are spared from global RSS budget eviction under normal host pressure. */
+export const DEFAULT_GLOBAL_IDLE_GRACE_MS = 5 * 60_000
+
 export function globalIdleBudgetBytes(pressure: HostMemoryPressure, totalBytes = totalmem()): number {
   if (pressure === "emergency") return 0
   if (pressure === "warn") return 1024 ** 3
@@ -336,6 +339,7 @@ export type ProcessWatchdogOptions = {
   samplePs?: () => Promise<PsRow[] | null>
   sampleHostPressure?: () => Promise<HostMemoryPressure>
   totalMemoryBytes?: () => number
+  globalIdleGraceMs?: number
   intervalMs?: number
   now?: () => number
   onTickError?: (error: unknown) => void
@@ -350,6 +354,7 @@ export class ProcessWatchdog {
   private readonly samplePs: () => Promise<PsRow[] | null>
   private readonly sampleHostPressure: () => Promise<HostMemoryPressure>
   private readonly totalMemoryBytes: () => number
+  private readonly globalIdleGraceMs: number
   private readonly intervalMs: number
   private readonly idleIntervalMs: number
   private readonly hasExplicitInterval: boolean
@@ -366,6 +371,7 @@ export class ProcessWatchdog {
     this.samplePs = options.samplePs ?? (() => sampleSystemPs())
     this.sampleHostPressure = options.sampleHostPressure ?? (() => sampleHostMemoryPressure())
     this.totalMemoryBytes = options.totalMemoryBytes ?? totalmem
+    this.globalIdleGraceMs = Math.max(0, options.globalIdleGraceMs ?? DEFAULT_GLOBAL_IDLE_GRACE_MS)
     this.hasExplicitInterval = options.intervalMs !== undefined
     this.intervalMs = options.intervalMs ?? DEFAULT_RUNTIME_POLICY.watchdogIntervalMs
     this.idleIntervalMs = this.hasExplicitInterval ? this.intervalMs : 5 * 60_000
@@ -553,7 +559,19 @@ export class ProcessWatchdog {
       for (const item of tracked) {
         if (item.recycled) continue
         totalRssBytes += item.rssBytes
-        if (!item.stat.busy && !item.stat.draining && (hostPressure === "emergency" || (item.stat.reopenable !== false && !item.stat.openWork))) {
+        const idleMs = currentTime - item.stat.lastActivityAt
+        const recentlyActive =
+          hostPressure === "normal" &&
+          item.stat.activeSessions > 0 &&
+          this.globalIdleGraceMs > 0 &&
+          idleMs >= 0 &&
+          idleMs < this.globalIdleGraceMs
+        if (
+          !item.stat.busy &&
+          !item.stat.draining &&
+          !recentlyActive &&
+          (hostPressure === "emergency" || (item.stat.reopenable !== false && !item.stat.openWork))
+        ) {
           idleCandidates.push({ adapter: item.adapter, stat: item.stat, rssBytes: item.rssBytes })
         }
       }

@@ -49,7 +49,9 @@ describe("computer claims", () => {
     const seen: string[] = []
     const joined = await watchClaim(claim, { api: "https://api.example", dataDir: dir, fetch: s.fetch, pollMs: 1, now: () => 0 }, (state) => seen.push(state))
     expect(joined).toEqual({ accountId: "acct-b", maskedEmail: "z•••@x.com" })
-    expect(JSON.parse(readFileSync(join(dir, ACCOUNT_FILE), "utf8")).accountId).toBe("acct-b")
+    const saved = JSON.parse(readFileSync(join(dir, ACCOUNT_FILE), "utf8")) as Record<string, unknown>
+    expect(saved.accountId).toBe("acct-b")
+    expect(saved.maskedEmail).toBe("z•••@x.com")
     expect(seen).toEqual(["open", "accepted"])
     expect(s.calls.filter((call) => call.path.startsWith("/v1/computer-claims/")).every((call) => call.secret === "secret")).toBe(true)
   })
@@ -113,7 +115,26 @@ describe("computer claims", () => {
     expect(existsSync(join(dir, ACCOUNT_KEY_FILE))).toBe(false)
     const key = await loadComputerKey(dir)
     writeFileSync(join(dir, ACCOUNT_FILE), JSON.stringify({ accountId: "a", joinedAt: 1 }))
-    expect(await accountMemberId(dir)).toEqual({ memberId: await keyIdFor(key.publicKey), publicKey: key.publicKey })
+    expect(await accountMemberId(dir)).toEqual({ memberId: await keyIdFor(key.publicKey), publicKey: key.publicKey, maskedEmail: null })
+    writeFileSync(join(dir, ACCOUNT_FILE), JSON.stringify({ accountId: "a", joinedAt: 2, maskedEmail: "a•••@gmail.com\u202e\n" }))
+    expect(await accountMemberId(dir)).toEqual({ memberId: await keyIdFor(key.publicKey), publicKey: key.publicKey, maskedEmail: "a•••@gmail.com" })
+  })
+
+  test("watchClaimPersistsNullMaskedEmailForAppleOnlyAndSanitizesBidi", async () => {
+    const dir = home()
+    const s1 = service({ states: [{ state: "accepted", accountId: "acct-apple", maskedEmail: null }] })
+    const c1 = await requestClaim({ api: "https://api.example", dataDir: dir, name: "Mac", fetch: s1.fetch })
+    const j1 = await watchClaim(c1, { api: "https://api.example", dataDir: dir, fetch: s1.fetch, pollMs: 1, now: () => 0 }, () => {})
+    expect(j1).toEqual({ accountId: "acct-apple", maskedEmail: null })
+    const saved1 = JSON.parse(readFileSync(join(dir, ACCOUNT_FILE), "utf8")) as Record<string, unknown>
+    expect(Object.hasOwn(saved1, "maskedEmail")).toBe(true)
+    expect(saved1.maskedEmail).toBeNull()
+
+    const s2 = service({ states: [{ state: "accepted", accountId: "acct-email", maskedEmail: " \u202ea•••@gmail.com\u0007 " }] })
+    const c2 = await requestClaim({ api: "https://api.example", dataDir: dir, name: "Mac", fetch: s2.fetch })
+    const j2 = await watchClaim(c2, { api: "https://api.example", dataDir: dir, fetch: s2.fetch, pollMs: 1, now: () => 0 }, () => {})
+    expect(j2).toEqual({ accountId: "acct-email", maskedEmail: "a•••@gmail.com" })
+    expect(JSON.parse(readFileSync(join(dir, ACCOUNT_FILE), "utf8")).maskedEmail).toBe("a•••@gmail.com")
   })
 })
 

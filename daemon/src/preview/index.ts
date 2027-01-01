@@ -1,3 +1,5 @@
+import { homedir, tmpdir } from "node:os"
+import { posix as posixPath } from "node:path"
 import { attachBinaryPayload, MAX_BINARY_HEADER_BYTES } from "../binary-frame"
 import { DAEMON_PORT } from "../config"
 import { eventFrame, type Frame } from "../protocol"
@@ -15,6 +17,8 @@ const PREVIEW_PROBE_CACHE_TTL_MS = 10_000
 const PREVIEW_PROBE_CACHE_MAX = 64
 const PREVIEW_LISTENING_CACHE_TTL_MS = 3_000
 const PREVIEW_PROBE_DEBOUNCE_MS = 150
+const PREVIEW_MAX_DISCOVERY_PROBES = 6
+const PREVIEW_MAX_CHAT_DISCOVERY_PROBES = 6
 const PREVIEW_MAX_SESSION_PROBES = 4
 const PREVIEW_MAX_DISMISSED_SESSIONS = 128
 const PREVIEW_MAX_SCAN_CHARS = 8_192
@@ -25,6 +29,8 @@ const PREVIEW_SPOOL_MAX_ENTRIES = 8
 const PREVIEW_SPOOL_MAX_BYTES = 32 * 1024 * 1024
 const PREVIEW_SPOOL_IDLE_TTL_MS = 30_000
 const LSOF_TIMEOUT_MS = 2_000
+const MAX_ENRICH_PIDS = 64
+const MIN_ENRICH_BUDGET_MS = 150
 const MAX_DETECTED_URLS_PER_SESSION = 16
 const MAX_TRACKED_PORTS = 64
 const MAX_SESSIONS_PER_PORT = 32
@@ -44,11 +50,363 @@ export const SENSITIVE_LOOPBACK_PORTS = new Set([
 ])
 const LOCAL_URL_PATTERN = /\b(https?):\/\/(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(\/[^\s"'`<>)\]}.,;:]*)?/gi
 const HTML_TITLE_PATTERN = /<title[^>]*>([\s\S]{1,400}?)<\/title>/i
+const LSOF_HEX_ESCAPE_PATTERN = /\\x([0-9a-fA-F]{2})/g
+const UTF8_ENCODER = new TextEncoder()
+
+// System, sync, chat, database, and proxy daemons (including lsof 9-char truncated names) never represent user web apps.
+const KNOWN_NON_WEB_PROCESS_PREFIXES = [
+  "controlce",
+  "controlcenter",
+  "airplayxp",
+  "airplayxpchelper",
+  "rapportd",
+  "sharingd",
+  "mdnsrespo",
+  "mdnsresponder",
+  "identitys",
+  "identityservicesd",
+  "homed",
+  "cloudd",
+  "nsurlsess",
+  "nsurlsessiond",
+  "apsd",
+  "symptomsd",
+  "wifiagent",
+  "bluetooth",
+  "universal",
+  "loginwind",
+  "systemuis",
+  "windowser",
+  "finder",
+  "launchd",
+  "cupsd",
+  "remoted",
+  "usbmuxd",
+  "wpsclouds",
+  "wpscloudsvr",
+  "dropbox",
+  "onedrive",
+  "googledri",
+  "1password",
+  "raycast",
+  "alfred",
+  "spotify",
+  "wechat",
+  "qq",
+  "dingtalk",
+  "feishu",
+  "lark",
+  "slack",
+  "discord",
+  "telegram",
+  "zoom.us",
+  "figma_age",
+  "adobe",
+  "postgres",
+  "mysqld",
+  "mariadbd",
+  "redis-ser",
+  "mongod",
+  "memcached",
+  "clickhous",
+  "tailscale",
+  "wireguard",
+  "clash",
+  "mihomo",
+  "surge",
+  "v2ray",
+  "xray",
+  "sing-box",
+  "syncthing",
+  "sshd",
+  "hapi",
+  "agy",
+  "claude-mem",
+  "fava",
+  "pyghidra",
+  "cleanmym",
+  "cleanmymac",
+  "spokenly",
+  "com.macp",
+] as const
+
+const CONTAINER_FORWARDER_NAMES = new Set([
+  "com.docker.backend",
+  "com.docke",
+  "docker-proxy",
+  "vpnkit",
+  "vpnkit-bridge",
+  "orbstack",
+  "orbstack-helper",
+  "gvproxy",
+  "rootlesskit",
+  "slirp4netns",
+])
+
+const GENERIC_RUNTIME_BINARIES = new Set([
+  "node",
+  "nodejs",
+  "bun",
+  "deno",
+  "python",
+  "python3",
+  "ruby",
+  "php",
+  "java",
+  "go",
+  "npx",
+  "uv",
+  "env",
+  "sh",
+  "bash",
+  "zsh",
+])
+
+const SYSTEM_ARGS_PREFIXES = [
+  "/system/",
+  "/library/",
+  "/usr/libexec/",
+  "/sbin/",
+  "/usr/sbin/",
+  "/applications/",
+] as const
+
+const HOME_ARGS_SUBPATHS = [
+  "/applications/",
+  "/library/",
+  "/.bun/install/global/",
+  "/.claude/",
+  "/.claude-mem/",
+  "/.local/share/",
+  "/.local/bin/",
+  "/.cursor/",
+  "/.gemini/",
+] as const
+
+const VERSION_MANAGER_RUNTIME_SUBPATHS = [
+  "/.local/share/mise/",
+  "/.local/share/nvm/",
+  "/.nvm/",
+  "/.volta/",
+  "/.asdf/",
+  "/.pyenv/",
+  "/.bun/bin/",
+  "/.cargo/bin/",
+] as const
+
+const SYSTEM_CWD_PREFIXES = [
+  "/system",
+  "/library",
+  "/applications",
+] as const
+
+export type ListeningPortInfo = {
+  command: string
+  pid?: number
+  cwd?: string
+  args?: string
+  enrichmentMissing?: boolean
+}
+
+export type ListeningPortEntry = string | ListeningPortInfo
+
+function normalizeListeningEntry(entry: ListeningPortEntry): ListeningPortInfo {
+  return typeof entry === "string" ? { command: entry } : entry
+}
+
+function normalizePathForCompare(raw: string): string {
+  const trimmed = raw.trim().replace(/\\/g, "/")
+  if (!trimmed) return ""
+  const collapsed = trimmed.replace(/\/{2,}/g, "/")
+  const normalized = posixPath.normalize(collapsed)
+  const stripped = normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized
+  const unprivate = stripped.startsWith("/private/var/") || stripped === "/private/var"
+    ? stripped.slice("/private".length)
+    : stripped.startsWith("/private/tmp/") || stripped === "/private/tmp"
+      ? stripped.slice("/private".length)
+      : stripped
+  return process.platform === "darwin" || process.platform === "win32" ? unprivate.toLowerCase() : unprivate
+}
+
+export function isSameOrSubpath(candidatePath: string, rootPath: string): boolean {
+  const candidate = normalizePathForCompare(candidatePath)
+  const root = normalizePathForCompare(rootPath)
+  if (!candidate || !root) return false
+  if (root === "/") return candidate.startsWith("/")
+  return candidate === root || candidate.startsWith(`${root}/`)
+}
+
+function extractCommandBase(procName: string | undefined): string {
+  if (!procName) return ""
+  const decoded = decodeLsofCommand(procName).toLowerCase()
+  const slashIdx = Math.max(decoded.lastIndexOf("/"), decoded.lastIndexOf("\\"))
+  return slashIdx >= 0 ? decoded.slice(slashIdx + 1) : decoded
+}
+
+function matchesPrefixList(base: string, prefixes: readonly string[]): boolean {
+  if (!base) return false
+  return prefixes.some(
+    (prefix) =>
+      base === prefix
+      || base.startsWith(`${prefix}-`)
+      || base.startsWith(`${prefix}_`)
+      || (prefix.length >= 4 && base.startsWith(prefix)),
+  )
+}
+
+export function isContainerForwarderProcess(procName: string | undefined): boolean {
+  return CONTAINER_FORWARDER_NAMES.has(extractCommandBase(procName))
+}
+
+function isGenericRuntimeBinary(token: string): boolean {
+  const base = extractCommandBase(token)
+  if (GENERIC_RUNTIME_BINARIES.has(base)) return true
+  return /^python3\.\d+$/.test(base)
+}
+
+const ISOLATED_TOOL_RUNTIME_SUBPATHS = [
+  "/.local/share/uv/tools/",
+  "/.bun/install/global/",
+  "/.claude/",
+  "/.claude-mem/",
+  "/.cursor/",
+  "/.gemini/",
+] as const
+
+function isIsolatedToolRuntimePath(rawPath: string, normHome: string): boolean {
+  if (!normHome) return false
+  const norm = normalizePathForCompare(rawPath)
+  const withSlash = norm.endsWith("/") ? norm : `${norm}/`
+  return ISOLATED_TOOL_RUNTIME_SUBPATHS.some((sub) => withSlash.startsWith(`${normHome}${sub}`))
+}
+
+function isAllowedVersionManagerRuntime(rawPath: string, normHome: string): boolean {
+  if (!normHome) return false
+  const norm = normalizePathForCompare(rawPath)
+  if (!norm) return false
+  if (norm === `${normHome}/.local/bin/uv` || norm === `${normHome}/.local/bin/mise`) return true
+  const withSlash = norm.endsWith("/") ? norm : `${norm}/`
+  return VERSION_MANAGER_RUNTIME_SUBPATHS.some((sub) => withSlash.startsWith(`${normHome}${sub}`))
+}
+
+function classifyArgsPaths(
+  args: string | undefined,
+): { runtimePaths: string[]; nonRuntimePaths: string[] } {
+  const runtimePaths: string[] = []
+  const nonRuntimePaths: string[] = []
+  if (!args) return { runtimePaths, nonRuntimePaths }
+  const trimmed = args.trim()
+  if (!trimmed) return { runtimePaths, nonRuntimePaths }
+  // Scan the full args string so flags (including --flag=/abs/path) before a script path are not dropped.
+  const starts = [...trimmed.matchAll(/(?:^|[\s"'=])(\/)/g)]
+  for (let i = 0; i < starts.length; i += 1) {
+    const startMatch = starts[i]!
+    const startPos = (startMatch.index ?? 0) + (startMatch[0].length - 1)
+    const nextStart = i + 1 < starts.length ? (starts[i + 1]!.index ?? trimmed.length) : trimmed.length
+    let segment = trimmed.slice(startPos, nextStart)
+    const flagRel = segment.search(/\s--?[a-zA-Z0-9]/)
+    if (flagRel >= 0) segment = segment.slice(0, flagRel)
+    segment = segment.trim().replace(/^["']|["']$/g, "")
+    if (!segment.startsWith("/")) continue
+    const firstWord = segment.split(/\s+/, 1)[0] ?? segment
+    if (isGenericRuntimeBinary(firstWord)) {
+      runtimePaths.push(firstWord)
+    } else {
+      nonRuntimePaths.push(segment)
+    }
+  }
+  return { runtimePaths, nonRuntimePaths }
+}
+
+function isForbiddenTargetPath(rawPath: string, normHome: string): boolean {
+  const norm = normalizePathForCompare(rawPath)
+  if (!norm) return false
+  const withSlash = norm.endsWith("/") ? norm : `${norm}/`
+  for (const prefix of SYSTEM_ARGS_PREFIXES) {
+    if (withSlash.startsWith(prefix)) return true
+  }
+  if (normHome) {
+    for (const sub of HOME_ARGS_SUBPATHS) {
+      if (withSlash.startsWith(`${normHome}${sub}`)) return true
+    }
+  }
+  return false
+}
+
+function hasSystemOrGlobalDaemonPath(
+  info: ListeningPortInfo,
+  homeDir: string = homedir(),
+  tmpDir: string = tmpdir(),
+): boolean {
+  if (isContainerForwarderProcess(info.command)) return false
+  if (info.enrichmentMissing === true) return true
+  const normHome = normalizePathForCompare(homeDir)
+  const normTmp = normalizePathForCompare(tmpDir)
+  const { runtimePaths, nonRuntimePaths } = classifyArgsPaths(info.args)
+  if (nonRuntimePaths.some((p) => isForbiddenTargetPath(p, normHome))) return true
+  if (runtimePaths.some((p) => isIsolatedToolRuntimePath(p, normHome))) return true
+  if (
+    nonRuntimePaths.length === 0
+    && runtimePaths.some((p) => isForbiddenTargetPath(p, normHome) && !isAllowedVersionManagerRuntime(p, normHome))
+  ) {
+    return true
+  }
+  if (info.cwd) {
+    const normCwd = normalizePathForCompare(info.cwd)
+    if (normCwd === "/") return true
+    if (normCwd.startsWith("/var/") && !(normCwd === "/tmp" || normCwd.startsWith("/tmp/") || (normTmp && isSameOrSubpath(normCwd, normTmp)))) {
+      return true
+    }
+    for (const prefix of SYSTEM_CWD_PREFIXES) {
+      if (normCwd === prefix || normCwd.startsWith(`${prefix}/`)) return true
+    }
+    if (normHome) {
+      if (normCwd === `${normHome}/library` || normCwd.startsWith(`${normHome}/library/`)) return true
+      if (normCwd === `${normHome}/applications` || normCwd.startsWith(`${normHome}/applications/`)) return true
+      // Reject hidden dot-directories directly under $HOME (e.g., ~/.claude-mem, ~/.bun, ~/.local).
+      if (normCwd.startsWith(`${normHome}/.`)) return true
+      if (normCwd === normHome) return true
+    }
+  }
+  return false
+}
+
+export function isSystemOrGlobalDaemonProvenance(
+  info: ListeningPortInfo,
+  homeDir: string = homedir(),
+  tmpDir: string = tmpdir(),
+): boolean {
+  if (isContainerForwarderProcess(info.command)) return false
+  if (isKnownNonWebProcess(info.command)) return true
+  return hasSystemOrGlobalDaemonPath(info, homeDir, tmpDir)
+}
 
 export type PreviewScheme = "http" | "https"
 
 export function isSensitiveLoopbackPort(port: number): boolean {
   return port < 1024 || SENSITIVE_LOOPBACK_PORTS.has(port)
+}
+
+function decodeLsofCommand(raw: string): string {
+  if (!raw.includes("\\x")) return raw.trim()
+  const bytes: number[] = []
+  let lastIndex = 0
+  for (const match of raw.matchAll(LSOF_HEX_ESCAPE_PATTERN)) {
+    const idx = match.index ?? 0
+    if (idx > lastIndex) {
+      for (const b of UTF8_ENCODER.encode(raw.slice(lastIndex, idx))) bytes.push(b)
+    }
+    bytes.push(Number.parseInt(match[1] ?? "0", 16))
+    lastIndex = idx + match[0].length
+  }
+  if (lastIndex < raw.length) {
+    for (const b of UTF8_ENCODER.encode(raw.slice(lastIndex))) bytes.push(b)
+  }
+  return Buffer.from(bytes).toString("utf8").trim()
+}
+
+export function isKnownNonWebProcess(procName: string | undefined): boolean {
+  return matchesPrefixList(extractCommandBase(procName), KNOWN_NON_WEB_PROCESS_PREFIXES)
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -333,21 +691,61 @@ function sanitizeHeaders(
   return headers
 }
 
-export function parseLsofListeningPorts(output: string): Map<number, string> {
-  const ports = new Map<number, string>()
+export function parseLsofListeningEntries(output: string): Map<number, ListeningPortInfo> {
+  const ports = new Map<number, ListeningPortInfo>()
   const lines = output.split("\n")
   for (let i = 1; i < lines.length; i += 1) {
     const line = lines[i]?.trim()
     if (!line) continue
     const cols = line.split(/\s+/)
-    const cmd = cols[0] || "Process"
+    const cmd = decodeLsofCommand(cols[0] || "Process") || "Process"
+    const rawPid = Number(cols[1])
+    const pid = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : undefined
     const match = /(?:127\.0\.0\.1|localhost|\[::1\]|\*|\[::\]):(\d+)\s+\(LISTEN\)$/.exec(line)
     if (!match) continue
     const port = Number(match[1])
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue
-    if (!ports.has(port)) ports.set(port, cmd)
+    if (!ports.has(port)) ports.set(port, pid !== undefined ? { command: cmd, pid } : { command: cmd })
   }
   return ports
+}
+
+export function parseLsofListeningPorts(output: string): Map<number, string> {
+  const out = new Map<number, string>()
+  for (const [port, info] of parseLsofListeningEntries(output)) {
+    out.set(port, info.command)
+  }
+  return out
+}
+
+export function parseLsofCwdOutput(output: string): Map<number, string> {
+  const map = new Map<number, string>()
+  let currentPid: number | undefined
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (!rawLine) continue
+    if (rawLine.startsWith("p")) {
+      const pid = Number(rawLine.slice(1))
+      currentPid = Number.isInteger(pid) && pid > 0 ? pid : undefined
+    } else if (rawLine.startsWith("n") && currentPid !== undefined) {
+      const value = rawLine.slice(1).trim()
+      if (value) map.set(currentPid, value)
+    }
+  }
+  return map
+}
+
+export function parsePsArgsOutput(output: string): Map<number, string> {
+  const map = new Map<number, string>()
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(rawLine)
+    if (!match) continue
+    const pid = Number(match[1])
+    const args = match[2]?.trim()
+    if (Number.isInteger(pid) && pid > 0 && args) {
+      map.set(pid, args)
+    }
+  }
+  return map
 }
 
 export function parseNetstatListeningPorts(output: string): Map<number, string> {
@@ -456,41 +854,97 @@ function loopbackFetchInit(init: RequestInit, scheme: PreviewScheme): RequestIni
   return Object.assign({}, init, { tls: { rejectUnauthorized: false } }) as RequestInit
 }
 
-async function discoverListeningPortsAsync(selfPorts: ReadonlySet<number>): Promise<Map<number, string>> {
-  const isWin = process.platform === "win32"
-  const cmd = isWin ? ["netstat", "-ano", "-p", "TCP"] : ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"]
+async function runCommandStdout(cmd: string[], timeoutMs: number, windowsHide = false): Promise<string> {
+  if (timeoutMs <= 0) return ""
   let proc: ReturnType<typeof Bun.spawn> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let readStdout: Promise<string> | undefined
+  let timedOut = false
   try {
     proc = Bun.spawn(cmd, {
       stdout: "pipe",
       stderr: "ignore",
-      ...(isWin ? { windowsHide: true } : {}),
+      ...(windowsHide ? { windowsHide: true } : {}),
     })
     readStdout = new Response(proc.stdout as ReadableStream).text().catch(() => "")
     const timeout = new Promise<string>((_, reject) => {
       timer = setTimeout(() => {
+        timedOut = true
         try {
           proc?.kill("SIGKILL")
         } catch {
           // Process already exited.
         }
         reject(new Error(`${cmd[0]} timeout`))
-      }, LSOF_TIMEOUT_MS)
+      }, timeoutMs)
       timer.unref?.()
     })
-    const stdout = await Promise.race([readStdout, timeout])
-    const found = isWin ? parseNetstatListeningPorts(stdout) : parseLsofListeningPorts(stdout)
-    for (const p of selfPorts) found.delete(p)
-    return found
+    return await Promise.race([readStdout, timeout])
   } catch {
-    return new Map()
+    return ""
   } finally {
     if (timer) clearTimeout(timer)
-    if (readStdout) await readStdout.catch(() => {})
-    if (proc) await proc.exited.catch(() => {})
+    if (timedOut) {
+      readStdout?.catch(() => {})
+      proc?.exited.catch(() => {})
+    } else {
+      if (readStdout) await readStdout.catch(() => {})
+      if (proc) await proc.exited.catch(() => {})
+    }
   }
+}
+
+async function discoverListeningPortsAsync(selfPorts: ReadonlySet<number>): Promise<Map<number, ListeningPortInfo>> {
+  const isWin = process.platform === "win32"
+  const deadline = Date.now() + LSOF_TIMEOUT_MS
+  if (isWin) {
+    const stdout = await runCommandStdout(["netstat", "-ano", "-p", "TCP"], LSOF_TIMEOUT_MS, true)
+    const out = new Map<number, ListeningPortInfo>()
+    for (const [port, command] of parseNetstatListeningPorts(stdout)) {
+      if (!selfPorts.has(port)) out.set(port, { command })
+    }
+    return out
+  }
+  const stdout = await runCommandStdout(["lsof", "+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN"], LSOF_TIMEOUT_MS)
+  const found = parseLsofListeningEntries(stdout)
+  for (const p of selfPorts) found.delete(p)
+
+  const sortedEntries = [...found.entries()].sort(([a], [b]) => {
+    const aCommon = a >= 3000 && a <= 9999 ? 0 : 1
+    const bCommon = b >= 3000 && b <= 9999 ? 0 : 1
+    if (aCommon !== bCommon) return aCommon - bCommon
+    return a - b
+  })
+  const pidSet = new Set<number>()
+  for (const [, info] of sortedEntries) {
+    if (info.pid === undefined) continue
+    if (isKnownNonWebProcess(info.command) || isContainerForwarderProcess(info.command)) continue
+    pidSet.add(info.pid)
+    if (pidSet.size >= MAX_ENRICH_PIDS) break
+  }
+  const remainingMs = deadline - Date.now()
+  if (pidSet.size > 0 && remainingMs >= MIN_ENRICH_BUDGET_MS) {
+    const pidCsv = [...pidSet].join(",")
+    const [cwdOut, argsOut] = await Promise.all([
+      runCommandStdout(["lsof", "-a", "-nP", "-p", pidCsv, "-d", "cwd", "-F", "pn"], remainingMs),
+      runCommandStdout(["ps", "-p", pidCsv, "-o", "pid=,args="], remainingMs),
+    ])
+    const cwds = parseLsofCwdOutput(cwdOut)
+    const argsByPid = parsePsArgsOutput(argsOut)
+    for (const info of found.values()) {
+      if (info.pid === undefined) continue
+      const cwd = cwds.get(info.pid)
+      const args = argsByPid.get(info.pid)
+      if (cwd) info.cwd = cwd
+      if (args) info.args = args
+    }
+  }
+  // Fail closed when POSIX enrichment could not resolve cwd for a non-exempt process.
+  for (const info of found.values()) {
+    if (isKnownNonWebProcess(info.command) || isContainerForwarderProcess(info.command)) continue
+    if (!info.cwd) info.enrichmentMissing = true
+  }
+  return found
 }
 
 type DetectedPortState = {
@@ -529,12 +983,14 @@ export class PreviewService {
   private cachedEnabled: boolean | null = null
   private cachedAllowedPorts: Set<number> | null = null
   private cachedDisabledPorts: Set<number> | null = null
-  private listeningCache: { at: number; ports: Map<number, string> } | null = null
-  private listeningInFlight: Promise<Map<number, string>> | null = null
+  private listeningCache: { at: number; ports: Map<number, ListeningPortInfo> } | null = null
+  private listeningInFlight: Promise<Map<number, ListeningPortInfo>> | null = null
   private readonly readSelfPorts: () => ReadonlySet<number>
-  private readonly discoverPorts: (selfPorts: ReadonlySet<number>) => Promise<Map<number, string>>
+  private readonly discoverPorts: (selfPorts: ReadonlySet<number>) => Promise<Map<number, ListeningPortEntry>>
   private readonly fetchImpl: typeof fetch
   private readonly emitMachineUpsert?: () => void
+  private readonly homeDir: string
+  private readonly tmpDir: string
   private disposed = false
   private readonly fetchQueue = new BoundedQueue({
     name: "preview-fetch",
@@ -554,9 +1010,11 @@ export class PreviewService {
     private readonly broadcast: (frame: Frame) => void,
     options: {
       selfPorts?: ReadonlySet<number> | (() => ReadonlySet<number>)
-      discoverPorts?: (selfPorts: ReadonlySet<number>) => Promise<Map<number, string>>
+      discoverPorts?: (selfPorts: ReadonlySet<number>) => Promise<Map<number, ListeningPortEntry>>
       fetchImpl?: typeof fetch
       emitMachineUpsert?: () => void
+      homeDir?: string
+      tmpDir?: string
     } = {},
   ) {
     const provided = options.selfPorts
@@ -571,6 +1029,8 @@ export class PreviewService {
     this.discoverPorts = options.discoverPorts ?? discoverListeningPortsAsync
     this.fetchImpl = options.fetchImpl ?? fetch
     this.emitMachineUpsert = options.emitMachineUpsert
+    this.homeDir = options.homeDir ?? homedir()
+    this.tmpDir = options.tmpDir ?? tmpdir()
   }
 
   dispose(): void {
@@ -688,7 +1148,22 @@ export class PreviewService {
     return streamId
   }
 
-  private async discoverListeningCached(force = false): Promise<Map<number, string>> {
+  private collectActiveWorkspaceRoots(): { roots: string[] } {
+    const normHome = normalizePathForCompare(this.homeDir)
+    const roots: string[] = []
+    const seen = new Set<string>()
+    for (const rawCwd of this.store.listActiveSessionCwds()) {
+      const cwd = rawCwd.trim()
+      if (!cwd.startsWith("/")) continue
+      const norm = normalizePathForCompare(cwd)
+      if (!norm || norm === "/" || (normHome && norm === normHome) || seen.has(norm)) continue
+      seen.add(norm)
+      roots.push(cwd)
+    }
+    return { roots }
+  }
+
+  private async discoverListeningCached(force = false): Promise<Map<number, ListeningPortInfo>> {
     const now = Date.now()
     if (!force && this.listeningCache && now - this.listeningCache.at < PREVIEW_LISTENING_CACHE_TTL_MS) {
       return this.listeningCache.ports
@@ -696,16 +1171,26 @@ export class PreviewService {
     if (!force && this.listeningInFlight) return this.listeningInFlight
     const selfPorts = this.readSelfPorts()
     const promise = this.discoverPorts(selfPorts)
-      .then((found) => {
-        for (const p of selfPorts) found.delete(p)
-        this.listeningCache = { at: Date.now(), ports: found }
-        return found
+      .then((raw) => {
+        const normalized = new Map<number, ListeningPortInfo>()
+        for (const [port, entry] of raw) {
+          if (selfPorts.has(port)) continue
+          normalized.set(port, normalizeListeningEntry(entry))
+        }
+        this.listeningCache = { at: Date.now(), ports: normalized }
+        return normalized
       })
       .finally(() => {
         if (this.listeningInFlight === promise) this.listeningInFlight = null
       })
     this.listeningInFlight = promise
     return promise
+  }
+
+  private readCachedProbe(port: number, scheme: PreviewScheme): ProbeResult | undefined {
+    const cached = this.probeCache.get(`${scheme}:${port}:/:nr`)
+    if (cached && Date.now() - cached.verifiedAt < PREVIEW_PROBE_CACHE_TTL_MS) return cached
+    return undefined
   }
 
   private writeProbeCache(key: string, value: ProbeResult): void {
@@ -924,7 +1409,7 @@ export class PreviewService {
     port: number,
     scheme: PreviewScheme = "http",
     path = "/",
-    options: { force?: boolean; allowExplicit?: boolean; followRedirects?: boolean; listening?: Map<number, string> } = {},
+    options: { force?: boolean; allowExplicit?: boolean; followRedirects?: boolean; listening?: Map<number, ListeningPortInfo> } = {},
   ): Promise<ProbeResult> {
     const selfPorts = this.readSelfPorts()
     const target = validatePreviewTarget({ scheme, port, path }, selfPorts)
@@ -938,7 +1423,8 @@ export class PreviewService {
       }
     }
     const listening = options.listening ?? await this.discoverListeningCached(Boolean(options.force))
-    if (!listening.has(target.port)) {
+    const info = listening.get(target.port)
+    if (!info) {
       const dead: ProbeResult = { listening: false, isWeb: false, scheme: target.scheme, verifiedAt: Date.now() }
       this.writeProbeCache(cacheKey, dead)
       this.recordLiveTransition(target.port, false)
@@ -949,6 +1435,13 @@ export class PreviewService {
       const blocked: ProbeResult = { listening: true, isWeb: false, scheme: target.scheme, verifiedAt: Date.now() }
       this.writeProbeCache(cacheKey, blocked)
       return blocked
+    }
+    if (!allowed.has(target.port) && !options.allowExplicit) {
+      if (isSystemOrGlobalDaemonProvenance(info, this.homeDir, this.tmpDir)) {
+        const blocked: ProbeResult = { listening: true, isWeb: false, scheme: target.scheme, verifiedAt: Date.now() }
+        this.writeProbeCache(cacheKey, blocked)
+        return blocked
+      }
     }
     return this.probeQueue.run(async (queueSignal) => {
       const combined = AbortSignal.any([queueSignal, AbortSignal.timeout(PREVIEW_PROBE_TIMEOUT_MS)])
@@ -1048,17 +1541,8 @@ export class PreviewService {
     }
     for (let i = rows.length - 1; i >= 0; i -= 1) {
       const row = rows[i]
-      if (!row) continue
+      if (row?.role !== "assistant" || row.kind === "tool" || row.kind === "reasoning") continue
       addFrom(row.text)
-      if (row.kind === "tool" && row.payload) {
-        try {
-          const parsed = JSON.parse(row.payload) as { output?: unknown; detail?: unknown }
-          if (typeof parsed.output === "string") addFrom(parsed.output)
-          if (typeof parsed.detail === "string") addFrom(parsed.detail)
-        } catch {
-          // Ignore malformed historical tool payload.
-        }
-      }
       if (out.length >= PREVIEW_MAX_SESSION_PROBES) break
     }
     return out
@@ -1105,8 +1589,16 @@ export class PreviewService {
 
     const allowedPorts = this.getAllowedPorts()
     const listening = await this.discoverListeningCached(Boolean(options.refresh))
+    const eligibleCandidates = activeCandidates.filter((candidate) => {
+      if (allowedPorts.has(candidate.port)) return true
+      const info = listening.get(candidate.port)
+      if (!info) return false
+      return !isSystemOrGlobalDaemonProvenance(info, this.homeDir, this.tmpDir)
+    })
+    if (eligibleCandidates.length === 0) return { enabled: true, targets: [] }
+
     const probed = await Promise.all(
-      activeCandidates.map(async (candidate) => {
+      eligibleCandidates.map(async (candidate) => {
         const explicitlyAllowed = allowedPorts.has(candidate.port)
         // Probe only "/" without redirect following for unapproved auto-detected ports.
         const probePath = explicitlyAllowed ? candidate.path : "/"
@@ -1147,37 +1639,154 @@ export class PreviewService {
 
   async listPorts(): Promise<PreviewPortsSnapshot> {
     this.pruneDetected()
-    const selfPorts = this.readSelfPorts()
     const enabled = this.isEnabled()
+    if (!enabled) {
+      return { enabled: false, maxBytes: PREVIEW_MAX_BYTES, ports: [] }
+    }
+    const selfPorts = this.readSelfPorts()
     const allowed = this.getAllowedPorts()
+    const disabled = this.getDisabledPorts()
     const listening = await this.discoverListeningCached(false)
-    const allPorts = new Set<number>([
-      ...this.detectedByPort.keys(),
-      ...listening.keys(),
-      ...allowed,
-    ])
-    const entries: PreviewPortEntry[] = []
-    for (const port of [...allPorts].sort((a, b) => a - b)) {
+    const workspace = this.collectActiveWorkspaceRoots()
+
+    type Candidate = {
+      port: number
+      procName: string
+      detected: DetectedPortState | undefined
+      detectedInChat: boolean
+      explicitlyAllowed: boolean
+      scheme: PreviewScheme
+      needsProbe: boolean
+      cachedProbe: ProbeResult | undefined
+    }
+
+    const admittedDirect: Candidate[] = []
+    const chatProbeCandidates: Candidate[] = []
+    const discoveryCandidates: Candidate[] = []
+
+    for (const [port, info] of listening) {
       if (selfPorts.has(port)) continue
+      const procName = info.command
       const detected = this.detectedByPort.get(port)
       const detectedInChat = Boolean(detected)
-      const isListening = listening.has(port)
-      const shared = this.isPortShared(port, detectedInChat)
-      const procName = listening.get(port)
-      const framework = detected?.framework ?? inferFramework(procName ?? "", port)
-      const label = detectedInChat ? framework : (procName || framework)
-      entries.push({
-        scheme: detected?.scheme ?? "http",
+      const explicitlyAllowed = allowed.has(port) && !disabled.has(port)
+      const scheme: PreviewScheme = detected?.scheme ?? "http"
+      const cachedProbe = this.readCachedProbe(port, scheme)
+      const item: Candidate = {
         port,
+        procName,
+        detected,
+        detectedInChat,
+        explicitlyAllowed,
+        scheme,
+        needsProbe: false,
+        cachedProbe,
+      }
+      if (explicitlyAllowed) {
+        admittedDirect.push(item)
+      } else if (detectedInChat && isSensitiveLoopbackPort(port)) {
+        // Never auto-probe protected ports extracted from untrusted chat output; still block system/global daemon provenance.
+        if (!isSystemOrGlobalDaemonProvenance(info, this.homeDir, this.tmpDir)) {
+          admittedDirect.push(item)
+        }
+      } else if (detectedInChat) {
+        if (!isSystemOrGlobalDaemonProvenance(info, this.homeDir, this.tmpDir)) {
+          chatProbeCandidates.push(item)
+        }
+      } else if (
+        !isSensitiveLoopbackPort(port)
+        && !isSystemOrGlobalDaemonProvenance(info, this.homeDir, this.tmpDir)
+      ) {
+        const matchesWorkspace = workspace.roots.length === 0
+          || !info.cwd
+          || isContainerForwarderProcess(procName)
+          || workspace.roots.some((root) => isSameOrSubpath(info.cwd!, root))
+        if (matchesWorkspace) discoveryCandidates.push(item)
+      }
+    }
+
+    const selectedChat: Candidate[] = []
+    let uncachedChatProbes = 0
+    for (const item of chatProbeCandidates) {
+      if (item.cachedProbe) {
+        if (item.cachedProbe.isWeb) selectedChat.push(item)
+        continue
+      }
+      if (uncachedChatProbes >= PREVIEW_MAX_CHAT_DISCOVERY_PROBES) continue
+      uncachedChatProbes += 1
+      item.needsProbe = true
+      selectedChat.push(item)
+    }
+
+    discoveryCandidates.sort((a, b) => {
+      const aCommon = a.port >= 3000 && a.port <= 9999 ? 0 : 1
+      const bCommon = b.port >= 3000 && b.port <= 9999 ? 0 : 1
+      if (aCommon !== bCommon) return aCommon - bCommon
+      return a.port - b.port
+    })
+
+    const selectedDiscovery: Candidate[] = []
+    let uncachedProbes = 0
+    for (const item of discoveryCandidates) {
+      if (item.cachedProbe) {
+        if (item.cachedProbe.isWeb) selectedDiscovery.push(item)
+        continue
+      }
+      if (uncachedProbes >= PREVIEW_MAX_DISCOVERY_PROBES) continue
+      uncachedProbes += 1
+      item.needsProbe = true
+      selectedDiscovery.push(item)
+    }
+
+    const toProbe = [...selectedChat, ...selectedDiscovery].filter((item) => item.needsProbe)
+    const probedResults = await Promise.all(
+      toProbe.map(async (item) => ({
+        item,
+        probe: await this.probeLoopbackWeb(item.port, item.scheme, "/", {
+          followRedirects: false,
+          listening,
+        }).catch(() => null),
+      })),
+    )
+
+    const entries: PreviewPortEntry[] = []
+    const pushEntry = (item: Candidate, probe: ProbeResult | null | undefined) => {
+      const inferred = inferFramework(item.procName, item.port)
+      const framework = item.detected?.framework ?? inferred
+      const label = item.detectedInChat
+        ? framework
+        : (inferred !== "Dev server" ? inferred : (probe?.title || item.procName || framework))
+      const scheme = probe?.isWeb ? probe.scheme : item.scheme
+      entries.push({
+        scheme,
+        port: item.port,
         label,
         framework,
-        path: detected?.path ?? "/",
-        shared,
-        detectedInChat,
-        listening: isListening,
-        sessionIds: detected ? [...detected.sessionIds] : [],
+        path: item.detected?.path ?? "/",
+        shared: this.isPortShared(item.port, item.detectedInChat),
+        detectedInChat: item.detectedInChat,
+        listening: true,
+        sessionIds: item.detected ? [...item.detected.sessionIds] : [],
       })
     }
+
+    for (const item of admittedDirect) {
+      pushEntry(item, item.cachedProbe)
+    }
+    for (const item of selectedChat) {
+      if (!item.needsProbe && item.cachedProbe?.isWeb) {
+        pushEntry(item, item.cachedProbe)
+      }
+    }
+    for (const item of selectedDiscovery) {
+      if (!item.needsProbe && item.cachedProbe?.isWeb) {
+        pushEntry(item, item.cachedProbe)
+      }
+    }
+    for (const { item, probe } of probedResults) {
+      if (probe?.isWeb) pushEntry(item, probe)
+    }
+
     entries.sort((a, b) => {
       if (a.shared !== b.shared) return a.shared ? -1 : 1
       if (a.detectedInChat !== b.detectedInChat) return a.detectedInChat ? -1 : 1

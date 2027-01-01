@@ -84,16 +84,18 @@ describe("pair preview", () => {
   test("pairResultCarriesMemberIdWhenJoined", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "rudder-preview-"))
     const key = await loadComputerKey(dataDir)
-    writeFileSync(join(dataDir, ACCOUNT_FILE), JSON.stringify({ accountId: "acct", joinedAt: 1 }))
+    writeFileSync(join(dataDir, ACCOUNT_FILE), JSON.stringify({ accountId: "acct", joinedAt: 1, maskedEmail: "a•••@gmail.com" }))
     const { started, origin } = boot(dataDir)
     try {
       const { token } = started.pairLink()
       const shown = (await (await preview(origin, token!)).json()) as Record<string, unknown>
       expect(shown.accountMemberId).toBe(await keyIdFor(key.publicKey))
       expect(shown.accountPublicKey).toBe(key.publicKey)
+      expect(shown.accountMaskedEmail).toBeUndefined()
       const start = started.pairLobby.events.latest
       const paired = (await (await pair(origin, token!)).json()) as Record<string, unknown>
       expect(paired.accountMemberId).toBe(await keyIdFor(key.publicKey))
+      expect(paired.accountMaskedEmail).toBe("a•••@gmail.com")
       expect(started.pairLobby.events.after(start).map((event) => [event.kind, event.device])).toEqual([["paired", "zy 的 iPhone"], ["rotated", undefined]])
     } finally {
       started.server.stop(true)

@@ -117,6 +117,13 @@ export class SessionRepository {
       .all() as SessionRow[]
   }
 
+  listActiveSessionCwds(): string[] {
+    return this.ctx.db
+      .query<{ cwd: string }, []>(`SELECT DISTINCT cwd FROM sessions WHERE archived = 0 AND cwd != '' AND ${VISIBLE_SESSION}`)
+      .all()
+      .map((row) => row.cwd)
+  }
+
   /** Return only the leading rows in each watch section, including a pending idle session of any age. */
   watchHomeRows(pending: string[], demoHasChoices: boolean, since: number, limit: number, doneLimit: number) {
     type Row = Pick<SessionRow, "id" | "title" | "status" | "updated_at" | "active_at">

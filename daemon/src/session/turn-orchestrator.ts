@@ -1545,14 +1545,9 @@ export function handleEvent(this: SessionServiceHost, sessionId: string, turn: U
         status: normalized.status,
       }
       if (normalized.output !== undefined) {
-        const previewSample = normalized.output.length > 32_768
-          ? `${normalized.output.slice(0, 16_384)}\n${normalized.output.slice(-16_384)}`
-          : normalized.output
-        this.preview.noteSessionOutput(sessionId, previewSample)
         tool.output = truncateUtf8(normalized.output, TOOL_OUTPUT_LIMIT)
         if (tool.output !== normalized.output) tool.outputTruncated = true
       }
-      this.preview.noteSessionOutput(sessionId, normalized.detail)
       if (normalized.exitCode !== undefined) tool.exitCode = normalized.exitCode
       if (normalized.diffs?.length) tool.diffs = normalized.diffs.map((diff) => truncateDiff(diff))
       this.trackTool(sessionId, normalized, tool.diffs)

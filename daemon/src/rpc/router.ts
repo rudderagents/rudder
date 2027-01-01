@@ -683,6 +683,7 @@ export async function dispatchRpc(
           name: row.name,
           createdAt: row.created_at,
           kind: row.kind ?? "phone",
+          origin: row.account_member_id != null ? "account" : "paired",
           lastSeenAt: row.last_seen_at ?? null,
           current: context.deviceKey !== undefined && row.session_key === context.deviceKey,
         })),

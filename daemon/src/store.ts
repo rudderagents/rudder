@@ -912,6 +912,10 @@ export class Store {
     return this.sessions.listSessions()
   }
 
+  listActiveSessionCwds(): string[] {
+    return this.sessions.listActiveSessionCwds()
+  }
+
   watchHomeRows(pending: string[], demoHasChoices: boolean, since: number, limit: number, doneLimit: number) {
     return this.sessions.watchHomeRows(pending, demoHasChoices, since, limit, doneLimit)
   }
